@@ -268,16 +268,26 @@ async fn health_names_a_ublk_request_that_was_never_answered() {
     let t = stormblock::drive::ublk::QueueTrack::new(77, 0, "volume:fastetcd-data".into(), 8);
     t.begin(3, 2 /* UBLK_IO_OP_FLUSH */);
     assert!(get().await.get("ublk_stuck").is_none(), "a flush just taken is not stuck");
+    t.backdate(3, 45);
+    let body = get().await;
+    assert_eq!(body["status"], "ok", "slow, not hung: status stays ok");
+    assert!(body.get("ublk_hung").is_none());
+    // Unanswered past the bound (#764): hung, and health says degraded.
     t.backdate(3, 4300);
     let body = get().await;
-    assert_eq!(body["status"], "ok");
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["ublk_hung"]["requests"], 1);
+    assert_eq!(body["ublk_hung"]["devices"], serde_json::json!(["/dev/ublkb77"]));
     let s = &body["ublk_stuck"][0];
     assert_eq!(s["op"], "flush");
     assert_eq!(s["ublk"], "/dev/ublkb77");
     assert_eq!(s["device"], "volume:fastetcd-data");
     assert!(s["secs"].as_f64().unwrap() >= 4300.0);
     t.end(3);
-    assert!(get().await.get("ublk_stuck").is_none(), "answered: gone");
+    let body = get().await;
+    assert!(body.get("ublk_stuck").is_none(), "answered: gone");
+    assert!(body.get("ublk_hung").is_none());
+    assert_eq!(body["status"], "ok", "answered: ok again");
     server.abort();
 }
 
