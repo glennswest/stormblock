@@ -37,7 +37,7 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 Ask 2 (repair online): `golden_slots_counted_or_repaired` sets a slot recorded as another volume's right when the check finds it. A slot named by two or more maps gets that count; one named only by the golden is given back to it. A slot already let go is not repaired, since it may be erased (#286); that golden is laid again by an install or a stage.
 
-Verified: check.sh ALL PASS at e9c61646 (1672 tests). The two new tests failed without the fix (97bec8c7, the tests alone: `(3, 3)` recorded as another volume's after the root wrote).
+**DONE, closed 2026-12-03.** Test round at b39b9eaf: pvetest2 passed (876a23eaba). Verified: check.sh ALL PASS at e9c61646 and b39b9eaf (1672 tests). The two new tests failed without the fix (97bec8c7, the tests alone: `(3, 3)` recorded as another volume's after the root wrote).
 
 ## #775 — a local boot over an unreadable data half fell back to an install and ran diskless: stormcert-data blank, a new node CA (2026-12-03, P0, stormcos#1711, stormcert#190) — DONE
 
