@@ -928,8 +928,8 @@ enum SlabAction {
     /// past pages named twice or that do not decode. Read-only: the device is
     /// opened read-only and nothing on it is written. With `--volume` and
     /// `--out`, that volume's bytes are copied to a new file (never one that
-    /// is there) from the superblock asked, else the newest whose tree gives
-    /// a document. A data half whose records an engine refuses (`metadata
+    /// is there) from the superblock asked, else the newest whose tree an
+    /// engine reads, else the newest that gives a document. A data half whose records an engine refuses (`metadata
     /// page 4 is named twice`) is how its kept volumes are got back.
     Salvage {
         /// The slab: a partition, a disk whose partitions are slabs, a ublk
