@@ -23,7 +23,7 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 - Whether to do them anyway is the owner's call.
 - The stale set still opens degraded at boot. Whether /init should refuse a set whose disks the install did not take is a stormraid and /init question for the owner.
 
-**Check.** check.sh and a test round on the change.
+**Check.** check.sh ALL PASS at bcd62d3d (1677 tests); test round pvetest2 passed (737e591839). Commented on #768 (2026-12-03), which stays open for the owner's call on asks 1-3 and the stale set.
 
 ## #764 — one ublk queue unanswered; then the engine (pvetest3 14.12, 2026-11-29 04:25Z and 13:28Z) (2026-12-03, P1)
 
