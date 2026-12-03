@@ -4,7 +4,7 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
-## #775 — a local boot over an unreadable data half fell back to an install and ran diskless: stormcert-data blank, a new node CA (2026-12-03, P0, stormcos#1711, stormcert#190)
+## #775 — a local boot over an unreadable data half fell back to an install and ran diskless: stormcert-data blank, a new node CA (2026-12-03, P0, stormcos#1711, stormcert#190) — DONE
 
 **Root cause (forge1-p2's syslog at stormcentral).** Not late drives: at
 13:47:58Z the node-data set came up optimal over sda3..sdd3 at
@@ -38,6 +38,13 @@ writing records.
 
 Not here: the stop order. The node-data set's server has to outlive the
 engine's last write: stormcos#1715.
+
+**Verified:** check.sh ALL PASS at a4446789 (1670/1670; the initramfs tests
+under sh and busybox). fe623127 failed only the new test: the damaged newest
+superblock named the volume with none of its extents, so salvage copies from
+the newest whose tree reads (f37858c8). `stormcentral test run stormblock
+short` passed on pvetest2. The restore steps and the open decision (repair the
+records in place, or salvage and re-lay) are in the closing comment.
 
 ## #772 — named forge client certificates: scopes on every request, the node-CA CRL, last-used (2026-12-03, P0, stormcentral#1996) — DONE
 
