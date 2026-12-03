@@ -4,7 +4,7 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
-## #772 — named forge client certificates: scopes on every request, the node-CA CRL, last-used (2026-12-03, P0, stormcentral#1996)
+## #772 — named forge client certificates: scopes on every request, the node-CA CRL, last-used (2026-12-03, P0, stormcentral#1996) — DONE
 
 The contract is stormcos@d9677b4 (stormcos#1709): `CN=forge-client:<name>`, O
 `stormcentral:forge-client:{read,map,seal}`, each O bound to just that verb on
@@ -34,6 +34,16 @@ Plan:
   (403), no scope (403), expiry (handshake refused), revoke by a changed CRL
   → 401 with no restart while another stays, last-used read back.
 - docs/auth.md, README, CHANGELOG, config example.
+
+Done in 2882cf55 (+ 546dd179: #752's reentry test ran outside any task and was
+red on main since 88a22404). `sc-build 'sh check.sh && bash ci-golden.sh'` at
+546dd179: check ALL PASS (1669 nextest, clippy, runtime tests), ci-golden
+PASS (engine-tls on the dist tree: the node-CA CRL revokes one client, 401,
+another kept, no restart). The golden's config carries `tls_client_crl`
+(deploy/build-image.sh) and engine-tls.sh took stormcos@d9677b4's step. Left
+for the node: the owner's proof on forge1 once stormcert#188 signs
+`forge-client:*` and stormcentral issues that spelling (its `sc-cred-*` /
+`O=stormcentral:credential` is held to scopes here and RBAC grants it none).
 
 ## #750 — an import from the node registry over https trusts the node CA (2026-11-27)
 
