@@ -4,6 +4,27 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
+
+**Cause (from stormcentral's syslog; not the SIGTERM release).**
+- 00:48Z, a reinstall: "the install lays the node on /dev/sda", with vda, vdb and vdc "not taken". The node-data set "did not come up" that boot, so no legs were passed and #700 re-laid none. vda, vdb and vdc kept the old layout's system slabs (arrays 29987a4f, 22104074, d306dc76) and the set's old members.
+- 01:06Z, an orderly shutdown: "volume metadata flushed" in 12 ms. Nothing was moving: the flow-over had finished and validated at 00:51.
+- 02:41Z, a local boot:
+  - /init served the stale set over vda3, vdb3 and vdc3: degraded, "126 unrecoverable row(s)". sda3 had been laid over.
+  - `system_legs` took every member disk carrying a system slab as a leg.
+  - boot-local read "Volume metadata from slab(s) /dev/sda, /dev/sda, /dev/vda, /dev/vdb, /dev/vdc" and "28815 extent(s) of 543 volume(s) have a leg there". GEM is rebuilt from every slab's table, so live volumes got old copies of extents.
+  - The kernel found invalid checksums on ublkb13 (pod-logs), ublkb21 and ublkb30.
+
+**Fix.** `system_legs_checked` with `own` on every boot but an install. A leg is taken only when `leg_belongs`: the boot drives' records name one of its slabs, or its records name one of theirs.
+
+**Not done; the issue's asks.**
+- Ask 1 (stop the devices on SIGTERM) and ask 2 (stormpump unmounts first) rest on the release losing acknowledged writes. Nothing shows that it did: a release leaves only unanswered writes unwritten, and ext4's journal covers those.
+- Ask 3 (a full check at boot) costs every boot on every volume. /init already repairs a volume the kernel refuses (#532).
+- Whether to do them anyway is the owner's call.
+- The stale set still opens degraded at boot. Whether /init should refuse a set whose disks the install did not take is a stormraid and /init question for the owner.
+
+**Check.** check.sh and a test round on the change.
+
 ## #764 — one ublk queue unanswered; then the engine (pvetest3 14.12, 2026-11-29 04:25Z and 13:28Z) (2026-12-03, P1)
 
 **What the logs show.**

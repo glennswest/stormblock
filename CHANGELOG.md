@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-03
+- **fix:** #768 (pvetest3 14.12: after an orderly shutdown, pod-logs and other volumes had invalid ext4 checksums, and etcd could not start).
+  - The cause was not the shutdown. At 00:48 a reinstall laid the node on /dev/sda alone, and vda, vdb and vdc were "not taken", so they kept the old layout's system legs and node-data members.
+  - The next local boot served the stale set without sda3 (degraded, 126 unrecoverable rows) and named its disks as system legs. boot-local read their records beside sda's ("Volume metadata from slab(s) /dev/sda, /dev/sda, /dev/vda, /dev/vdb, /dev/vdc"). 28815 extents of 543 volumes got an old copy, and reads served from it returned old blocks.
+  - Every boot but an install now takes a system leg only if it is linked to the drives the boot runs from: their records name one of its slabs, or its records name one of theirs. Another layout's leg is said (`WARNING: system leg …: another layout's, not this node's`) and left out. An install's legs are still #700's.
+  - Tests: `cli::leg_link_tests` (the rule, and `system_legs_checked` on files).
 - **fix:** #764 (pvetest3 14.12: one PVC queue's writes unanswered for 24+ min, then fastetcd-data's for 10 h, said only as a WARN every 30 s).
   - A ublk request unanswered for 120 s or more is now an ERROR with the kernel's blocked threads. Health says `ublk_hung` (requests, oldest, devices) and `status: degraded`. `/metrics` has `storm_ublk_requests_unanswered`, `storm_ublk_requests_hung` and `storm_ublk_oldest_unanswered_seconds`.
   - Kubernetes bearer reviews read the cluster record and the CA off the runtime's workers (`kubeauth::off_worker`). On the node those files are on volumes this engine serves, and two workers sat in D in `vfs_statx` holding the tasks the volume's I/O waited on.

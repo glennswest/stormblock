@@ -11798,15 +11798,81 @@ fn prove_chosen(
     Ok(())
 }
 
+/// Every slab a record names (#768): each extent's legs and each parity
+/// group's, of every volume the document holds.
+fn records_name(doc: &crate::volume::metadata::VolumeMetadata) -> std::collections::HashSet<crate::drive::slab::SlabId> {
+    let mut ids = std::collections::HashSet::new();
+    for v in &doc.volumes {
+        for loc in v.extents.values() {
+            ids.extend(loc.legs().map(|l| l.slab_id));
+        }
+        for g in v.parity.values() {
+            ids.extend(g.legs.iter().map(|l| l.slab_id));
+        }
+    }
+    ids
+}
+
+/// The slabs found on a drive, and every slab their records name (#768).
+async fn slabs_and_links(
+    found: &[crate::drive::discover::FoundSlab],
+) -> (Vec<crate::drive::slab::SlabId>, std::collections::HashSet<crate::drive::slab::SlabId>) {
+    let mut ids = Vec::new();
+    let mut named = std::collections::HashSet::new();
+    for f in found {
+        ids.push(f.slab.slab_id());
+        if let Ok(Some(doc)) = crate::volume::metav2::read_slab(&f.slab).await {
+            named.extend(records_name(&doc));
+        }
+    }
+    (ids, named)
+}
+
+/// Whether a system leg is this node's (#768): one of its slabs is named by
+/// the records of the slabs this boot runs from, or its own records name
+/// one of those. A leg the install laid holds the system half's mirror, so
+/// each names the other's slab as the extent's other copy. A leg left from a
+/// layout an install replaced names only that layout's slabs: pvetest3 14.12,
+/// 2026-11-30: the install took /dev/sda alone, vda/vdb/vdc kept the old
+/// layout's legs, and the next boot read them beside sda: 28815 extents of
+/// 543 volumes got an old copy, and ext4 found checksums invalid on pod-logs
+/// and others.
+pub(crate) fn leg_belongs(
+    own_ids: &std::collections::HashSet<crate::drive::slab::SlabId>,
+    own_named: &std::collections::HashSet<crate::drive::slab::SlabId>,
+    leg_ids: &[crate::drive::slab::SlabId],
+    leg_named: &std::collections::HashSet<crate::drive::slab::SlabId>,
+) -> bool {
+    leg_ids.iter().any(|i| own_named.contains(i)) || leg_named.iter().any(|i| own_ids.contains(i))
+}
+
 /// The system legs named to boot-local (#573) that are so: each drive read
 /// for its slabs, and taken only when it has at least one and every one is a
 /// System slab (what `image storage-lay` lays on a leg). Anything else, or a
 /// drive named already, is said and left out; nothing is written either way.
+///
+/// With `own` (the local drives this boot runs from; every boot but an
+/// install, whose legs are laid again, #700), a leg is also taken only when
+/// it is linked to them ([`leg_belongs`], #768).
 async fn system_legs_checked(
     legs: &[String],
     named: &[&str],
+    own: Option<&[&str]>,
 ) -> Vec<(String, Vec<crate::drive::slab::SlabId>)> {
     let mut out: Vec<(String, Vec<crate::drive::slab::SlabId>)> = Vec::new();
+    // What this boot's own slabs are and name: read once, for every leg.
+    let mut own_ids = std::collections::HashSet::new();
+    let mut own_named = std::collections::HashSet::new();
+    for path in own.unwrap_or(&[]) {
+        if is_fabric_uri(path) || !std::path::Path::new(path).exists() {
+            continue;
+        }
+        let Ok(dev) = open_storage(path).await else { continue };
+        let (found, _) = crate::drive::discover::slabs_in_partitions_why(&dev).await;
+        let (ids, named) = slabs_and_links(&found).await;
+        own_ids.extend(ids);
+        own_named.extend(named);
+    }
     for leg in legs {
         if named.contains(&leg.as_str()) || out.iter().any(|(p, _)| p == leg) {
             println!("System leg {leg}: named already, not opened twice (#573)");
@@ -11831,6 +11897,25 @@ async fn system_legs_checked(
             continue;
         }
         let ids: Vec<crate::drive::slab::SlabId> = found.iter().map(|f| f.slab.slab_id()).collect();
+        // Not linked to this boot's slabs: another layout's leg (#768). With
+        // no local slab of its own to judge by, as before.
+        if !own_ids.is_empty() {
+            let (_, leg_named) = slabs_and_links(&found).await;
+            if !leg_belongs(&own_ids, &own_named, &ids, &leg_named) {
+                let mut own_list: Vec<String> = own_ids.iter().map(|i| i.to_string()).collect();
+                own_list.sort();
+                println!(
+                    "WARNING: system leg {leg}: another layout's, not this node's: its slab(s) {} are named by \
+                     none of the records this boot runs from, and its records name none of their slabs ({}). \
+                     Left alone, the system half runs without it: read beside this node's records, an old \
+                     layout's legs put old copies of extents back into live volumes (#768). An install that \
+                     takes the drive lays it again.",
+                    ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "),
+                    own_list.join(", ")
+                );
+                continue;
+            }
+        }
         println!("System leg {leg}: {} System slab(s), opened beside the system drive (#573)", ids.len());
         out.push((leg.clone(), ids));
     }
@@ -11960,7 +12045,10 @@ async fn handle_boot_local(
         .chain(system_disk)
         .chain(pair_disk)
         .collect();
-    let legs = system_legs_checked(system_legs, &named).await;
+    let install = install_boot(slab_paths, local_disk.is_some() || system_disk.is_some() || pair_disk.is_some(), check);
+    // Every boot but an install takes only legs linked to the drives it runs
+    // from (#768); an install lays its legs again (#700, below).
+    let legs = system_legs_checked(system_legs, &named, (!install).then_some(named.as_slice())).await;
     // An install boot (#700): the legs are the old system half's mirrors,
     // and their records are that half's. Read beside the claim, they put the
     // old release's volumes back live, with legs on the system slab the
@@ -11968,7 +12056,6 @@ async fn handle_boot_local(
     // EBADMSG, rustkube-node ENOEXEC), and their names hid them from the
     // install's carry and drop. So their records are not read: once the
     // system half is laid, each leg's system slab is laid again too.
-    let install = install_boot(slab_paths, local_disk.is_some() || system_disk.is_some() || pair_disk.is_some(), check);
     if install && !legs.is_empty() {
         println!(
             "System legs {}: an install - their records are the old system half's and are not read; \
@@ -19885,5 +19972,103 @@ mod boot_claim_wait_tests {
         let err = super::claim_boot_uri(&addr.to_string(), "server9", "boothost", 1, None).await.unwrap_err();
         assert!(err.to_string().contains("no image is assigned"), "{err}");
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod leg_link_tests {
+    use crate::drive::slab::SlabId;
+    use std::collections::HashSet;
+
+    /// #768 (pvetest3 14.12): a leg whose slabs this boot's records do not
+    /// name, and whose records name none of this boot's slabs, is another
+    /// layout's and is not taken; a leg linked either way is.
+    #[test]
+    fn a_leg_is_taken_only_when_linked_to_the_boots_records() {
+        let sda_system = SlabId::new();
+        let sda_data = SlabId::new();
+        let own_ids: HashSet<SlabId> = [sda_system, sda_data].into();
+        let vda_now = SlabId::new();
+        // This install's records: extents mirrored on sda's system slab and vda's leg.
+        let own_named: HashSet<SlabId> = [sda_system, sda_data, vda_now].into();
+        let vda_named: HashSet<SlabId> = [sda_system, vda_now].into();
+        assert!(super::leg_belongs(&own_ids, &own_named, &[vda_now], &vda_named), "this install's leg");
+        // Linked one way only: still this node's.
+        assert!(super::leg_belongs(&own_ids, &HashSet::from([sda_system]), &[vda_now], &vda_named));
+        assert!(super::leg_belongs(&own_ids, &own_named, &[vda_now], &HashSet::new()));
+
+        // The old layout: its legs name the old sda slab and the old set's.
+        let old_sda = SlabId::new();
+        let old_set = SlabId::new();
+        let vdb_old = SlabId::new();
+        let vdb_named: HashSet<SlabId> = [old_sda, old_set, vdb_old].into();
+        let own_now: HashSet<SlabId> = [sda_system, sda_data].into();
+        assert!(!super::leg_belongs(&own_ids, &own_now, &[vdb_old], &vdb_named), "another layout's leg");
+        assert!(!super::leg_belongs(&own_ids, &own_now, &[vdb_old], &HashSet::new()), "no records, not named");
+    }
+
+    /// #768, end to end on files: a leg this node mirrors onto (records
+    /// naming the boot slab) is taken, and one another layout left (records
+    /// naming only its own slabs) is refused, by `system_legs_checked`.
+    #[tokio::test]
+    async fn another_layouts_leg_is_left_out_at_boot() {
+        use crate::drive::slab::Slab;
+        use crate::placement::StorageTier;
+        use crate::volume::redundancy::RedundancyPolicy;
+        use crate::volume::thin::ResyncOptions;
+        use crate::volume::VolumeManager;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let slot = 64 * 1024;
+        let p = |n: &str| dir.path().join(n).display().to_string();
+        let (boot, leg, old) = (p("sda.raw"), p("vda.raw"), p("vdb.raw"));
+        async fn slab_file(path: &str, slot: u64) -> Slab {
+            let dev: Arc<dyn crate::drive::BlockDevice> =
+                Arc::new(crate::drive::filedev::FileDevice::open_with_capacity(path, 32 * 1024 * 1024).await.unwrap());
+            // A records region of its own, as a laid leg has.
+            let fmt = crate::drive::slab::SlabFormat::new(slot, StorageTier::Hot).with_auto_metadata(dev.capacity_bytes());
+            Slab::format_with(dev, fmt).await.unwrap()
+        }
+
+        // This node: a volume on the boot slab, mirrored onto the leg.
+        {
+            let mut mgr = VolumeManager::new(slot);
+            let (a, b) = (slab_file(&boot, slot).await, slab_file(&leg, slot).await);
+            let ids = [a.slab_id(), b.slab_id()];
+            mgr.add_slab(a).await;
+            mgr.add_slab(b).await;
+            mgr.keep_metadata_in_first(&ids);
+            let v = mgr.create_volume_with("stormd-logs", 4 * slot, crate::volume::CreateOptions::default()).await.unwrap();
+            let vol = mgr.get_volume(&v).unwrap();
+            vol.write(0, &vec![7u8; 4 * slot as usize]).await.unwrap();
+            vol.flush().await.unwrap();
+            let h = mgr.get_volume_handle(&v).unwrap();
+            h.set_redundancy(RedundancyPolicy::mirror(2)).unwrap();
+            let r = h.resync_with(&ResyncOptions::default()).await;
+            assert!(r.errors.is_empty() && r.unrecoverable == 0, "{r:?}");
+            mgr.persist().await;
+        }
+        // Another layout's leg: its own volume of the same name, its own slab.
+        {
+            let mut other = VolumeManager::new(slot);
+            let c = slab_file(&old, slot).await;
+            let id = c.slab_id();
+            other.add_slab(c).await;
+            other.keep_metadata_in_first(&[id]);
+            let o = other.create_volume_with("stormd-logs", 4 * slot, crate::volume::CreateOptions::default()).await.unwrap();
+            let vol = other.get_volume(&o).unwrap();
+            vol.write(0, &vec![9u8; 4 * slot as usize]).await.unwrap();
+            vol.flush().await.unwrap();
+            other.persist().await;
+        }
+
+        let legs = vec![leg.clone(), old.clone()];
+        let own = [boot.as_str()];
+        let got = super::system_legs_checked(&legs, &own, Some(&own)).await;
+        let taken: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(taken, vec![leg.as_str()], "this node's leg taken, the old layout's left out");
+        // No local slab to judge by (an install, whose legs #700 lays again): as before.
+        let got = super::system_legs_checked(&legs, &own, None).await;
+        assert_eq!(got.len(), 2);
     }
 }

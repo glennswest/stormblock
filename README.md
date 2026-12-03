@@ -3412,6 +3412,15 @@ release's volumes back live with legs on the system slab the install had just
 laid again (forge1 12.97: 16 volumes, EBADMSG logs, rustkube-node ENOEXEC).
 When the records name a slab that is nowhere, the warning names each volume
 with extents there, with counts.
+On every other boot a leg is taken only if it is linked to the drives the boot
+runs from (#768): one of its slabs is named by their records, or its records
+name one of their slabs. A leg this node mirrors onto is linked both ways.
+A leg that an install replacing the layout did not take (the drive "not
+taken") names only the old layout's slabs. It is said
+(`WARNING: system leg …: another layout's, not this node's`) and left alone,
+and the system half runs without it. Before #768, pvetest3's next boot read
+three such legs beside sda's records: 28815 extents of 543 volumes got an
+old copy back, and ext4 found checksums invalid on pod-logs and others.
 
 `ci-split-verify.sh` boots the shipped initramfs in QEMU from the two drives
 the split install test leaves: either drive named, and the data drive alone.

@@ -347,8 +347,11 @@ volumes. `/init` names the legs other than the one the node boots from to
 `boot-local` as `--system-leg DEV` (on the install, the rest of
 `STORAGE_SYSTEM`; on every later boot, each served member's drive that
 carries a system slab). `boot-local` opens a leg's slabs beside the system
-half's, only when every slab on it is a system slab (anything else is said
-and left alone), keeps them out of the flow-over's quarantine, and records
+half's only when every slab on it is a system slab (anything else is said
+and left alone). On every boot but an install, it also requires the leg to be
+linked to the drives the boot runs from: their records name one of its slabs,
+or its records name one of theirs (#768). A leg from a layout an install
+replaced is said and left alone. `boot-local` keeps the legs out of the flow-over's quarantine, and records
 them in the handover record (`system_legs`). After the flow-over, and at each
 start of a node whose record names legs, every system volume is set to
 `mirror:N` at `drive` across the legs and resynced
