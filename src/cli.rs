@@ -4281,9 +4281,14 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
                 }
             }
             let (Some(volume), Some(out)) = (volume, out) else { continue };
-            // The superblock asked, else the newest that gives a document.
+            // The superblock asked, else the newest whose tree an engine
+            // reads, else the newest that gives a document past its faults.
+            // The newest is not always the fullest: a superblock written over
+            // a torn tree can name a log start past records only its
+            // predecessor replays (the test's: the volume's header, none of
+            // its extents). Each superblock's count of extents is said above.
             let mut order: Vec<&crate::volume::metav2::Salvaged> = read.iter().collect();
-            order.sort_by_key(|r| std::cmp::Reverse(r.generation));
+            order.sort_by_key(|r| (r.strict.is_err(), std::cmp::Reverse(r.generation)));
             let Some((which, doc)) = order
                 .into_iter()
                 .filter(|r| want.is_none_or(|w| w == r.which))
@@ -14152,7 +14157,8 @@ file = "{state}"
         assert!(e.contains(&data_id.to_string()) && e.contains("is named twice"), "the slab and the fault: {e}");
 
         // Read past the fault: the newest superblock's tree is refused, its
-        // entries still name the volume, and its bytes come off whole.
+        // entries still name the volume; the older one's tree reads, and the
+        // copy takes it by default, its bytes whole.
         let dev = super::open_storage(&disk).await.unwrap();
         let (data, _, _) = crate::image::install::halves_split(&dev, None).await.unwrap();
         let read = crate::volume::metav2::salvage_slab(&data).await.unwrap();

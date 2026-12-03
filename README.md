@@ -2810,8 +2810,10 @@ or past the region`). `slab salvage` reads both superblocks past such faults
 the log replayed as far as it reads) and says, for each, its generation,
 whether an engine would read it, and the volumes it still names. Read-only:
 the device is opened `O_RDONLY`. With `--volume <name|id> --out <new file>`
-it copies that volume's bytes off from the newest superblock that gives a
-document (`--superblock A|B` to choose), extent by extent from the first of
+it copies that volume's bytes off from the newest superblock whose tree an
+engine reads, else the newest that gives a document (`--superblock A|B` to
+choose: the newest is not always the fullest, so compare each one's extent
+count), extent by extent from the first of
 its legs on the device, unmapped ranges zero; never over a file that is
 there, never a volume with parity stripes.
 
