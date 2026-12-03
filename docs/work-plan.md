@@ -35,6 +35,8 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 - An install marks its relaid legs' slabs (`SlabRegistry::set_relaid`): no warning for extents there.
 - Test: `volume::redundancy_tests::a_delete_waits_on_its_table_write_with_the_extent_map_and_registry_free`.
 
+**DONE, closed 2026-12-03.** check.sh ALL PASS at 017ee8a6; test round pvetest2 passed (e4d541b08a). The stormraid side is stormraid#122.
+
 ## #760 — a golden's legs recorded as a clone's: the system legs job allocated them as the sharer it resynced (2026-12-03, P0; pvetest3 14.09 and 14.13 tombstoned)
 
 **What the logs show (pvetest3-1796167724).**
