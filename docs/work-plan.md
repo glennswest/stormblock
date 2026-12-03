@@ -20,7 +20,9 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 - At publication each new slot's count is set to the maps that name it (`GlobalExtentMap::count_naming`, `Deferred::shares`).
 - Tests: `pair::tests::legs_added_through_a_clone_are_the_goldens` (deterministic, as on pvetest3) and `pair::tests::roots_cloned_while_the_legs_are_laid_leave_the_golden_whole` (the race), each checking #370's check and the golden's bytes after each step.
 
-Ask 2 (repair online): a slot let go may already be erased (#286). The golden is laid again by an install or a stage. A slot only miscounted is given back by the next start (#370's reclaim). Fixing the cause makes neither happen.
+Ask 2 (repair online): `golden_slots_counted_or_repaired` sets a slot recorded as another volume's right when the check finds it. A slot named by two or more maps gets that count; one named only by the golden is given back to it. A slot already let go is not repaired, since it may be erased (#286); that golden is laid again by an install or a stage.
+
+Verified: check.sh ALL PASS at e9c61646 (1672 tests). The two new tests failed without the fix (97bec8c7, the tests alone: `(3, 3)` recorded as another volume's after the root wrote).
 
 ## #775 — a local boot over an unreadable data half fell back to an install and ran diskless: stormcert-data blank, a new node CA (2026-12-03, P0, stormcos#1711, stormcert#190) — DONE
 

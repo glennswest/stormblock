@@ -641,7 +641,7 @@ impl VolumeManager {
     /// would read zeros there. `Err` names the extents.
     pub async fn check_golden_slots(&self, id: VolumeId) -> Result<(), String> {
         let lineage: HashSet<VolumeId> = self.lineage(&id).into_iter().collect();
-        Self::golden_slots_counted(&self.gem, &self.registry, id, &lineage).await
+        Self::golden_slots_counted_or_repaired(&self.gem, &self.registry, id, &lineage).await
     }
 
     /// [`check_golden_slots`](Self::check_golden_slots) with the manager held
@@ -657,7 +657,90 @@ impl VolumeManager {
             let lineage: HashSet<VolumeId> = m.lineage(&id).into_iter().collect();
             (lineage, m.gem.clone(), m.registry.clone())
         };
-        Self::golden_slots_counted(&gem, &registry, id, &lineage).await
+        Self::golden_slots_counted_or_repaired(&gem, &registry, id, &lineage).await
+    }
+
+    /// The check, and where it finds slots recorded as another volume's,
+    /// those records repaired online and the check made again (#760 ask 2):
+    /// the bytes are still the golden's, only the table's owner or count is
+    /// wrong, and waiting for a restart (#370's reclaim) let the next delete
+    /// free them. A slot already let go is not repaired: its bytes may be
+    /// overwritten (#487).
+    async fn golden_slots_counted_or_repaired(
+        gem: &Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
+        registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
+        id: VolumeId,
+        lineage: &HashSet<VolumeId>,
+    ) -> Result<(), String> {
+        match Self::golden_slots_counted(gem, registry, id, lineage).await {
+            Err(why) if why.contains("another volume's") => {
+                match Self::repair_golden_slots(gem, registry, id, lineage).await {
+                    Ok(0) => Err(why),
+                    Ok(n) => {
+                        tracing::warn!("volume {id}: {n} slot(s) recorded as another volume's set right online (#760): {why}");
+                        Self::golden_slots_counted(gem, registry, id, lineage).await
+                    }
+                    Err(e) => Err(format!("{why}; not repaired: {e}")),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Set right each slot a golden maps that its slab records as another
+    /// volume's with a count of one (#760): with every map in memory and the
+    /// maps and the table locked, a slot two or more maps name gets that
+    /// count; one only the golden names is given back to the golden (what a
+    /// restore's reclaim does, #370). Counts are only raised: a count too
+    /// high costs a needless copy, never data. Returns the slots repaired.
+    async fn repair_golden_slots(
+        gem: &Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
+        registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
+        id: VolumeId,
+        lineage: &HashSet<VolumeId>,
+    ) -> Result<usize, String> {
+        let _pin = gem::pin_resident(gem).await.map_err(|e| format!("the maps do not load: {e}"))?;
+        let g = gem.write().await;
+        let mut reg = registry.write().await;
+        let legs: Vec<(u64, gem::Leg)> = match g.volume_extents(&id) {
+            Some(it) => it.flat_map(|(v, loc)| loc.legs().map(move |l| (v, l)).collect::<Vec<_>>()).collect(),
+            None => return Ok(0),
+        };
+        let mut bad: Vec<(u64, gem::Leg, u32)> = Vec::new();
+        for (vext, leg) in legs {
+            let Some(slab) = reg.get(&leg.slab_id) else { continue };
+            if let Some(s) = slab.get_slot(leg.slot_idx).await {
+                if s.state.is_owned() && !(lineage.contains(&s.volume_id) || s.ref_count >= 2) {
+                    bad.push((vext, leg, s.ref_count));
+                }
+            }
+        }
+        let named = g.count_naming(&bad.iter().map(|(_, l, _)| *l).collect());
+        let mut done = 0usize;
+        for (vext, leg, refs) in bad {
+            let n = named.get(&leg).copied().unwrap_or(0);
+            let Some(slab) = reg.get_mut(&leg.slab_id) else { continue };
+            let r = if n >= 2 {
+                let mut r = Ok(());
+                for _ in refs..n {
+                    r = slab.inc_ref(leg.slot_idx).await;
+                    if r.is_err() {
+                        break;
+                    }
+                }
+                r
+            } else {
+                slab.reassign_slot(leg.slot_idx, id, vext).await
+            };
+            match r {
+                Ok(()) => done += 1,
+                Err(e) => tracing::warn!(
+                    "volume {id} extent {vext}: slot {}:{} not set right: {e}",
+                    leg.slab_id.0, leg.slot_idx
+                ),
+            }
+        }
+        Ok(done)
     }
 
     async fn golden_slots_counted(
@@ -6009,10 +6092,11 @@ mod redundancy_tests {
     }
 
     /// #370, a node already in the state: a golden's slot recorded as its
-    /// clone's with a count of one. The golden is refused (sealing, serving)
-    /// until a restart, which keeps the mapping and gives the slot back.
+    /// clone's with a count of one. Since #760 the check sets it right
+    /// online (the slot given back to the golden), so the clone's delete no
+    /// longer frees it; a restart keeps the mapping as before.
     #[tokio::test]
-    async fn a_golden_slot_recorded_as_its_clones_is_refused_then_given_back() {
+    async fn a_golden_slot_recorded_as_its_clones_is_set_right_online_and_kept() {
         let d = dir();
         let meta = d.join("meta");
         let slot = 4096u64;
@@ -6035,8 +6119,17 @@ mod redundancy_tests {
             cv.write(0, &vec![0x6Cu8; slot as usize]).await.unwrap();
             cv.flush().await.unwrap();
             mgr.persist().await;
-            let why = mgr.check_golden_slots(g).await.expect_err("an uncounted slot is found");
-            assert!(why.contains("1 extent(s)") && why.contains("(0)"), "{why}");
+            // Set right online (#760 ask 2): the slot given back to the
+            // golden, its bytes the golden's.
+            mgr.check_golden_slots(g).await.expect("repaired online, not refused until a restart");
+            let owner = mgr.registry.read().await.get(&a_id).unwrap().owner(leg.slot_idx).await.map(|o| o.0);
+            assert_eq!(owner, Some(g), "the slot is the golden's again");
+            let mut buf = vec![0u8; slot as usize];
+            mgr.get_volume(&g).unwrap().read(0, &mut buf).await.unwrap();
+            assert!(buf.iter().all(|x| *x == 0x4C));
+            mgr.delete_volume(c).await.unwrap();
+            mgr.check_golden_slots(g).await.expect("the clone's delete leaves the golden counted");
+            mgr.persist().await;
             (g, vec![pa])
         };
         let mut mgr = VolumeManager::with_data_dir(slot, meta.clone()).unwrap();
