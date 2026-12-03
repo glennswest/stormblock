@@ -504,7 +504,10 @@ mod tests {
             }
         }
         let r = job.await.unwrap();
-        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        // A root deleted while the job had it listed is said and skipped, as
+        // on pvetest3 (`… has been deleted`): not a problem of the golden's.
+        let real: Vec<&String> = r.problems.iter().filter(|p| !p.contains("has been deleted")).collect();
+        assert!(real.is_empty(), "{real:?}");
         VolumeManager::persist_detached(&vm).await;
         golden_whole(&vm, golden, &bytes, "after the legs job and the roots").await;
         // Every root that is left deleted: the golden keeps every slot.
