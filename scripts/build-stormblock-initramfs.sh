@@ -7453,8 +7453,17 @@ root_fallback() { # why
     while pid_alive "$STORMBLOCK_PID" && [ $_w -lt 15 ]; do sleep 1; _w=$((_w + 1)); done
     kill -9 "$STORMBLOCK_PID" 2>/dev/null
     _w=0
-    while [ -e "$ROOTDEV" ] && [ $_w -lt 15 ]; do sleep 1; _w=$((_w + 1)); done
-    [ -e "$ROOTDEV" ] && echo "  WARNING: $ROOTDEV is still there after the engine stopped"
+    while [ -e "$ROOTDEV" ] && [ $_w -lt "${ROOT_GONE_WAIT:-15}" ]; do sleep 1; _w=$((_w + 1)); done
+    # Its devices were released for recovery, not deleted (#763: pvetest1
+    # 14.11): /dev/ublkb0 stayed, the wait below took it for the claimed
+    # image's root, and the next engine died on every id. With their server
+    # gone nothing adopts them: removed here, by the kernel's own word on who
+    # serves each (a live process's, the node-data set's, is left).
+    if [ -e "$ROOTDEV" ]; then
+        echo "  $ROOTDEV is still there after the engine stopped: removing the devices it left (#763)"
+        "${STORM_UBLK_BIN:-/usr/sbin/stormblock}" ublk-clear-orphans 2>&1 | sed 's/^/  /'
+        [ -e "$ROOTDEV" ] && echo "  WARNING: $ROOTDEV is still there after the engine stopped"
+    fi
     kill "$FOLLOW_PID" 2>/dev/null
     unset STORMBLOCK_RESUME_SOURCE
     export STORMBLOCK_RELAY_SYSTEM_HALF=1
@@ -7520,6 +7529,17 @@ mount_root() {
 if [ -n "$ROOT_RO" ]; then
     echo "  the root is mounted read-only (ro on the command line)"
 fi
+# What a root that would not mount holds (#763: pvetest1 14.11 said only
+# "Invalid argument", pvetest2 14.12 "No such device or address"): its
+# size and block size as the kernel has them, the bytes where erofs and
+# ext4 keep their magic, and the kernel's last lines.
+root_mount_report() { # device
+    _rn="${1##*/}"
+    echo "  $1: $(cat /sys/block/$_rn/size 2>/dev/null || echo '?') sectors, logical block $(cat /sys/block/$_rn/queue/logical_block_size 2>/dev/null || echo '?') B"
+    echo "  $1 at 1024 (erofs magic e2 e1 f5 e0): $(dd if="$1" bs=1 skip=1024 count=4 2>/dev/null | od -An -tx1 2>/dev/null | tr -s ' ' || echo unreadable)"
+    echo "  $1 at 1080 (ext4 magic 53 ef): $(dd if="$1" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 2>/dev/null | tr -s ' ' || echo unreadable)"
+    dmesg 2>/dev/null | tail -n 5 | sed 's/^/  kernel: /'
+}
 # --- END root mode
 
 if [ -n "$OVERLAY" ]; then
@@ -7530,6 +7550,7 @@ if [ -n "$OVERLAY" ]; then
     echo "Overlay root: lower=$ROOTDEV upper=$OVERLAY"
     mkdir -p /run/stormblock/lower /run/stormblock/rw
     if ! mount_root "$ROOTDEV" /run/stormblock/lower; then
+        root_mount_report "$ROOTDEV"
         if root_fallback "$ROOTDEV would not mount" && wait_root && [ -b "$ROOTDEV" ]; then
             mount_root "$ROOTDEV" /run/stormblock/lower \
                 || { echo "FATAL: Failed to mount overlay lower (the claimed image too)"; rescue_shell; }
@@ -7561,6 +7582,7 @@ if [ -n "$OVERLAY" ]; then
 else
     if ! mount_root "$ROOTDEV" /sysroot; then
         # A root that is there and will not mount (#244).
+        root_mount_report "$ROOTDEV"
         if root_fallback "$ROOTDEV would not mount" && wait_root && [ -b "$ROOTDEV" ]; then
             echo "Root device ready: $ROOTDEV (the claimed image)"
             mount_root "$ROOTDEV" /sysroot \

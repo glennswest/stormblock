@@ -57,7 +57,7 @@ run() {
         : > "$ENGINE_LOG"
         GUESS=""
         CLAIM_GIVES="nvme-tcp://forge:4420/nqn.test:host:server1?nsid=2"
-        unset STORMBLOCK_RELAY_SYSTEM_HALF STORMBLOCK_KEEP_DATA_HALF
+        unset STORMBLOCK_RELAY_SYSTEM_HALF STORMBLOCK_KEEP_DATA_HALF STORM_UBLK_BIN ROOT_GONE_WAIT
         ROOT_FALLBACK_DONE=""; ROOT_FAILED_AS=""
         STORMBLOCK_RESUME_SOURCE=left-over
         export STORMBLOCK_RESUME_SOURCE
@@ -144,6 +144,25 @@ grep -q "already the fallback" "$WORK/out" && { echo "  FAIL: said as a second f
 r=$(run)
 check "the fallback install keeps the data half or stops (STORMBLOCK_KEEP_DATA_HALF)" "1" \
     "$(sed -n 's/.*KEEP=\(.*\)$/\1/p' "$WORK/keep")"
+
+# #763: pvetest1 14.11. The engine whose root would not mount released its
+# devices for recovery; /dev/ublkb0 stayed, was taken for the claimed
+# image's root, and the next engine died on every id. The fallback removes
+# what the stopped engine left before the next one starts.
+printf '#!/bin/sh\necho "removed /dev/ublkb0 (its server is gone) (#763)"\nrm -f "%s"\necho called >> "%s"\n' \
+    "$WORK/ublkb0" "$WORK/cleared" > "$WORK/clear"
+chmod +x "$WORK/clear"
+: > "$WORK/ublkb0"
+r=$(run ROOTDEV="$WORK/ublkb0" ROOT_GONE_WAIT=1 STORM_UBLK_BIN="$WORK/clear")
+check "a root device left behind: the stopped engine's devices removed, then the fallback" \
+    "0|$C1|/dev/sda|1|1|0|stopped|" "$r"
+[ -s "$WORK/cleared" ] && [ ! -e "$WORK/ublkb0" ] && echo "  ok: ublk-clear-orphans ran, the old root is gone" \
+    || { echo "  FAIL: the old root was not removed"; fail=1; }
+grep -q "removing the devices it left" "$WORK/out" && echo "  ok: says so" || { echo "  FAIL: removal silent"; fail=1; }
+grep -q "WARNING: .* is still there" "$WORK/out" && { echo "  FAIL: warned though removed"; fail=1; } || echo "  ok: no warning once removed"
+rm -f "$WORK/cleared"
+r=$(run ROOT_GONE_WAIT=1 STORM_UBLK_BIN="$WORK/clear")
+[ -e "$WORK/cleared" ] && { echo "  FAIL: cleared with no root left behind"; fail=1; } || echo "  ok: nothing removed when the root went with its engine"
 
 r=$(run BOOT_MODE=iscsi)
 check "iSCSI mode: no fallback" "1|/dev/sda2|||0|0|alive|left-over" "$r"

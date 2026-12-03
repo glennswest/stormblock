@@ -1593,6 +1593,32 @@ pub fn remove(dev_id: u32) -> DriveResult<()> {
         .map_err(|e| DriveError::Other(anyhow::anyhow!("deleting /dev/ublkb{dev_id}: {e}")))
 }
 
+/// Remove the devices among `ids` whose server is gone (#763), and say
+/// which: in the initramfs, a device on an id this boot wants with no live
+/// server is an engine of this boot that stopped (a fallback's predecessor,
+/// whose devices were released for recovery) and that nothing will adopt.
+/// One a live process serves (#605: the node-data set) is never touched.
+/// Returns the ids removed and those still live.
+pub fn clear_orphans(ids: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let dead: Vec<u32> = orphans().unwrap_or_default().into_iter().map(|(id, _)| id).collect();
+    let mut removed = Vec::new();
+    let mut live = Vec::new();
+    for &id in ids {
+        if !dead.contains(&id) {
+            live.push(id);
+            continue;
+        }
+        match remove(id) {
+            Ok(()) => removed.push(id),
+            Err(e) => {
+                tracing::warn!("/dev/ublkb{id}: its server is gone and it would not be removed: {e}");
+                live.push(id);
+            }
+        }
+    }
+    (removed, live)
+}
+
 /// Devices whose server process is gone (#135): `(id, the pid it had)`. A
 /// report only; whether to remove one is the caller's (see [`remove`]).
 pub fn orphans() -> DriveResult<Vec<(u32, i32)>> {

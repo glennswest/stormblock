@@ -624,6 +624,11 @@ enum SubCommand {
         #[arg(long, default_value = crate::install_progress::RUN)]
         run: std::path::PathBuf,
     },
+    /// Remove the ublk devices whose server process is gone (#763): what
+    /// `/init`'s root fallback runs once the engine whose root would not
+    /// mount has stopped, so neither the next engine nor the wait for its
+    /// root finds the old ones. A device a live process serves is left.
+    UblkClearOrphans,
     /// The power button while the initramfs runs (#635): a press (a
     /// person's, or a BMC's soft off) stops the storage engine and the
     /// screen, syncs and powers off, instead of nothing until the power is
@@ -1601,6 +1606,23 @@ pub async fn run() -> anyhow::Result<()> {
             }
             SubCommand::InstallStatus { listen, run } => {
                 return crate::install_progress::serve(listen, run.clone()).await;
+            }
+            SubCommand::UblkClearOrphans => {
+                #[cfg(target_os = "linux")]
+                {
+                    let ids: Vec<u32> = crate::drive::ublk::orphans().unwrap_or_default().into_iter().map(|(id, _)| id).collect();
+                    let (removed, left) = crate::drive::ublk::clear_orphans(&ids);
+                    for id in &removed {
+                        println!("  removed /dev/ublkb{id} (its server is gone) (#763)");
+                    }
+                    if !left.is_empty() {
+                        anyhow::bail!(
+                            "ublk device(s) with no server not removed: {}",
+                            left.iter().map(|d| format!("/dev/ublkb{d}")).collect::<Vec<_>>().join(" ")
+                        );
+                    }
+                }
+                return Ok(());
             }
             SubCommand::PowerButton { run } => {
                 let r = run.clone();
@@ -12314,7 +12336,22 @@ async fn handle_boot_local(
         // their index, so none can move: refused whole, named.
         let wanted: Vec<u32> = exports.iter().map(|(d, _, _)| *d).collect();
         let live = crate::drive::ublk::devices().unwrap_or_default();
-        let taken = crate::drive::ublk::clashes(&wanted, &live);
+        let mut taken = crate::drive::ublk::clashes(&wanted, &live);
+        if !taken.is_empty() {
+            // A failed boot's devices (#763: pvetest1 14.11, the root that
+            // would not mount; its engine stopped and released them for
+            // recovery, and the fallback died on every id): no server, so
+            // nothing adopts them. Removed; a live one is still refused.
+            let (removed, still) = crate::drive::ublk::clear_orphans(&taken);
+            if !removed.is_empty() {
+                println!(
+                    "  {} ublk device(s) of an engine that stopped removed, their ids wanted here: {} (#763)",
+                    removed.len(),
+                    removed.iter().map(|d| format!("/dev/ublkb{d}")).collect::<Vec<_>>().join(" ")
+                );
+            }
+            taken = still;
+        }
         if !taken.is_empty() {
             let names: Vec<String> = exports
                 .iter()

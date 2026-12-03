@@ -4,6 +4,22 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #763 — a root that would not mount; the fallback died on the failed engine's ublk ids (2026-12-03, P1; pvetest1 14.11, pvetest2 14.12)
+
+**Defect 2: the fallback (fixed).**
+- `root_fallback` SIGTERMs the engine whose root would not mount. boot-local's devices are recoverable (`UBLK_F_USER_RECOVERY`, so the node engine can adopt them), so SIGTERM releases them for recovery and deletes none ("89 of 89 released", then "/dev/ublkb0 is still there").
+- /init's `wait_root` then took the old /dev/ublkb0 for the claimed image's root ("Root device ready: /dev/ublkb0 (the claimed image)"). The new engine refused every id (#605's check) and the node went dark.
+- Now:
+  - `root_fallback` runs `stormblock ublk-clear-orphans` when ROOTDEV is still there after the stop. That removes every device whose server is gone; a live process's (the node-data set's) is left.
+  - boot-local removes orphaned devices on ids it wants before #605's refusal (`ublk::clear_orphans`). A live clash is still FATAL.
+  - Test: tests/initramfs-root-fallback.sh (a root left behind is removed; nothing is removed when the root went with its engine).
+
+**Defect 1: the root that would not mount.**
+- pvetest1: EINVAL, after the install gate's deliberate power cut ("durability: write 300 objects, then cut the power") ~5 min after the flow-over finished and validated.
+- pvetest2: ENXIO, after clean SIGTERM shutdowns (#768).
+- The engine's lines for those boots are gone: stormcentral's syslog keeps less than 6 days, and only the console remains. It shows no missing-slab or dropped-extent line for the root. The records keep a volume's block size either way, V8 or V9, so that hypothesis is ruled out.
+- Not settled from the evidence left. /init now prints what a root that would not mount holds: its sectors and logical block size from sysfs, the bytes at erofs's and ext4's magic, and the kernel's last lines (`root_mount_report`). The next occurrence names the cause.
+
 ## #761 — a boot-time delete held the extent map and the registry on a table write to a stuck node-data set (2026-12-03, P1; forge1 14.11)
 
 **What the SOL log shows (`forge1-20261127-155508.log`).**

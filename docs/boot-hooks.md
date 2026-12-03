@@ -457,9 +457,17 @@ back. It does so only when all of these hold:
 - the machine's name is not a guess (#249).
 
 The fallback:
-- says `ROOT FAILED: …` and `FALLING BACK: …` on every console;
-- stops the engine (SIGTERM, which tears its ublk devices down, then
-  SIGKILL after 15 s) and waits for the root device to go;
+- says `ROOT FAILED: …` on every console; for a root that will not mount,
+  it also prints what the device holds: its size and logical block size,
+  the bytes at erofs's and ext4's magic, and the kernel's last lines
+  (#763). Then it says `FALLING BACK: …`;
+- stops the engine (SIGTERM, then SIGKILL after 15 s) and waits for the
+  root device to go. The engine's devices are recoverable, so SIGTERM
+  releases them rather than deleting them. If the root device is still
+  there, `stormblock ublk-clear-orphans` removes every device whose server
+  is gone (#763: pvetest1's fallback took the old `/dev/ublkb0` for its root
+  and died on every id). The new engine also removes such devices on the
+  ids it wants; one a live process serves is still refused (#605);
 - boots the image claimed for this machine, claiming one if this boot has
   none yet;
 - installs it over the disk (`INSTALL_OVER` = the disk, not the partition)
