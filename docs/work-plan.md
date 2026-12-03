@@ -4,6 +4,41 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #775 — a local boot over an unreadable data half fell back to an install and ran diskless: stormcert-data blank, a new node CA (2026-12-03, P0, stormcos#1711, stormcert#190)
+
+**Root cause (forge1-p2's syslog at stormcentral).** Not late drives: at
+13:47:58Z the node-data set came up optimal over sda3..sdd3 at
+`/dev/ublkb65535`. boot-local then stopped on `read slab metadata from
+/dev/ublkb65535: metadata page 4 is named twice or past the region` (data slab
+7d729055). /init said `ROOT FAILED`, and `root_fallback` (#244) booted the
+claimed image (nsid 104) and installed over the set. The install refused the
+data half (#756: `the records of slab 7d729055 do not read`), so the node ran
+**diskless**, from the appliance clone. That clone's `stormcert-data` is the
+release's blank: mounted, empty, a new CA. How the records were torn: the
+shutdown at 01:19:06Z. The engine got SIGTERM; 1.8 s later the set answered
+ENOSPC to the erase writes on slab 7d729055, then EIO to a flush (ridethrough
+saw it "answer again" 0 ms later), and the state capture found no ext4. The
+set's server (`stormraid serve`, started by /init and outliving switch_root)
+was stopped beside the engine, not after it, while the engine was still
+writing records.
+
+**Fix here (stormblock):**
+1. boot-local: a data slab whose records do not read is said as `DATA HALF
+   UNREADABLE` (slab, device, error). /init's `root_fallback` never installs
+   over such a half: it stops by name, and the data half and its volumes are
+   left untouched.
+2. A fallback install (`STORMBLOCK_KEEP_DATA_HALF=1`, set by
+   `root_fallback`) never runs diskless: a flow-over refused on it is fatal,
+   never a node on the clone's blank kept volumes.
+3. A local boot of a system half whose data partner is on no drive here waits
+   for it, bounded (`rd.stormblock.data-wait=`, default 180 s) and said each
+   10 s, serving the node-data set again as its members come. If it never
+   comes: `MISSING DATA HALF`, stop by name.
+4. Restore steps for forge1 in the issue: the data half is untouched.
+
+Not here: the stop order. The node-data set's server has to outlive the
+engine's last write (stormcos/stormpump), filed apart.
+
 ## #772 — named forge client certificates: scopes on every request, the node-CA CRL, last-used (2026-12-03, P0, stormcentral#1996) — DONE
 
 The contract is stormcos@d9677b4 (stormcos#1709): `CN=forge-client:<name>`, O
