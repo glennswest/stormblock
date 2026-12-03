@@ -573,7 +573,17 @@ impl MetaV2 {
             }
         }
         let Some(sb) = best else { return Ok(None) };
-        let mut s = MetaV2 {
+        let mut s = MetaV2::at(dev, base, layout, sb);
+        if s.root != EMPTY {
+            s.mark_reachable().await?;
+        }
+        s.replay().await?;
+        Ok(Some(s))
+    }
+
+    /// A store as `sb` names it, nothing read yet.
+    fn at(dev: Arc<dyn BlockDevice>, base: u64, layout: Layout, sb: Superblock) -> MetaV2 {
+        MetaV2 {
             dev,
             base,
             layout,
@@ -591,12 +601,66 @@ impl MetaV2 {
             internal: HashMap::new(),
             hint: 0,
             limit: layout.page_count,
-        };
-        if s.root != EMPTY {
-            s.mark_reachable().await?;
         }
-        s.replay().await?;
-        Ok(Some(s))
+    }
+
+    /// Every entry this tree still names, read past its faults (#775): a
+    /// page named twice is read once, a page that does not decode is said
+    /// and skipped, the log replayed as far as it reads. Read-only, for
+    /// `slab salvage`: what it returns may be short, never is it written.
+    async fn salvage_scan(&mut self, notes: &mut Vec<String>) -> Vec<(Key, Vec<u8>)> {
+        let mut out: BTreeMap<Key, Vec<u8>> = BTreeMap::new();
+        if self.root != EMPTY {
+            let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            let mut twice = 0usize;
+            let mut stack = vec![self.root];
+            while let Some(p) = stack.pop() {
+                if p >= self.layout.page_count {
+                    notes.push(format!("page {p} is past the region ({} pages): skipped", self.layout.page_count));
+                    continue;
+                }
+                if !seen.insert(p) {
+                    twice += 1;
+                    if twice <= 8 {
+                        notes.push(format!("page {p} is named twice: read once"));
+                    }
+                    continue;
+                }
+                match self.read_page(p).await {
+                    Ok(Node::Leaf(entries)) => {
+                        for (k, v) in entries {
+                            out.entry(k).or_insert(v);
+                        }
+                    }
+                    Ok(Node::Internal { children, .. }) => {
+                        for (_, c) in children.iter().rev() {
+                            stack.push(*c);
+                        }
+                    }
+                    Err(e) => notes.push(format!("page {p} does not read ({e}): skipped")),
+                }
+            }
+            if twice > 8 {
+                notes.push(format!("{twice} pages named twice in all"));
+            }
+        }
+        if let Err(e) = self.replay().await {
+            notes.push(format!("the log replays only in part: {e}"));
+        }
+        // As `scan`: the tree's entries less the volumes the log dropped,
+        // then the log's puts (a volume made again after its drop stays).
+        out.retain(|k, _| !self.overlay.dropped.contains(&k.vol()));
+        for (k, v) in &self.overlay.puts {
+            match v {
+                Some(v) => {
+                    out.insert(*k, v.clone());
+                }
+                None => {
+                    out.remove(k);
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     pub fn usage(&self) -> Usage {
@@ -1372,6 +1436,58 @@ pub async fn read_slab(slab: &crate::drive::slab::Slab) -> io::Result<Option<Vol
         return Ok(None);
     }
     document_of(entries).map(Some)
+}
+
+/// What one superblock of a v2 region still names (#775), read only.
+pub struct Salvaged {
+    /// `A` or `B`: the region's first or second superblock.
+    pub which: char,
+    pub generation: u64,
+    /// The newer of the two that check: what an engine opens.
+    pub newest: bool,
+    /// Whether its tree reads as the engine reads it, and if not, why.
+    pub strict: Result<(), String>,
+    /// The document read past the tree's faults.
+    pub doc: Result<VolumeMetadata, String>,
+    /// What was skipped or read once on the way.
+    pub notes: Vec<String>,
+}
+
+/// Each superblock of a slab's v2 metadata region, and what its tree still
+/// names (#775: forge1's data half, `metadata page 4 is named twice`). Read
+/// only: nothing on the device is written. An engine opens only the newest
+/// superblock and refuses a tree with a fault; this reads both, past faults,
+/// so what the records still say can be told and a volume copied off.
+pub async fn salvage_slab(slab: &crate::drive::slab::Slab) -> io::Result<Vec<Salvaged>> {
+    if slab.format_version() != crate::drive::slab::SLAB_VERSION_2 {
+        return Err(err("not a format v2 slab: its records are two whole copies, read by `slab volumes`"));
+    }
+    let Some((dev, base, size)) = slab.metadata_region() else {
+        return Err(err("the slab keeps no volume records"));
+    };
+    let layout = Layout::for_size(size)?;
+    let mut sbs = Vec::new();
+    let mut b = vec![0u8; PAGE as usize];
+    for (i, which) in ['A', 'B'].into_iter().enumerate() {
+        if dev.read(base + i as u64 * PAGE, &mut b).await.is_err() {
+            continue;
+        }
+        if let Some(sb) = Superblock::from_bytes(&b).filter(|sb| sb.layout == layout) {
+            sbs.push((which, sb));
+        }
+    }
+    let newest = sbs.iter().map(|(_, sb)| sb.gen).max();
+    let mut out = Vec::new();
+    for (which, sb) in sbs {
+        let mut strict = MetaV2::at(dev.clone(), base, layout, sb);
+        let strict = if strict.root == EMPTY { Ok(()) } else { strict.mark_reachable().await.map_err(|e| e.to_string()) };
+        let mut s = MetaV2::at(dev.clone(), base, layout, sb);
+        let mut notes = Vec::new();
+        let entries = s.salvage_scan(&mut notes).await;
+        let doc = document_of(entries).map_err(|e| e.to_string());
+        out.push(Salvaged { which, generation: sb.gen, newest: Some(sb.gen) == newest, strict, doc, notes });
+    }
+    Ok(out)
 }
 
 /// Take these volumes' records out of a slab's document, in either format

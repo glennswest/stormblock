@@ -1337,6 +1337,8 @@ for param in $(cat /proc/cmdline); do
         rd.stormblock.readtest=*)    READTEST="${param#*=}" ;;
         # The write cliff before a lay (#661): off, or the GiB to write.
         rd.stormblock.writecliff=*)  WRITECLIFF="${param#*=}" ;;
+        # How long a local boot waits for a data half that is late (#775).
+        rd.stormblock.data-wait=*)   DATA_WAIT="${param#*=}" ;;
         rd.stormblock.meta=*)        META="${param#*=}" ;;
         rd.stormblock.overlay=*)     OVERLAY="${param#*=}" ;;
         rd.stormblock.image-store=*) IMAGE_STORE="${param#*=}" ;;
@@ -1700,6 +1702,53 @@ partner_of() { # drive -> the drive holding this node's other half; 1 when none
 }
 carries_system_half() { # drive -> 0 when one of its slabs is a system slab
     "${STORM_STORMBLOCK:-/usr/sbin/stormblock}" slab list "$1" 2>/dev/null | grep -q "role=system"
+}
+# A system half whose data half is on no drive here yet (#775). Its kept
+# volumes (stormcert-data, the node's records) are in that data half, and no
+# local boot puts a blank in its place: the boot waits for its drives, bounded
+# and said, then stops by name. Only an install lays or seeds a data half.
+# The drive holds a system half and no data half of its own (a system pair's
+# drive carries both, #350), and the partner its records name is not found.
+data_partner_missing() { # drive -> 0 when its data half is on no drive here
+    carries_system_half "$1" || return 1
+    "${STORM_STORMBLOCK:-/usr/sbin/stormblock}" slab list "$1" 2>/dev/null | grep -q "role=data" && return 1
+    _dm_also=""
+    for _dm_a in ${STORAGE_SERVED:-} ${STORAGE_PLAIN:-}; do _dm_also="$_dm_also --also $_dm_a"; done
+    # shellcheck disable=SC2086
+    "${STORM_STORMBLOCK:-/usr/sbin/stormblock}" slab partner "$1" $_dm_also 2>/dev/null | grep -q "is on no drive here"
+}
+# What is looked at again between tries: a storage: layout's set, served once
+# its members have come (late SAS drives on a cold power-on).
+data_half_rescan() {
+    if [ -z "${STORAGE_SERVED:-}" ] && command -v storage_serve >/dev/null 2>&1; then
+        STORAGE_PLAIN=""; STORAGE_PLAIN_DISKS=""; STORAGE_MEMBER_DISKS=""
+        storage_serve
+    fi
+}
+DATA_HALF_MISSING=""
+data_half_wait() { # drive -> PARTNER and 0 once its data half is here; 1 after the wait
+    _dw_max="${DATA_WAIT:-180}"; _dw_step="${DATA_WAIT_STEP:-5}"; _dw=0; _dw_said=0
+    case "$_dw_max" in ''|*[!0-9]*) _dw_max=180 ;; esac
+    _dw_slab=$("${STORM_STORMBLOCK:-/usr/sbin/stormblock}" slab partner "$1" 2>/dev/null | sed -n 's/.*(slab \(.*\)) is on no drive here.*/\1/p' | head -n 1)
+    echo "WAITING FOR THE DATA HALF: $1 holds this node's system half; its data half (slab ${_dw_slab:-?})"
+    echo "  is on no drive here yet. Waiting up to ${_dw_max}s for its drives (rd.stormblock.data-wait=, #775)."
+    while [ "$_dw" -lt "$_dw_max" ]; do
+        sleep "$_dw_step"; _dw=$((_dw + _dw_step))
+        [ "$_dw_step" -gt 0 ] || _dw=$((_dw + 1))
+        data_half_rescan
+        if PARTNER=$(partner_of "$1"); then
+            echo "  data half: $PARTNER, after ${_dw}s"
+            return 0
+        fi
+        if [ $((_dw - _dw_said)) -ge 10 ]; then
+            echo "  still no data half for $1: ${_dw}s of ${_dw_max}s"
+            _dw_said=$_dw
+        fi
+    done
+    PARTNER=""
+    DATA_HALF_MISSING="$1's data half (slab ${_dw_slab:-?}) is on no drive here after ${_dw_max}s"
+    echo "MISSING DATA HALF: $DATA_HALF_MISSING"
+    return 1
 }
 # The system drive named on the command line (#402), for a machine whose
 # drives nothing has designated yet (a fresh pair): `rd.stormblock.system=`.
@@ -4622,6 +4671,10 @@ if [ "$BOOT_MODE" = "local" ]; then
                     PARTNER="$_pd"
                 fi
                 PAIRED_SLAB="$SLAB"
+            elif data_partner_missing "$_pd" && data_half_wait "$_pd"; then
+                # Late, and here now (#775): the boot goes on as with it.
+                echo "$_pd holds this node's system half, $PARTNER its data half (#402)"
+                PAIRED_SLAB="$SLAB"
             else
                 PARTNER=""
                 # One drive of a system pair, its other missing (#350): it
@@ -4861,11 +4914,32 @@ if [ "$BOOT_MODE" = "local" ]; then
             ;;
         esac
     fi
+    # A local boot never runs without its data half (#775): neither the
+    # appliance's image in its place (diskless: every kept volume a blank)
+    # nor a fresh one laid. Only an install the appliance asks for (its
+    # ticket), a diagnostic boot or a recovery override (both touch no
+    # drive) go on, and say so.
+    if [ -n "${DATA_HALF_MISSING:-}" ]; then
+        if [ -e "${STORM_INSTALL_TICKET:-/run/stormblock/install.json}" ]; then
+            echo "  MISSING DATA HALF, and ${BOOTHOST:-the appliance} asks for an install: the install lays one (#775)"
+        elif [ -n "${DIAGNOSTIC:-}" ] || [ "${OVERRIDE:-}" = recovery ]; then
+            echo "  MISSING DATA HALF: this boot touches no local drive and runs the claimed image (#775)"
+        else
+            PROBE_STOP="missing data half: $DATA_HALF_MISSING"
+            DATA_HALF_STOP=1
+        fi
+    fi
     # --- END local-slab probe
 
     # The disk cannot boot this node and there is no appliance to boot from
     # instead (#294): say so, with what the disk holds, rather than handing
     # it to `boot-local` to fail on the first missing volume.
+    if [ -n "${DATA_HALF_STOP:-}" ]; then
+        echo "FATAL: $PROBE_STOP."
+        echo "  Nothing is put in its place: no blank, no image from the appliance (#775)."
+        echo "  Bring its drives back and boot again; an install (intent install) lays a new one."
+        rescue_shell
+    fi
     if [ -n "$PROBE_STOP" ]; then
         echo "FATAL: $PROBE_STOP."
         echo "  ${SLAB} holds: $(disk_release "$SLAB")"
@@ -7317,6 +7391,7 @@ engine_report() { # lines
 # is kept (#311). A second failure stops as before. Answers 0 when a new
 # engine is running, 1 (with why) when this boot does not fall back.
 ROOT_FALLBACK_DONE=""
+ROOT_FAILED_AS=""
 # Running, as opposed to gone or exited and not yet waited for: `kill -0`
 # answers yes for a zombie, and nothing here waits for the engine.
 pid_alive() { # pid
@@ -7325,6 +7400,19 @@ pid_alive() { # pid
 }
 root_fallback() { # why
     echo "ROOT FAILED: $1"
+    # A data half whose records do not read is no reason to install (#775).
+    # forge1 on 2026-12-03: the install refused it (#756), the node ran
+    # diskless from the claimed image, and its kept stormcert-data was that
+    # image's blank - a new node CA. Stopped here by name, with the data half
+    # and its volumes untouched: what it holds is recovered, never replaced.
+    if grep -q 'DATA HALF UNREADABLE' "$ENGINE_LOG" 2>/dev/null; then
+        ROOT_FAILED_AS="data half unreadable"
+        echo "  NOT FALLING BACK: this node's data half does not read:"
+        grep 'DATA HALF UNREADABLE' "$ENGINE_LOG" | tail -n 1 | sed 's/^/  /'
+        echo "  An install would refuse it and run this node diskless, every kept volume"
+        echo "  a blank. Nothing was written to it; its records are to be recovered (#775)."
+        return 1
+    fi
     if [ -n "$ROOT_FALLBACK_DONE" ]; then
         echo "  already the fallback this boot - stopping here"; return 1
     fi
@@ -7351,6 +7439,10 @@ root_fallback() { # why
     # Two drives (#402): over the data drive, which keeps its half.
     [ -n "${BOOT_PARTNER:-}" ] && INSTALL_OVER="$BOOT_PARTNER"
     PARTNER=""
+    # Never diskless (#775): this install keeps the data half or stops. A
+    # flow-over refused under it is fatal in boot-local, never a node on the
+    # claimed image's blank kept volumes.
+    export STORMBLOCK_KEEP_DATA_HALF=1
     echo "  FALLING BACK: booting the image $BOOTHOST assigns ($CLAIMED) and installing"
     echo "  it over $INSTALL_OVER: its system half laid again, its data half kept (#244, #311)"
     # The engine that served the failed root stands down first: its devices
@@ -7381,6 +7473,9 @@ fi
 
 if [ ! -b "$ROOTDEV" ]; then
     sleep 1   # the follower's last lines first
+    if [ -n "${ROOT_FAILED_AS:-}" ]; then
+        echo "FATAL: $ROOT_FAILED_AS - this boot stops by name, nothing put in its place (#775)"
+    fi
     echo "FATAL: root device $ROOTDEV not found after ${WAITED}s"
     echo "StormBlock PID: $STORMBLOCK_PID"
     echo "Available block devices:"

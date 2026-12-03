@@ -27,6 +27,9 @@ sed -n '/# --- BEGIN boot hook/,/# --- END boot hook/p' "$GEN" > "$WORK/hook.sh"
 sed -n '/# --- BEGIN node halves/,/# --- END node halves/p' "$GEN" > "$WORK/halves.sh"
 [ -s "$WORK/halves.sh" ] || { echo "FAIL: could not extract the node halves block"; exit 1; }
 cp "$WORK/halves.sh" "$WORK/probe.sh"
+# A test's own look between tries of the data half wait (#775), over the
+# block's: sourced after the halves, before the probe runs.
+echo '[ -n "${RESCAN_OVERRIDE:-}" ] && . "$RESCAN_OVERRIDE"' >> "$WORK/probe.sh"
 sed -n '/# --- BEGIN local-slab probe/,/# --- END local-slab probe/p' "$GEN" >> "$WORK/probe.sh"
 [ -s "$WORK/probe.sh" ] || { echo "FAIL: could not extract the local-slab probe"; exit 1; }
 sed -n '/# --- BEGIN hook takeable/,/# --- END hook takeable/p' "$GEN" > "$WORK/takeable.sh"
@@ -254,7 +257,12 @@ list)    sed -n '1p' "$answers" 2>/dev/null ;;
 volumes) shift 2; for d in "$@"; do sed -n '2,$p' "$STUB_ANSWERS/$(basename "$d")" 2>/dev/null; done ;;
 holds)   echo "$*" > "$STUB_ANSWERS/holds.args"; echo "holds? (stub)"; exit "${STUB_HOLDS:-2}" ;;
 # `slab partner` (#402): the drive named in <device>.partner, else none.
-partner) [ -s "$answers.partner" ] || exit 1; cat "$answers.partner" ;;
+# <device>.partner-gone (#775): the slab its records name, on no drive here.
+partner) if [ ! -s "$answers.partner" ]; then
+             [ -s "$answers.partner-gone" ] && echo "$3: its partner (slab $(cat "$answers.partner-gone")) is on no drive here"
+             exit 1
+         fi
+         cat "$answers.partner" ;;
 # `slab moved` (#350): the drive named in <device>.moved, else not moved (1).
 moved)   [ -s "$answers.moved" ] || { echo "$3: the system did not move off it"; exit 1; }; cat "$answers.moved" ;;
 esac
@@ -296,9 +304,15 @@ probe() { # slab-path [VOLUME] [META] -> the SLAB the probe leaves behind
         . "$WORK/identity.sh" >/dev/null 2>&1
         . "$WORK/diag.sh" >/dev/null 2>&1
         . "$WORK/claim.sh" >/dev/null 2>&1
-        . "$WORK/probe.sh" >/dev/null 2>&1
+        DATA_WAIT="${DATA_WAIT_T:-0}"; DATA_WAIT_STEP=0
+        RESCAN_OVERRIDE="$WORK/rescan.sh"
+        . "$WORK/probe.sh" > "$WORK/probe.out" 2>&1
         if [ -n "${SHOW_DIAG:-}" ]; then
             echo "$SLAB|$(cat "$STORM_RUN/mode" 2>/dev/null)|$([ -s "$STORM_RUN/unserve" ] && echo unserved)"
+            return
+        fi
+        if [ -n "${SHOW_STOP:-}" ]; then
+            echo "$SLAB|${PARTNER:-}|${DATA_HALF_STOP:-}|${PROBE_STOP:-}"
             return
         fi
         if [ -n "${SHOW_HANDED:-}" ]; then
@@ -309,6 +323,17 @@ probe() { # slab-path [VOLUME] [META] -> the SLAB the probe leaves behind
         fi
     )
 }
+
+# The drive that comes late (#775): the partner answer appears on the
+# second look.
+cat > "$WORK/rescan.sh" <<'RESCAN'
+data_half_rescan() {
+    [ -n "${LATE_T:-}" ] || return 0
+    _n=$(cat "$STUB_ANSWERS/late.n" 2>/dev/null || echo 0); _n=$((_n + 1)); echo "$_n" > "$STUB_ANSWERS/late.n"
+    [ "$_n" -ge 2 ] && echo "$LATE_T" > "$STUB_ANSWERS/ssd.partner"
+    return 0
+}
+RESCAN
 
 echo "local-slab probe:"
 
@@ -450,6 +475,31 @@ check "the data drive alone, its partner gone: the appliance decides" "" \
     "$(MOUNTS_T=state:/var/lib/state probe "$hdd")"
 check "the system drive alone: a mounted data volume is missing" "" \
     "$(MOUNTS_T=state:/var/lib/state probe "$ssd")"
+echo "$hdd" > "$WORK/answers/ssd.partner"; echo "$ssd" > "$WORK/answers/hdd.partner"
+# #775: forge1's cold power-on. The system half names its data half, and the
+# data half is on no drive here: never the appliance's image in its place
+# (diskless, every kept volume a blank), never a fresh one. Waited for,
+# bounded and said, then a stop by name.
+rm -f "$WORK/answers/hdd.partner" "$WORK/answers/ssd.partner"
+echo "11111111-2222-3333-4444-555555555555" > "$WORK/answers/ssd.partner-gone"
+r=$(SHOW_STOP=1 MOUNTS_T=state:/var/lib/state probe "$ssd")
+case "$r" in
+*"||1|missing data half: $ssd's data half (slab 11111111-2222-3333-4444-555555555555) is on no drive here after 0s")
+    check "the data half missing on a local boot: a stop by name, no appliance image" yes yes ;;
+*) check "the data half missing on a local boot: a stop by name, no appliance image ($r)" yes no ;;
+esac
+grep -q "WAITING FOR THE DATA HALF" "$WORK/probe.out" && grep -q "MISSING DATA HALF" "$WORK/probe.out" \
+    && check "  the wait and the stop are said" yes yes || check "  the wait and the stop are said" yes no
+rm -f "$WORK/answers/late.n"
+check "the data half late (a cold power-on's SAS drives): waited for, then booted with it" "$ssd|$hdd||" \
+    "$(SHOW_STOP=1 LATE_T="$hdd" DATA_WAIT_T=30 MOUNTS_T=state:/var/lib/state probe "$ssd")"
+grep -q "data half: $hdd, after" "$WORK/probe.out" && check "  its arrival is said" yes yes || check "  its arrival is said" yes no
+rm -f "$WORK/answers/ssd.partner" "$WORK/answers/late.n"
+printf '{"install": true}\n' > "$WORK/ticket"
+r=$(SHOW_STOP=1 TICKET="$WORK/ticket" STUB_CLAIM="$URI" MOUNTS_T=state:/var/lib/state probe "$ssd")
+case "$r" in *"||") check "an install asked for by the appliance goes on: it lays the data half" yes yes ;;
+*) check "an install asked for by the appliance goes on ($r)" yes no ;; esac
+rm -f "$WORK/answers/ssd.partner-gone" "$WORK/ticket"
 echo "$hdd" > "$WORK/answers/ssd.partner"; echo "$ssd" > "$WORK/answers/hdd.partner"
 check "two drives, another release: an install over the data drive" "$URI|$hdd" \
     "$(STUB_CLAIM="$URI" STUB_HOLDS=1 probe "$hdd")"

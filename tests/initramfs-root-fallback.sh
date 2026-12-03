@@ -57,7 +57,8 @@ run() {
         : > "$ENGINE_LOG"
         GUESS=""
         CLAIM_GIVES="nvme-tcp://forge:4420/nqn.test:host:server1?nsid=2"
-        unset STORMBLOCK_RELAY_SYSTEM_HALF
+        unset STORMBLOCK_RELAY_SYSTEM_HALF STORMBLOCK_KEEP_DATA_HALF
+        ROOT_FALLBACK_DONE=""; ROOT_FAILED_AS=""
         STORMBLOCK_RESUME_SOURCE=left-over
         export STORMBLOCK_RESUME_SOURCE
         for kv in "$@"; do eval "$kv"; done
@@ -81,6 +82,7 @@ run() {
         FOLLOW_PID=$!
         . "$WORK/follow.sh"
         . "$WORK/fallback.sh"
+        [ -n "${THEN:-}" ] && eval "$THEN"
         rc=0
         root_fallback "${WHY:-root device would not mount}" > "$WORK/out" 2>&1 || rc=$?
         if [ -n "${TWICE:-}" ] && [ "$rc" = 0 ]; then
@@ -89,6 +91,7 @@ run() {
         engine=alive
         pid_alive "$OLD_ENGINE" || engine=stopped
         kill "$OLD_ENGINE" "$STORMBLOCK_PID" "$FOLLOW_PID" 2>/dev/null || true
+        echo "KEEP=${STORMBLOCK_KEEP_DATA_HALF:-}" > "$WORK/keep"
         echo "$rc|$SLAB|${INSTALL_OVER:-}|${STORMBLOCK_RELAY_SYSTEM_HALF:-}|$LAUNCHES|$CLAIMS|$engine|${STORMBLOCK_RESUME_SOURCE:-}"
     )
 }
@@ -126,6 +129,21 @@ check "the root was not a local disk's (claimed image, hook): no fallback" "1|$C
 r=$(run GUESS=1)
 check "a guessed name (#249): no fallback" "1|/dev/sda2|||0|0|alive|left-over" "$r"
 grep -q "NOT FALLING BACK" "$WORK/out" && echo "  ok: says why" || { echo "  FAIL: guess silent"; fail=1; }
+
+# #775: forge1, 2026-12-03. The data half's records did not read; the
+# fallback installed, the install refused the half (#756), the node ran
+# diskless and its kept stormcert-data was a blank: a new node CA. No
+# fallback over a data half that does not read: a stop by name.
+r=$(run 'printf "Error: DATA HALF UNREADABLE: the records of data slab 7d729055 on /dev/ublkb65535 do not read\n" > "$ENGINE_LOG"')
+check "a data half that does not read: no fallback, the engine left as it is" "1|/dev/sda2|||0|0|alive|left-over" "$r"
+grep -q "NOT FALLING BACK: this node's data half does not read" "$WORK/out" && echo "  ok: says why" || { echo "  FAIL: data half silent"; fail=1; }
+grep -q "7d729055" "$WORK/out" && echo "  ok: names the slab" || { echo "  FAIL: slab not named"; fail=1; }
+r=$(run 'printf "Error: DATA HALF UNREADABLE: not running diskless over /dev/ublkb65535\n" > "$ENGINE_LOG"' THEN=ROOT_FALLBACK_DONE=1)
+check "the fallback's own install refusing the half: a stop by name, not 'already the fallback'" "1|/dev/sda2|||0|0|alive|left-over" "$r"
+grep -q "already the fallback" "$WORK/out" && { echo "  FAIL: said as a second fallback"; fail=1; } || echo "  ok: said as the data half"
+r=$(run)
+check "the fallback install keeps the data half or stops (STORMBLOCK_KEEP_DATA_HALF)" "1" \
+    "$(sed -n 's/.*KEEP=\(.*\)$/\1/p' "$WORK/keep")"
 
 r=$(run BOOT_MODE=iscsi)
 check "iSCSI mode: no fallback" "1|/dev/sda2|||0|0|alive|left-over" "$r"

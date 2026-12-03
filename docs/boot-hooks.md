@@ -472,6 +472,38 @@ A volume the node and the claimed image share by id (the same release) keeps
 the node's bytes; the claim's copy is dropped. A second failure, or a boot
 that does not qualify, stops at the shell as before, and says why.
 
+**Never over a data half that does not read (#775).** forge1 on
+2026-12-03: its data half's records did not read (`metadata page 4 is named
+twice`), the fallback installed, the install refused the half (#756), and the
+node ran diskless from the claimed image, every kept volume that image's
+blank: `stormcert-data` empty, a new node CA. Now:
+- boot-local says a data slab whose records do not read as `DATA HALF
+  UNREADABLE: the records of data slab <id> on <device> do not read …`, and
+  `root_fallback` stops on those words: `NOT FALLING BACK: this node's data
+  half does not read`, then `FATAL: data half unreadable`. Nothing is
+  written to the half; `stormblock slab salvage` reads what its records still
+  name and copies a volume off (README "Reading a slab without attaching
+  it").
+- The fallback's install keeps the data half or stops
+  (`STORMBLOCK_KEEP_DATA_HALF=1`): a flow-over refused under it is fatal in
+  boot-local, never a node run diskless.
+
+### A data half that is late or missing on a local boot (#775)
+
+A local boot never runs without its data half: not on the appliance's image
+in its place, not on a fresh one. When the system half's records name a data
+half (`slab partner`: `its partner (slab …) is on no drive here`) and the
+drive holds no data half of its own, the probe waits for it
+(`WAITING FOR THE DATA HALF: …`), up to `rd.stormblock.data-wait=` seconds
+(180 by default), a line every 10 s; between looks a `storage:` layout's
+node-data set is served again once its members have come (late SAS drives on
+a cold power-on). If it comes, the boot goes on with it (`data half: <drive>,
+after <n>s`). If not, `MISSING DATA HALF: …` and `FATAL: missing data half:
+…`, at the shell, with or without an appliance. Only an install the
+appliance asks for (its ticket), a diagnostic boot or a recovery override go
+on, and they say so; the first lays a data half, the other two touch no
+drive.
+
 ### A node on two drives (#402)
 
 The system half may have a drive of its own (an SSD), the data half staying on

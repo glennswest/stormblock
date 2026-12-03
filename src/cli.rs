@@ -921,6 +921,30 @@ enum SlabAction {
         /// Device paths, partitions or image files to read
         devices: Vec<String>,
     },
+    /// What a slab's records still say, read past their faults (#775).
+    ///
+    /// Each superblock of a v2 metadata region: its generation, whether its
+    /// tree reads as an engine reads it, and the volumes it still names, read
+    /// past pages named twice or that do not decode. Read-only: the device is
+    /// opened read-only and nothing on it is written. With `--volume` and
+    /// `--out`, that volume's bytes are copied to a new file (never one that
+    /// is there) from the superblock asked, else the newest whose tree gives
+    /// a document. A data half whose records an engine refuses (`metadata
+    /// page 4 is named twice`) is how its kept volumes are got back.
+    Salvage {
+        /// The slab: a partition, a disk whose partitions are slabs, a ublk
+        /// device (a node-data set), or an image file
+        device: String,
+        /// `A` or `B`: read this superblock's tree
+        #[arg(long)]
+        superblock: Option<char>,
+        /// The volume to copy off, by name or id
+        #[arg(long, requires = "out")]
+        volume: Option<String>,
+        /// The new file its bytes go to (whole volume, unmapped ranges zero)
+        #[arg(long, requires = "volume")]
+        out: Option<String>,
+    },
     /// Migrate a slab's volume metadata to format 2 in place (#158).
     ///
     /// The slab's own record is written into both v1 copies, the v2 store
@@ -2737,6 +2761,12 @@ pub async fn run() -> anyhow::Result<()> {
                 slab.upgrade_to_v2(&record, entries).await.map_err(|e| anyhow::anyhow!("{device}: {e}"))?;
                 println!("{device}: slab {} migrated to format 2 ({} volume(s))", slab.slab_id(), doc.volumes.len());
             }
+            SlabAction::Salvage { device, superblock, volume, out } => {
+                if let Err(e) = slab_salvage(device, *superblock, volume.as_deref(), out.as_deref()).await {
+                    println!("{device}: {e}");
+                    std::process::exit(2);
+                }
+            }
             SlabAction::Volumes { devices } => {
                 for device in devices {
                     // Read-only, and never created: this is the command something
@@ -4185,6 +4215,161 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         crate::fs::files::read_file(&dev, path).await.map_err(|e| (1, format!("{volume}: {e}")))
     }
 
+    /// `slab salvage` (#775): read-only, see [`SlabAction::Salvage`].
+    async fn slab_salvage(device: &str, superblock: Option<char>, volume: Option<&str>, out: Option<&str>) -> anyhow::Result<()> {
+        let dev = inspect_storage(device).await?;
+        let slabs: Vec<Slab> = match Slab::open(dev.clone()).await {
+            Ok(s) => vec![s],
+            Err(e) => {
+                let found = crate::drive::discover::slabs_in_partitions(&dev).await;
+                if found.is_empty() {
+                    anyhow::bail!("not a slab ({e})");
+                }
+                found.into_iter().map(|f| f.slab).collect()
+            }
+        };
+        let want = superblock.map(|c| c.to_ascii_uppercase());
+        if want.is_some_and(|c| c != 'A' && c != 'B') {
+            anyhow::bail!("--superblock is A or B");
+        }
+        let mut copied = false;
+        for slab in &slabs {
+            let role = if slab.is_data() { "data" } else { "system" };
+            let read = match crate::volume::metav2::salvage_slab(slab).await {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("{device}: slab {} ({role}): {e}", slab.slab_id());
+                    continue;
+                }
+            };
+            if read.is_empty() {
+                println!("{device}: slab {} ({role}): no superblock of its records checks", slab.slab_id());
+                continue;
+            }
+            for r in &read {
+                let strict = match &r.strict {
+                    Ok(()) => "its tree reads".to_string(),
+                    Err(e) => format!("an engine refuses its tree: {e}"),
+                };
+                println!(
+                    "{device}: slab {} ({role}), superblock {} generation {}{}: {strict}",
+                    slab.slab_id(),
+                    r.which,
+                    r.generation,
+                    if r.newest { " (the newest)" } else { "" }
+                );
+                for n in &r.notes {
+                    println!("  {n}");
+                }
+                match &r.doc {
+                    Ok(doc) => {
+                        let mut vols: Vec<_> = doc.volumes.iter().collect();
+                        vols.sort_by(|a, b| a.name.cmp(&b.name));
+                        println!("  {} volume(s):", vols.len());
+                        for v in vols {
+                            println!(
+                                "    {} ({}, {} extent(s){}) {}",
+                                v.name,
+                                crate::mgmt::config::human_size(v.virtual_size),
+                                v.extents.len(),
+                                if v.sealed { ", sealed" } else { "" },
+                                v.id
+                            );
+                        }
+                    }
+                    Err(e) => println!("  no document: {e}"),
+                }
+            }
+            let (Some(volume), Some(out)) = (volume, out) else { continue };
+            // The superblock asked, else the newest that gives a document.
+            let mut order: Vec<&crate::volume::metav2::Salvaged> = read.iter().collect();
+            order.sort_by_key(|r| std::cmp::Reverse(r.generation));
+            let Some((which, doc)) = order
+                .into_iter()
+                .filter(|r| want.is_none_or(|w| w == r.which))
+                .find_map(|r| r.doc.as_ref().ok().map(|d| (r.which, d)))
+            else {
+                continue;
+            };
+            let Some(rec) = doc.volumes.iter().find(|v| v.name == volume || v.id.to_string() == volume) else {
+                continue;
+            };
+            let extent_size = if rec.extent_size != 0 { rec.extent_size } else { doc.extent_size };
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(out)
+                .map_err(|e| anyhow::anyhow!("{out}: {e} (a new file only)"))?;
+            let (mapped, missing) = salvage_copy(&slabs, rec, extent_size, &mut f).await?;
+            println!(
+                "{volume} ({}) from superblock {which}: {} byte(s) to {out}, {mapped} extent(s) copied{}",
+                rec.id,
+                rec.virtual_size,
+                if missing.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} extent(s) on slabs not here, left zero: {}", missing.len(), missing.join(", "))
+                }
+            );
+            copied = true;
+            break;
+        }
+        if let (Some(volume), Some(_), false) = (volume, out, copied) {
+            anyhow::bail!("no superblock's records here name a volume {volume}");
+        }
+        Ok(())
+    }
+
+    /// A volume's bytes, extent by extent from the first of its legs on these
+    /// slabs; unmapped ranges zero (#775). Reads only.
+    async fn salvage_copy(
+        slabs: &[Slab],
+        rec: &crate::volume::metadata::VolumeRecord,
+        extent_size: u64,
+        f: &mut std::fs::File,
+    ) -> anyhow::Result<(usize, Vec<String>)> {
+        use std::io::Write;
+        anyhow::ensure!(extent_size > 0, "the records give no extent size");
+        anyhow::ensure!(
+            rec.parity.is_empty(),
+            "{} keeps parity stripes: salvage copies mirrored and single-copy volumes only",
+            rec.name
+        );
+        const CHUNK: u64 = 1 << 20;
+        let mut buf = vec![0u8; CHUNK.min(extent_size) as usize];
+        let zero = vec![0u8; buf.len()];
+        let (mut mapped, mut missing) = (0usize, Vec::new());
+        let extents = rec.virtual_size.div_ceil(extent_size);
+        for vext in 0..extents {
+            let len = extent_size.min(rec.virtual_size - vext * extent_size);
+            let leg = rec.extents.get(&vext).and_then(|loc| {
+                loc.legs().find_map(|g| slabs.iter().find(|s| s.slab_id() == g.slab_id).map(|s| (s, g.slot_idx)))
+            });
+            if rec.extents.contains_key(&vext) && leg.is_none() {
+                missing.push(format!("{vext}"));
+            }
+            let mut done = 0u64;
+            while done < len {
+                let n = CHUNK.min(len - done) as usize;
+                match leg {
+                    Some((slab, slot)) => {
+                        slab.read_slot(slot, done, &mut buf[..n])
+                            .await
+                            .map_err(|e| anyhow::anyhow!("extent {vext} (slot {slot}): {e}"))?;
+                        f.write_all(&buf[..n])?;
+                    }
+                    None => f.write_all(&zero[..n])?,
+                }
+                done += n as u64;
+            }
+            if leg.is_some() {
+                mapped += 1;
+            }
+        }
+        f.sync_all()?;
+        Ok((mapped, missing))
+    }
+
     /// What `open_slabs_resuming` had to fetch from the appliance (#171).
     struct Resumed {
         /// The clone's attach URI, as the successor must open it.
@@ -4575,9 +4760,17 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
             Vec::with_capacity(slabs.len());
         if meta.is_none() {
             for (path, slab) in slab_sources.iter().zip(&slabs) {
-                let doc = crate::volume::metav2::read_slab(slab)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("read slab metadata from {path}: {e}"))?;
+                // A data half whose records do not read is said by name (#775):
+                // /init's root fallback reads the words and stops, rather than
+                // installing over it and running the node diskless on the
+                // claimed image's blank kept volumes (forge1, 2026-12-03).
+                let doc = crate::volume::metav2::read_slab(slab).await.map_err(|e| {
+                    if slab.is_data() {
+                        anyhow::anyhow!("{} {}", data_half_unreadable(&slab.slab_id().to_string(), path), e)
+                    } else {
+                        anyhow::anyhow!("read slab metadata from {path}: {e}")
+                    }
+                })?;
                 embedded.push(doc);
             }
         } else {
@@ -11531,6 +11724,26 @@ pub(crate) async fn ensure_system_data(
     Ok(Some(id))
 }
 
+/// The words for a data half whose records do not read (#775). /init's root
+/// fallback matches `DATA HALF UNREADABLE` in the engine's output and stops
+/// by name instead of installing over the half: an install refuses it (#756)
+/// and runs the node diskless, where every kept volume is the claimed
+/// image's blank (forge1's `stormcert-data`, a new node CA).
+pub const DATA_HALF_UNREADABLE: &str = "DATA HALF UNREADABLE";
+
+/// Set by /init's root fallback (#775): the install it asks for keeps this
+/// node's data half or stops; it never runs the node diskless.
+fn keep_data_half() -> bool {
+    std::env::var("STORMBLOCK_KEEP_DATA_HALF").is_ok_and(|v| v == "1")
+}
+
+fn data_half_unreadable(slab: &str, path: &str) -> String {
+    format!(
+        "{DATA_HALF_UNREADABLE}: the records of data slab {slab} on {path} do not read; \
+         nothing is installed over it and no blank is put in its place (#775):"
+    )
+}
+
 /// Prove each drive boot-local is about to write is the one the initramfs
 /// chose (#351), by the identity it passed. A drive passed with no identity
 /// (an operator's `--local-disk` by hand) is taken as named, its identity
@@ -11849,6 +12062,20 @@ async fn handle_boot_local(
             // running from the appliance instead. And kept for health (#344):
             // the flow-over onto the node's own disk is mandatory, so a node
             // that runs diskless names the drive and the reason.
+            // Except under /init's root fallback (#775): that install was
+            // asked for by a local boot, of a node whose kept volumes are in
+            // the data half on this disk. Run diskless, each of them would be
+            // the claimed image's blank (forge1: stormcert-data empty, a new
+            // node CA). It stops instead, the disk untouched.
+            Err(e) if keep_data_half() => {
+                println!("Flow-over: not taking {disk} — {e}");
+                println!(
+                    "FATAL: {DATA_HALF_UNREADABLE}: this fallback install keeps {disk}'s data half or stops; \
+                     run diskless, every kept volume would be a blank (#775)"
+                );
+                crate::mgmt::slab_report::update_local_disk_named("failed", disk, Some(e.to_string()), "boot-local");
+                anyhow::bail!("{DATA_HALF_UNREADABLE}: not running diskless over {disk}: {e}");
+            }
             Err(e) => {
                 println!("Flow-over: not taking {disk} — {e}");
                 println!("Flow-over: the node boots from the appliance, unaffected.");
@@ -13875,6 +14102,78 @@ file = "{state}"
         let dev = super::open_storage(&disk).await.unwrap();
         let (_, _, system) = crate::image::install::halves_split(&dev, None).await.unwrap();
         crate::volume::metav2::read_slab(&system.unwrap()).await.expect("the system half laid again reads");
+    }
+
+    /// #775 (forge1, 2026-12-03): the data half's records do not read
+    /// (`metadata page 4 is named twice`). boot-local says so by name, in the
+    /// words /init's root fallback stops on, never as a plain metadata error
+    /// it falls back over. And `slab salvage` reads both superblocks past the
+    /// fault, read-only, and copies the kept volume off byte for byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_data_half_whose_records_do_not_read_is_named_and_salvaged() {
+        let _serial = crate::testlock::flow().await; // #585: process-wide state, one test at a time
+        use crate::drive::slab::SlabRole;
+        let Some(mkfs) = mkfs_ext4() else {
+            eprintln!("SKIP: needs e2fsprogs mkfs.ext4");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (disk, _image_n, _image_n1, _n_svc, _n1_svc, _n1_logs) = release_fixture(mkfs, &dir).await;
+
+        let (mut node, _) = super::open_slabs_resuming(std::slice::from_ref(&disk), None, false).await.unwrap();
+        let kept = node
+            .create_volume_with("stormcert-data", 16 * MIB, crate::volume::CreateOptions::default().in_role(SlabRole::Data))
+            .await
+            .unwrap();
+        let bytes: Vec<u8> = (0..16 * MIB as usize).map(|i| (i % 251) as u8 ^ 0x5A).collect();
+        {
+            let v = node.get_volume(&kept).unwrap();
+            v.write(0, &bytes).await.unwrap();
+            v.flush().await.unwrap();
+        }
+        node.persist().await;
+        drop(node);
+
+        let dev = super::open_storage(&disk).await.unwrap();
+        let data_id = {
+            let (data, _, _) = crate::image::install::halves_split(&dev, None).await.unwrap();
+            let (mdev, off, size) = data.metadata_region().expect("a v2 metadata region");
+            crate::volume::metav2::name_a_page_twice(mdev, off, size).await.unwrap();
+            data.slab_id()
+        };
+        drop(dev);
+
+        let e = super::open_slabs_resuming(std::slice::from_ref(&disk), None, false)
+            .await
+            .err()
+            .expect("a data half whose records do not read does not open");
+        let e = format!("{e:#}");
+        assert!(e.contains(super::DATA_HALF_UNREADABLE), "said in /init's words: {e}");
+        assert!(e.contains(&data_id.to_string()) && e.contains("is named twice"), "the slab and the fault: {e}");
+
+        // Read past the fault: the newest superblock's tree is refused, its
+        // entries still name the volume, and its bytes come off whole.
+        let dev = super::open_storage(&disk).await.unwrap();
+        let (data, _, _) = crate::image::install::halves_split(&dev, None).await.unwrap();
+        let read = crate::volume::metav2::salvage_slab(&data).await.unwrap();
+        let newest = read.iter().find(|r| r.newest).expect("a newest superblock");
+        assert!(newest.strict.as_ref().is_err_and(|e| e.contains("is named twice")), "the engine's verdict");
+        assert!(newest.notes.iter().any(|n| n.contains("named twice")), "said: {:?}", newest.notes);
+        let doc = newest.doc.as_ref().expect("a document past the fault");
+        assert!(doc.volumes.iter().any(|v| v.id == kept), "the kept volume is named");
+        let older = read.iter().find(|r| !r.newest).expect("the older superblock");
+        assert!(older.strict.is_ok(), "the older superblock's tree reads: {:?}", older.strict);
+        drop(data);
+        drop(dev);
+
+        let out = dir.path().join("stormcert-data.img");
+        super::slab_salvage(&disk, None, Some("stormcert-data"), Some(out.to_str().unwrap())).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), bytes, "the volume's bytes, from the damaged records");
+        let again = super::slab_salvage(&disk, None, Some("stormcert-data"), Some(out.to_str().unwrap())).await;
+        assert!(again.is_err(), "never over a file that is there");
+        // Nothing was written: the records refuse as before.
+        let e = super::open_slabs_resuming(std::slice::from_ref(&disk), None, false).await.err().expect("still refused");
+        assert!(format!("{e:#}").contains(super::DATA_HALF_UNREADABLE));
     }
 
     /// #244: a disk that holds the release by id but whose root will not

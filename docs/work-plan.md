@@ -37,7 +37,7 @@ writing records.
 4. Restore steps for forge1 in the issue: the data half is untouched.
 
 Not here: the stop order. The node-data set's server has to outlive the
-engine's last write (stormcos/stormpump), filed apart.
+engine's last write: stormcos#1715.
 
 ## #772 — named forge client certificates: scopes on every request, the node-CA CRL, last-used (2026-12-03, P0, stormcentral#1996) — DONE
 

@@ -422,6 +422,7 @@ set only in the file ran a target with no authentication. Now:
 | `STORMBLOCK_BOOTHOST` | the appliance `boot-local` claims a fresh clone from when the local records name a slab that is not here (a flow-over cut short, #171); the initramfs exports the appliance it found | no claim; `boot-local` refuses to boot if extents are left with no leg (#259) |
 | `STORMBLOCK_BOOT_TAG` | this machine's name for that claim; the initramfs exports the name it resolved (#259) | the firmware's `StormBootTag` EFI variable, else SMBIOS serial, else SMBIOS UUID (#249) |
 | `STORMBLOCK_RELAY_SYSTEM_HALF` | `1`: lay the local disk's system half again even when it already holds every volume of the image by id. The initramfs sets it when a local disk's root did not come up and it falls back to the claimed image (#244) | the "already up to date" shortcut |
+| `STORMBLOCK_KEEP_DATA_HALF` | `1`: an install that keeps the local disk's data half or stops: a refused flow-over is fatal (`DATA HALF UNREADABLE`), never a node run diskless on the claimed image's blank kept volumes. The initramfs sets it on the root fallback (#775) | a refused flow-over runs the node from the appliance (#344) |
 | `STORMBLOCK_RESUME_SOURCE` | the clone to finish a cut-short flow-over from, instead of a claim; the initramfs exports the clone its probe claimed when `slab holds` exits 3 (#259) | a claim from `STORMBLOCK_BOOTHOST` |
 | `STORMBLOCK_RESUME_SOURCE` | a device path or `nvme-tcp://` URI used instead of claiming (tests, recovery by hand) | claim through `STORMBLOCK_BOOTHOST` |
 
@@ -2801,6 +2802,27 @@ Three answers, deliberately distinct, because a boot decision turns on which:
 | `: volume <name> (…)` | positive evidence, greppable, in `slab list`'s shape |
 | `slab <id> holds no volumes` | the slab can say, and says it is empty — formatted and never filled |
 | `slab <id> keeps no volume metadata` | the slab cannot say; its records live wherever `rd.stormblock.meta=` points |
+
+**Records that do not read (#775).** An engine opens a v2 slab's newest
+superblock and refuses a tree with a fault (`metadata page 4 is named twice
+or past the region`). `slab salvage` reads both superblocks past such faults
+(a page named twice is read once, a page that does not decode is skipped,
+the log replayed as far as it reads) and says, for each, its generation,
+whether an engine would read it, and the volumes it still names. Read-only:
+the device is opened `O_RDONLY`. With `--volume <name|id> --out <new file>`
+it copies that volume's bytes off from the newest superblock that gives a
+document (`--superblock A|B` to choose), extent by extent from the first of
+its legs on the device, unmapped ranges zero; never over a file that is
+there, never a volume with parity stripes.
+
+```
+$ stormblock slab salvage /dev/ublkb65535
+/dev/ublkb65535: slab 7d729055-… (data), superblock A generation 812 (the newest): an engine refuses its tree: metadata page 4 is named twice or past the region
+  page 4 is named twice: read once
+  41 volume(s):
+    stormcert-data (64 MiB, 64 extent(s)) 5b0c…
+$ stormblock slab salvage /dev/ublkb65535 --volume stormcert-data --out /root/stormcert-data.img
+```
 
 `slab holds <local> <image>` asks the release question the same way (#236):
 does the local drive already hold every golden (sealed volume, by id) of the
