@@ -987,7 +987,7 @@ impl FreeFinisher {
                 entries.push((idx, Slot::free().to_bytes()));
             }
             for (idx, _, _) in &self.erasing {
-                let slot = p.entries.get(idx).copied();
+                let slot = p.entries.get(idx).cloned();
                 if let Some(slot) = slot {
                     entries.push((*idx, slot.to_bytes()));
                 }
