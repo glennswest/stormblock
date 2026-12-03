@@ -46,6 +46,7 @@ pub mod peers;
 pub mod live_mirror;
 pub mod volume_move;
 pub mod backup_creds;
+pub mod forge_clients;
 pub mod creators;
 pub mod namespaces;
 pub mod rollback;
@@ -394,6 +395,9 @@ pub struct AppState {
     pub creators: std::sync::Mutex<creators::Creators>,
     /// Per-node backup credentials this engine minted as a store (#693).
     pub backup_creds: std::sync::Mutex<backup_creds::BackupCreds>,
+    /// Named forge client certificates seen, and when each was last used
+    /// (#772).
+    pub forge_clients: std::sync::Mutex<forge_clients::ForgeClients>,
     /// Peers' volumes attached here as ublk devices (#328).
     pub peer_attaches: tokio::sync::Mutex<peers::PeerAttaches>,
     /// The cluster's Nodes as fabric peers, as last listed (#520).
@@ -704,6 +708,9 @@ impl AppState {
             backup_creds: std::sync::Mutex::new(backup_creds::BackupCreds::load(
                 config.management.data_dir.as_deref().map(std::path::Path::new),
             )),
+            forge_clients: std::sync::Mutex::new(forge_clients::ForgeClients::load(
+                config.management.data_dir.as_deref().map(std::path::Path::new),
+            )),
             peer_attaches: tokio::sync::Mutex::new(peers::PeerAttaches::load(
                 config.management.data_dir.as_deref().map(std::path::Path::new),
             )),
@@ -976,6 +983,7 @@ pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()>
             client_ca: state.config.management.tls_client_ca.as_ref().map(Into::into),
             admin_ca: state.config.management.tls_admin_ca.as_ref().map(Into::into),
             admin_crl: state.config.management.tls_admin_crl.as_ref().map(Into::into),
+            client_crl: state.config.management.tls_client_crl.as_ref().map(Into::into),
             admin_names: state.config.management.tls_admin_names.clone(),
             admin_subjects: state.config.management.tls_admin_subjects.clone(),
         })?.with_mode(state.config.management.tls_optional(), state.audit_log.clone()));
@@ -991,6 +999,11 @@ pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()>
             } else if state.config.management.tls_admin_crl.is_none() {
                 tracing::warn!("tls_admin_ca is set with no tls_admin_crl: a certificate forge revokes stays admin here (#379)");
             }
+        }
+        if state.config.management.tls_client_ca.is_some() && state.config.management.tls_client_crl.is_none() {
+            tracing::warn!(
+                "tls_client_ca is set with no tls_client_crl: a node-CA client certificate is not checked for revocation, and no named forge client certificate is a credential (#772)"
+            );
         }
         if !reloader.serving_tls() {
             tracing::warn!("Management API listening on {listen_addr} (plain HTTP: the TLS pair is not there yet, #483)");

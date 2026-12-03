@@ -56,6 +56,61 @@ pub struct ClientCert {
     /// call it makes is reviewed for that user and those groups, so RBAC
     /// decides whether it is admin.
     pub kube: Option<super::kubeauth::KubeUser>,
+    /// A node-CA certificate issued to a named forge client (#772,
+    /// stormcentral#1996): never the node token's tier; each request is put
+    /// to the one scope it needs and reviewed (`mgmt::forge_clients`).
+    pub named: Option<NamedClient>,
+}
+
+/// A named forge client's certificate (#772): `CN=forge-client:<name>`, its
+/// scopes the O values `stormcentral:forge-client:{read,map,seal}`
+/// (stormcos#1709). Verified against the node CA; `refused` says why it is
+/// no credential anyway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedClient {
+    /// The subject's one CN, whole (`forge-client:drive-tool`).
+    pub name: String,
+    /// The certificate's serial, lowercase hex: the record's key.
+    pub serial: String,
+    /// The end of its validity, Unix seconds.
+    pub not_after: Option<u64>,
+    /// The scopes its O values name (`read`, `map`, `seal`, as spelled).
+    pub scopes: Vec<String>,
+    /// Who the apiserver takes it for: the review's user and groups.
+    pub identity: Option<super::kubeauth::KubeUser>,
+    /// `revoked` (the node CA's CRL lists it, or cannot say it does not),
+    /// `crl-missing` (`tls_client_crl` is configured and not there) or
+    /// `no-crl` (none is configured: it could never be revoked here): no
+    /// credential, 401.
+    pub refused: Option<&'static str>,
+}
+
+/// The CN prefix of a named forge client (stormcos#1709).
+pub const NAMED_CN_PREFIX: &str = "forge-client:";
+/// The O prefix of a named forge client's scope.
+pub const NAMED_SCOPE_PREFIX: &str = "stormcentral:forge-client:";
+
+/// Whether a node-CA certificate is a named client's, and if so who (#772).
+/// By its CN or by any scope O, so that a certificate carrying a scope is
+/// never the node token's tier whatever its CN says. stormcentral#1996's
+/// first spelling (`O=stormcentral:credential`) is held to scopes too.
+pub fn named_client(der: &[u8]) -> Option<NamedClient> {
+    let cns = subject_values(der, OID_CN).unwrap_or_default();
+    let os = subject_values(der, OID_O).unwrap_or_default();
+    let by_cn = cns.iter().any(|c| c.starts_with(NAMED_CN_PREFIX) || c.starts_with("sc-cred-"));
+    let by_o = os.iter().any(|o| o.starts_with(NAMED_SCOPE_PREFIX) || o == "stormcentral:credential");
+    if !by_cn && !by_o {
+        return None;
+    }
+    let scopes = os.iter().filter_map(|o| o.strip_prefix(NAMED_SCOPE_PREFIX)).map(str::to_string).collect();
+    Some(NamedClient {
+        name: if cns.len() == 1 { cns[0].clone() } else { cns.join(",") },
+        serial: serial_hex(der).unwrap_or_default(),
+        not_after: not_after(der),
+        scopes,
+        identity: kube_identity(der),
+        refused: None,
+    })
 }
 
 impl ClientCert {
@@ -63,7 +118,7 @@ impl ClientCert {
         use sha2::Digest;
         let d = sha2::Sha256::digest(der);
         let hex: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        ClientCert { fingerprint: format!("sha256:{hex}"), node: false, admin: None, forge_node: false, kube: None }
+        ClientCert { fingerprint: format!("sha256:{hex}"), node: false, admin: None, forge_node: false, kube: None, named: None }
     }
 }
 
@@ -75,17 +130,41 @@ pub struct Classifier {
     node_cas: Vec<rustls::pki_types::CertificateDer<'static>>,
     admin_cas: Vec<rustls::pki_types::CertificateDer<'static>>,
     crls: Vec<webpki::CertRevocationList<'static>>,
+    /// The node CA's CRL (#772, `tls_client_crl`).
+    node_crls: NodeCrls,
     admin_names: Vec<String>,
     admin_subjects: Vec<String>,
 }
 
+/// The node CA's CRL as held (#772).
+#[derive(Default)]
+enum NodeCrls {
+    /// `tls_client_crl` unset: no node-CA certificate is checked, and no named
+    /// client is a credential.
+    #[default]
+    Unset,
+    /// Configured and not there yet: a named client proves nothing.
+    Missing,
+    Held(Vec<webpki::CertRevocationList<'static>>),
+}
+
 impl Classifier {
     /// Whether `chain` (leaf first) verifies against `cas` for client auth,
-    /// with `crls` when there are some.
+    /// with `crls` when there are some; a status the CRLs cannot give is a
+    /// refusal.
     fn verifies(
         cas: &[rustls::pki_types::CertificateDer<'static>],
         crls: &[webpki::CertRevocationList<'static>],
         chain: &[rustls::pki_types::CertificateDer<'static>],
+    ) -> Option<()> {
+        Self::verifies_with(cas, crls, chain, webpki::UnknownStatusPolicy::Deny)
+    }
+
+    fn verifies_with(
+        cas: &[rustls::pki_types::CertificateDer<'static>],
+        crls: &[webpki::CertRevocationList<'static>],
+        chain: &[rustls::pki_types::CertificateDer<'static>],
+        unknown: webpki::UnknownStatusPolicy,
     ) -> Option<()> {
         let leaf = chain.first()?;
         let ee = webpki::EndEntityCert::try_from(leaf).ok()?;
@@ -101,7 +180,7 @@ impl Classifier {
                 webpki::RevocationOptionsBuilder::new(&refs)
                     .ok()?
                     .with_depth(webpki::RevocationCheckDepth::EndEntity)
-                    .with_status_policy(webpki::UnknownStatusPolicy::Deny)
+                    .with_status_policy(unknown)
                     .build(),
             )
         };
@@ -123,9 +202,40 @@ impl Classifier {
     pub fn classify(&self, chain: &[rustls::pki_types::CertificateDer<'static>]) -> Option<ClientCert> {
         let leaf = chain.first()?;
         let mut c = ClientCert::from_der(leaf.as_ref());
-        c.node = !self.node_cas.is_empty() && Self::verifies(&self.node_cas, &[], chain).is_some();
-        if c.node {
-            c.kube = kube_identity(leaf.as_ref());
+        let node = !self.node_cas.is_empty() && Self::verifies(&self.node_cas, &[], chain).is_some();
+        if node {
+            let named = named_client(leaf.as_ref());
+            // The node CA's CRL (#772). A named client fails closed: a status
+            // the CRL cannot give, or no CRL yet, is no credential. Any other
+            // node-CA certificate is refused only when listed, since the CRL
+            // may be another CA's of the bundle (and with none configured it
+            // is not checked, as before).
+            let refused = match &self.node_crls {
+                NodeCrls::Unset => named.is_some().then_some("no-crl"),
+                NodeCrls::Missing => named.is_some().then_some("crl-missing"),
+                NodeCrls::Held(crls) => {
+                    let unknown = if named.is_some() {
+                        webpki::UnknownStatusPolicy::Deny
+                    } else {
+                        webpki::UnknownStatusPolicy::Allow
+                    };
+                    Self::verifies_with(&self.node_cas, crls, chain, unknown).is_none().then_some("revoked")
+                }
+            };
+            match named {
+                // Never the node token's tier; put on even when refused, so
+                // that the record says it was presented (and the answer is
+                // still a 401).
+                Some(mut n) => {
+                    n.refused = refused;
+                    c.named = Some(n);
+                }
+                None if refused.is_none() => {
+                    c.node = true;
+                    c.kube = kube_identity(leaf.as_ref());
+                }
+                None => {}
+            }
         }
         if !self.admin_cas.is_empty() && Self::verifies(&self.admin_cas, &self.crls, chain).is_some() {
             let ee = webpki::EndEntityCert::try_from(leaf).ok()?;
@@ -147,7 +257,7 @@ impl Classifier {
                 });
             c.forge_node = c.admin.is_none();
         }
-        (c.node || c.admin.is_some() || c.forge_node).then_some(c)
+        (c.node || c.admin.is_some() || c.forge_node || c.named.is_some()).then_some(c)
     }
 }
 
@@ -390,6 +500,79 @@ fn subject_values(der: &[u8], oid: &[u8]) -> Option<Vec<String>> {
     Some(found)
 }
 
+/// A DER certificate's serial number, lowercase hex as its bytes are (a
+/// leading 00 kept): what stormcert and `openssl x509 -serial` say, lowercase.
+pub fn serial_hex(der: &[u8]) -> Option<String> {
+    let (t, cert, _) = der_tlv(der, 0)?;
+    if t != 0x30 {
+        return None;
+    }
+    let (t, mut at, _) = der_tlv(der, cert)?;
+    if t != 0x30 {
+        return None;
+    }
+    if der_tlv(der, at)?.0 == 0xA0 {
+        at = der_tlv(der, at)?.2;
+    }
+    let (t, s, e) = der_tlv(der, at)?;
+    (t == 0x02).then(|| der[s..e].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The end of a DER certificate's validity, Unix seconds.
+pub fn not_after(der: &[u8]) -> Option<u64> {
+    let (t, cert, _) = der_tlv(der, 0)?;
+    if t != 0x30 {
+        return None;
+    }
+    let (t, mut at, _) = der_tlv(der, cert)?;
+    if t != 0x30 {
+        return None;
+    }
+    if der_tlv(der, at)?.0 == 0xA0 {
+        at = der_tlv(der, at)?.2;
+    }
+    // serial, signature, issuer; then validity.
+    for _ in 0..3 {
+        at = der_tlv(der, at)?.2;
+    }
+    let (t, v, _) = der_tlv(der, at)?;
+    if t != 0x30 {
+        return None;
+    }
+    // notBefore, then notAfter.
+    let not_before_end = der_tlv(der, v)?.2;
+    let (t, s, e) = der_tlv(der, not_before_end)?;
+    asn1_time(t, std::str::from_utf8(&der[s..e]).ok()?)
+}
+
+/// UTCTime (`YYMMDDHHMMSSZ`, tag 0x17) or GeneralizedTime
+/// (`YYYYMMDDHHMMSSZ`, 0x18) as Unix seconds.
+fn asn1_time(tag: u8, s: &str) -> Option<u64> {
+    let s = s.strip_suffix('Z')?;
+    let (year, rest) = match tag {
+        0x17 if s.len() == 12 => {
+            let yy: i64 = s[..2].parse().ok()?;
+            (if yy < 50 { 2000 + yy } else { 1900 + yy }, &s[2..])
+        }
+        0x18 if s.len() == 14 => (s[..4].parse().ok()?, &s[4..]),
+        _ => return None,
+    };
+    let n = |i: usize| -> Option<i64> { rest.get(i..i + 2)?.parse().ok() };
+    let (mo, d, h, mi, se) = (n(0)?, n(2)?, n(4)?, n(6)?, n(8)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + se).ok()
+}
+
 /// The files the listener serves from.
 #[derive(Debug, Clone)]
 pub struct TlsFiles {
@@ -400,6 +583,9 @@ pub struct TlsFiles {
     pub admin_ca: Option<PathBuf>,
     /// Forge's CRL(s), PEM or DER (#379, stormcert#61).
     pub admin_crl: Option<PathBuf>,
+    /// The node CA's CRL(s), PEM or DER (#772): a node-CA certificate it
+    /// revokes is no credential; a named client's needs it.
+    pub client_crl: Option<PathBuf>,
     /// The SAN DNS names that are admin.
     pub admin_names: Vec<String>,
     /// The subject CNs that are admin (#453): a forge client certificate's
@@ -415,6 +601,7 @@ impl TlsFiles {
             ("tls_client_ca", &self.client_ca),
             ("tls_admin_ca", &self.admin_ca),
             ("tls_admin_crl", &self.admin_crl),
+            ("tls_client_crl", &self.client_crl),
         ] {
             if let Some(p) = p {
                 v.push((name, p.as_path()));
@@ -442,6 +629,9 @@ fn meanwhile(key: &str) -> &'static str {
         "tls_cert" | "tls_key" => "the API serves plain HTTP until the pair is there",
         "tls_client_ca" => "no client certificate is a credential at the node token's tier until it is there",
         "tls_admin_ca" => "no certificate is admin until it is there",
+        "tls_client_crl" => {
+            "the node CA's revocations cannot be checked: no named forge client certificate is a credential until it is there (others are not checked meanwhile)"
+        }
         _ => "forge's revocations cannot be checked: no certificate from forge's CA proves anything until it is there",
     }
 }
@@ -478,12 +668,16 @@ fn read_key(path: &Path) -> anyhow::Result<Option<rustls::pki_types::PrivateKeyD
 }
 
 fn read_crls(path: &Path) -> anyhow::Result<Option<Vec<webpki::CertRevocationList<'static>>>> {
-    let Some(bytes) = read_present(path, "forge CRL")? else { return Ok(None) };
+    read_crls_of(path, "forge CRL")
+}
+
+fn read_crls_of(path: &Path, what: &str) -> anyhow::Result<Option<Vec<webpki::CertRevocationList<'static>>>> {
+    let Some(bytes) = read_present(path, what)? else { return Ok(None) };
     let ders: Vec<Vec<u8>> = if bytes.starts_with(b"-----") {
         rustls_pemfile::crls(&mut std::io::BufReader::new(bytes.as_slice()))
             .map(|r| r.map(|c| c.as_ref().to_vec()))
             .collect::<Result<_, _>>()
-            .map_err(|e| anyhow::anyhow!("forge CRL {}: {e}", path.display()))?
+            .map_err(|e| anyhow::anyhow!("{what} {}: {e}", path.display()))?
     } else {
         vec![bytes]
     };
@@ -495,7 +689,7 @@ fn read_crls(path: &Path) -> anyhow::Result<Option<Vec<webpki::CertRevocationLis
             webpki::BorrowedCertRevocationList::from_der(d)
                 .and_then(|c| c.to_owned())
                 .map(webpki::CertRevocationList::from)
-                .map_err(|e| anyhow::anyhow!("forge CRL {}: {e:?}", path.display()))
+                .map_err(|e| anyhow::anyhow!("{what} {}: {e:?}", path.display()))
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .map(Some)
@@ -514,10 +708,18 @@ pub fn classifier(files: &TlsFiles) -> anyhow::Result<Classifier> {
         Some(crls) => (admin_cas, crls),
         None => (Vec::new(), Vec::new()),
     };
+    let node_crls = match &files.client_crl {
+        None => NodeCrls::Unset,
+        Some(p) => match read_crls_of(p, "node CA CRL")? {
+            Some(c) => NodeCrls::Held(c),
+            None => NodeCrls::Missing,
+        },
+    };
     Ok(Classifier {
         node_cas,
         admin_cas,
         crls,
+        node_crls,
         admin_names: files.admin_names.clone(),
         admin_subjects: files.admin_subjects.clone(),
     })
@@ -866,6 +1068,25 @@ mod tests {
         let sans = Sans { dns: vec!["forge1-p2".into()], ip: vec!["192.168.31.204".parse().unwrap()] };
         let addrs = [a("eno1", "192.168.31.204"), a("eno2", "192.168.31.203"), a("eno3", "192.168.31.203"), a("lxc1", "10.0.0.9")];
         assert_eq!(uncovered(&sans, &addrs), vec!["192.168.31.203".parse::<std::net::IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn asn1_times_are_unix_seconds() {
+        assert_eq!(asn1_time(0x17, "700101000000Z"), Some(0));
+        assert_eq!(asn1_time(0x17, "261203120000Z"), Some(1_796_299_200));
+        assert_eq!(asn1_time(0x18, "20261203120000Z"), Some(1_796_299_200));
+        assert_eq!(asn1_time(0x17, "490101000000Z"), Some(2_493_072_000), "YY < 50 is 20YY");
+        assert_eq!(asn1_time(0x18, "20240229235959Z"), Some(1_709_251_199), "a leap day");
+        assert_eq!(asn1_time(0x17, "261303120000Z"), None, "month 13");
+        assert_eq!(asn1_time(0x17, "2612031200Z"), None);
+        assert_eq!(asn1_time(0x18, "20261203120000"), None, "no Z");
+    }
+
+    #[test]
+    fn serial_and_not_after_of_garbage_are_none() {
+        assert_eq!(serial_hex(&[]), None);
+        assert_eq!(not_after(&[0x30, 0x03, 0x30, 0x01, 0x00]), None);
+        assert_eq!(named_client(&[]), None);
     }
 
     #[test]

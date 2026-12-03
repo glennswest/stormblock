@@ -848,6 +848,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .nest("/api/v1/discovery", discovery::router(state.clone()))
         // Per-node backup credentials, this engine as a store (#693).
         .nest("/api/v1/backup-credentials", crate::mgmt::backup_creds::router(state.clone()))
+        // Named forge client certificates and when each was last used (#772).
+        .nest("/api/v1/forge-clients", crate::mgmt::forge_clients::router(state.clone()))
         // CSI/wander-operator contract surface (stormblock-csi docs/stormblock-api.md)
         .nest("/v1", v1::router(state.clone()))
         // Kubernetes-shaped resources, served by the engine itself (#80).

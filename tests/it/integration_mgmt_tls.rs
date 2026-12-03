@@ -130,6 +130,7 @@ impl Pki {
             client_ca: Some(self.p("node-ca.crt")),
             admin_ca: None,
             admin_crl: None,
+            client_crl: None,
             admin_names: Vec::new(),
             admin_subjects: Vec::new(),
         }
@@ -739,11 +740,12 @@ async fn a_tls_file_that_is_there_and_broken_is_still_an_error() {
         client_ca: Some(live.join("node-ca.crt")),
         admin_ca: Some(live.join("forge-ca.crt")),
         admin_crl: Some(live.join("forge.crl")),
+        client_crl: Some(live.join("node.crl")),
         admin_names: Vec::new(),
         admin_subjects: Vec::new(),
     };
     Reloader::new(files.clone()).expect("nothing there: no error");
-    for f in ["server.crt", "server.key", "node-ca.crt", "forge-ca.crt", "forge.crl"] {
+    for f in ["server.crt", "server.key", "node-ca.crt", "forge-ca.crt", "forge.crl", "node.crl"] {
         std::fs::write(live.join(f), b"not what it should be").unwrap();
         assert!(Reloader::new(files.clone()).is_err(), "{f} broken, the rest not there");
         std::fs::remove_file(live.join(f)).unwrap();
@@ -1181,4 +1183,243 @@ async fn a_node_ca_certificate_is_admin_when_rbac_allows_its_subject() {
             && r["who"].as_str().is_some_and(|w| w.starts_with("client-cert-kubernetes:kubelet:"))),
         "{log}"
     );
+}
+
+/// The node CA's own `openssl ca` set-up (#772): its index, its CRL number
+/// and serial, and `node.crl`, empty at first. `expired.crt` is a named client
+/// whose validity ended in 2020.
+fn node_ca_issuing(d: &Path) {
+    std::fs::write(d.join("node-index.txt"), "").unwrap();
+    std::fs::write(d.join("node-crlnumber"), "2000\n").unwrap();
+    std::fs::write(d.join("node-serial"), "7720\n").unwrap();
+    std::fs::write(
+        d.join("node-ca.cnf"),
+        "[ ca ]\ndefault_ca = d\n[ d ]\ndir = .\ndatabase = node-index.txt\ncrlnumber = node-crlnumber\n\
+         serial = node-serial\nnew_certs_dir = .\nunique_subject = no\npolicy = p\n\
+         default_md = sha256\ndefault_crl_days = 30\ncertificate = node-ca.crt\nprivate_key = node-ca.key\n\
+         [ p ]\ncommonName = supplied\norganizationName = optional\n",
+    )
+    .unwrap();
+    openssl(d, &["ca", "-config", "node-ca.cnf", "-gencrl", "-out", "node.crl"]);
+    openssl(
+        d,
+        &[
+            "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "expired.key",
+            "-out", "expired.csr", "-subj", "/O=stormcentral:forge-client:read/CN=forge-client:expired",
+        ],
+    );
+    std::fs::write(d.join("expired.ext"), "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n").unwrap();
+    openssl(
+        d,
+        &[
+            "ca", "-batch", "-config", "node-ca.cnf", "-preserveDN", "-notext", "-in", "expired.csr", "-out",
+            "expired.crt", "-startdate", "20200101000000Z", "-enddate", "20200102000000Z", "-extfile", "expired.ext",
+        ],
+    );
+}
+
+/// The node's apiserver as stormcos binds named clients (stormcos#1709):
+/// `<scope>` on `storage.storm.io/forge-clients` for group
+/// `stormcentral:forge-client:<scope>`, and nothing else. Keeps what it was
+/// asked.
+async fn scope_apiserver(asked: Arc<std::sync::Mutex<Vec<serde_json::Value>>>) -> String {
+    use axum::{routing::post, Json, Router};
+    let app = Router::new().route(
+        "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+        post(move |Json(b): Json<serde_json::Value>| {
+            let a = asked.clone();
+            async move {
+                a.lock().unwrap().push(b.clone());
+                let ra = &b["spec"]["resourceAttributes"];
+                let verb = ra["verb"].as_str().unwrap_or("");
+                let want = format!("stormcentral:forge-client:{verb}");
+                let ok = ra["group"] == "storage.storm.io"
+                    && ra["resource"] == "forge-clients"
+                    && b["spec"]["groups"].as_array().is_some_and(|g| g.iter().any(|x| x.as_str() == Some(want.as_str())));
+                Json(serde_json::json!({ "status": { "allowed": ok, "reason": if ok { "stormcos:forge-client" } else { "no RBAC policy matched" } } }))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// What `classify` makes of a PEM certificate file, for these files.
+fn classified(files: &TlsFiles, pem: &[u8]) -> Option<stormblock::mgmt::tls::ClientCert> {
+    let chain = vec![rustls::pki_types::CertificateDer::from(pem_der(pem))];
+    stormblock::mgmt::tls::classifier(files).unwrap().classify(&chain)
+}
+
+/// #772 (stormcentral#1996, stormcos#1709): a named forge client certificate
+/// (`CN=forge-client:<name>`, one O a scope) reaches its scopes' calls and
+/// nothing else, each reviewed for `<scope> storage.storm.io/forge-clients`;
+/// the node CA's CRL, re-read with no restart, makes a revoked one a 401
+/// while another stays; an expired one gets no answer; its last use is read
+/// back by serial with no certificate material. The node CA's other
+/// certificates keep the node token's tier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_forge_client_reaches_its_scopes_only_until_revoked() {
+    if !have_openssl() {
+        eprintln!("SKIP: needs the openssl CLI to make the certificates");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let pki = Pki::new(&tmp);
+    let d = pki.dir.clone();
+    let scopes = "/O=stormcentral:forge-client:read/O=stormcentral:forge-client:map/O=stormcentral:forge-client:seal";
+    leaf_no_san(&d, "node-ca", "tool", &format!("{scopes}/CN=forge-client:drive-tool"));
+    leaf_no_san(&d, "node-ca", "reader", "/O=stormcentral:forge-client:read/CN=forge-client:ktest");
+    leaf_no_san(&d, "node-ca", "stormcentral", "/O=stormcentral:forge/CN=stormcentral");
+    node_ca_issuing(&d);
+
+    // What the certificate says, before any request.
+    let mut files = pki.files();
+    let tool_pem = pki.read("tool.crt");
+    let n = classified(&files, &tool_pem).expect("verified").named.expect("a named client");
+    assert_eq!(n.name, "forge-client:drive-tool");
+    assert_eq!(n.scopes, vec!["read", "map", "seal"]);
+    assert_eq!(n.refused, Some("no-crl"), "no CRL configured: never a credential");
+    assert!(!n.serial.is_empty() && n.not_after.is_some_and(|t| t > 1_700_000_000), "{n:?}");
+    let k = classified(&files, &pki.read("kubelet.crt")).expect("verified");
+    assert!(k.node && k.named.is_none(), "an unnamed node-CA certificate keeps its tier: {k:?}");
+    files.client_crl = Some(d.join("not-yet.crl"));
+    let n = classified(&files, &tool_pem).unwrap().named.unwrap();
+    assert_eq!(n.refused, Some("crl-missing"));
+    assert!(classified(&files, &pki.read("kubelet.crt")).unwrap().node, "the others as before meanwhile");
+    files.client_crl = Some(d.join("node.crl"));
+    assert_eq!(classified(&files, &tool_pem).unwrap().named.unwrap().refused, None);
+    let sc = classified(&files, &pki.read("stormcentral.crt")).unwrap();
+    assert!(sc.node && sc.named.is_none() && sc.kube.is_some(), "stormcentral's own enrolment unchanged: {sc:?}");
+
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let api = scope_apiserver(asked.clone()).await;
+    let port = free_port();
+    let mut cfg = config(&pki, &format!("127.0.0.1:{port}"));
+    cfg.management.admin_token = Some("admin-772".into());
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    cfg.management.data_dir = Some(data.display().to_string());
+    let live_crl = tmp.path().join("root.crl");
+    std::fs::copy(d.join("node.crl"), &live_crl).unwrap();
+    cfg.management.tls_client_crl = Some(live_crl.display().to_string());
+    cfg.management.kubernetes =
+        Some(stormblock::mgmt::config::KubeAuthConfig { api_url: api, ..Default::default() });
+    cfg.validate().expect("the config validates");
+    let state = state_with(&tmp, cfg).await;
+    tokio::spawn(stormblock::mgmt::start_management_server(state));
+    wait_listening(port).await;
+    let base = format!("https://127.0.0.1:{port}");
+
+    // read: the list.
+    let tool = pki.client(Some("tool"));
+    let r = tool.get(format!("{base}/api/v1/volumes")).send().await.unwrap();
+    assert_eq!(r.status(), 200, "read: {}", r.text().await.unwrap_or_default());
+    {
+        let a = asked.lock().unwrap();
+        let spec = &a.last().expect("a review was asked")["spec"];
+        assert_eq!(spec["user"], "forge-client:drive-tool");
+        assert_eq!(spec["resourceAttributes"]["resource"], "forge-clients");
+        assert_eq!(spec["resourceAttributes"]["verb"], "read");
+    }
+    // map: create, then attach (whatever the attach itself answers here, the
+    // scope let it through).
+    let r = tool.post(format!("{base}/api/v1/volumes")).json(&serde_json::json!({"name": "tool-disk", "size": "4M"})).send().await.unwrap();
+    assert!(r.status().is_success(), "map: create: {}", r.status());
+    let v: serde_json::Value = r.json().await.unwrap();
+    let id = v["id"].as_str().expect("a volume id").to_string();
+    let r = tool.post(format!("{base}/api/v1/volumes/{id}/attach")).json(&serde_json::json!({})).send().await.unwrap();
+    assert!(!matches!(r.status().as_u16(), 401 | 403), "map: attach refused: {}", r.text().await.unwrap_or_default());
+    let _ = tool.delete(format!("{base}/api/v1/volumes/{id}/attach")).send().await.unwrap();
+    // seal: destructive for the node token, the seal scope's here.
+    let r = tool.post(format!("{base}/api/v1/volumes/{id}/seal")).json(&serde_json::json!({"force": true})).send().await.unwrap();
+    assert!(r.status().is_success(), "seal: {} {}", r.status(), r.text().await.unwrap_or_default());
+    assert_eq!(asked.lock().unwrap().last().unwrap()["spec"]["resourceAttributes"]["verb"], "seal");
+
+    // Outside every scope: an ordinary verb, a destructive one, another
+    // surface, the record itself. Refused before any review.
+    let before = asked.lock().unwrap().len();
+    for (what, r) in [
+        ("GET /api/v1/drives", tool.get(format!("{base}/api/v1/drives")).send().await.unwrap()),
+        ("PATCH resize", tool.patch(format!("{base}/api/v1/volumes/{id}/resize")).json(&serde_json::json!({"size": "8M"})).send().await.unwrap()),
+        ("DELETE volume", tool.delete(format!("{base}/api/v1/volumes/{id}")).send().await.unwrap()),
+        ("DELETE seal", tool.delete(format!("{base}/api/v1/volumes/{id}/seal")).send().await.unwrap()),
+        ("GET /v1/volumes", tool.get(format!("{base}/v1/volumes")).send().await.unwrap()),
+        ("GET forge-clients", tool.get(format!("{base}/api/v1/forge-clients")).send().await.unwrap()),
+    ] {
+        assert_eq!(r.status(), 403, "{what}");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("in none of them"), "{what}: {body}");
+    }
+    assert_eq!(asked.lock().unwrap().len(), before, "no review for what no scope covers");
+    // Health stays open to it.
+    assert_eq!(tool.get(format!("{base}/api/v1/health")).send().await.unwrap().status(), 200);
+
+    // A read-only client: reads, and its map is the review's refusal.
+    let reader = pki.client(Some("reader"));
+    assert_eq!(reader.get(format!("{base}/api/v1/volumes/{id}")).send().await.unwrap().status(), 200);
+    let r = reader.post(format!("{base}/api/v1/volumes")).json(&serde_json::json!({"name": "nope", "size": "4M"})).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let body = r.text().await.unwrap();
+    assert!(body.contains("may not map") && body.contains("no RBAC policy matched"), "{body}");
+
+    // The node CA's other certificates: the node token's tier, as before.
+    let kubelet = pki.client(Some("kubelet"));
+    assert_eq!(kubelet.get(format!("{base}/api/v1/drives")).send().await.unwrap().status(), 200);
+
+    // Expired: no answer at all, as for any certificate past its date.
+    let e = pki.client(Some("expired")).get(format!("{base}/api/v1/volumes")).send().await;
+    assert!(e.is_err(), "an expired certificate got an answer: {:?}", e.map(|r| r.status()));
+
+    // Revoked: the node CA's CRL changes, no restart; the next connection is
+    // a 401 for ktest while drive-tool and the kubelet carry on.
+    openssl(&d, &["ca", "-config", "node-ca.cnf", "-revoke", "reader.crt"]);
+    openssl(&d, &["ca", "-config", "node-ca.cnf", "-gencrl", "-out", "node.crl"]);
+    let tmp_crl = tmp.path().join(".root.crl.tmp");
+    std::fs::copy(d.join("node.crl"), &tmp_crl).unwrap();
+    std::fs::rename(&tmp_crl, &live_crl).unwrap();
+    let url = format!("{base}/api/v1/volumes");
+    eventually("the revoked named client is a 401", || {
+        let (c, u) = (pki.client(Some("reader")), url.clone());
+        async move { status(&c, &u).await == 401 }
+    })
+    .await;
+    let r = pki.client(Some("reader")).get(&url).send().await.unwrap();
+    assert!(r.text().await.unwrap().contains("revoked"));
+    assert_eq!(status(&pki.client(Some("tool")), &url).await, 200, "another named client stays");
+    assert_eq!(status(&pki.client(Some("kubelet")), &url).await, 200, "and the node CA's others");
+
+    // Last used, by serial, for stormcentral's Credentials page.
+    let r = kubelet.get(format!("{base}/api/v1/forge-clients")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(!text.contains("BEGIN"), "no certificate material: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let items = v["items"].as_array().unwrap();
+    let tool_rec = items.iter().find(|i| i["name"] == "forge-client:drive-tool").expect("drive-tool seen");
+    assert!(tool_rec["last_used_at"].as_u64().unwrap() > 0 && tool_rec["last_allowed_at"].as_u64().is_some(), "{tool_rec}");
+    assert!(tool_rec["refused"].as_u64().unwrap() >= 6, "{tool_rec}");
+    assert_eq!(tool_rec["scopes"], serde_json::json!(["read", "map", "seal"]));
+    assert_eq!(tool_rec["expired"], false);
+    let serial = tool_rec["serial"].as_str().unwrap();
+    let serial_der = stormblock::mgmt::tls::serial_hex(&pem_der(&tool_pem)).unwrap();
+    assert_eq!(serial, serial_der);
+    let ktest = items.iter().find(|i| i["name"] == "forge-client:ktest").expect("ktest seen");
+    assert!(ktest["revoked_seen_at"].as_u64().is_some(), "{ktest}");
+    assert_eq!(ktest["last_decision"], "revoked");
+    let r = kubelet.get(format!("{base}/api/v1/forge-clients/drive-tool")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(kubelet.get(format!("{base}/api/v1/forge-clients/nobody")).send().await.unwrap().status(), 404);
+    assert!(std::fs::read_to_string(data.join("forge-clients.json")).unwrap().contains("forge-client:ktest"));
+
+    // The audit log names it, its seal allowed and its refusals.
+    let log = std::fs::read_to_string(data.join("audit.log")).unwrap_or_default();
+    let recs: Vec<serde_json::Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(
+        recs.iter().any(|r| r["decision"] == "allowed" && r["verb"] == "seal"
+            && r["who"].as_str().is_some_and(|w| w.starts_with("forge-client:drive-tool:sha256:"))),
+        "{log}"
+    );
+    assert!(recs.iter().any(|r| r["decision"] == "refused" && r["verb"] == "none"), "{log}");
 }

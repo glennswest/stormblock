@@ -605,6 +605,8 @@ for a certificate and verifies it against that CA:
 
 | the client presents | result |
 |---|---|
+| a certificate the node CA issued to a named forge client (`CN=forge-client:<name>`, #772) | **its scopes' calls only**, each reviewed (below); never the node token's tier |
+| a certificate the node CA's CRL (`tls_client_crl`) revokes | **no credential** (401) |
 | a certificate the node CA issued | the **node token's tier**: every ordinary verb and attestation reads, with no token on the wire. A destructive verb still needs the admin token or a reviewed Kubernetes bearer (#274); with `admin_gate = audit` it is allowed and recorded. The audit log names it `client-cert:sha256:<16 hex>`. With `[management.kubernetes]` set and one subject CN, its destructive verb is **reviewed** instead (#731, below). |
 | a certificate forge's CA (`tls_admin_ca`) issued, whose one subject CN is in `tls_admin_subjects` (#453) or valid for a name in `tls_admin_names` (#379), not revoked by `tls_admin_crl` | the **admin token's tier**: every verb, destructive ones included. The audit log names it `client-cert-admin:<name>:sha256:<16 hex>`. |
 | a certificate forge's CA issued to any other name (an enrolled node's, stormcert#78) | **a forge node** (#383): it may read a sealed volume's content (`GET /api/v1/volumes/{id}/content`) and a release's manifest (`GET /api/v1/releases/{v}/manifest`), nothing else (401). What a node pulls its kernel's optional images with. The request log names it `forge-node:sha256:<16 hex>` |
@@ -669,6 +671,64 @@ the same user:
   token's tier, as before. The ordinary verbs are never reviewed: a
   node-CA certificate holds them already.
 
+### Named forge client certificates (#772)
+
+stormcentral issues a tool on forge (the owner's drive tool, ktest, later the
+installer) a client certificate from the node CA, its key kept by the tool
+(stormcentral#1996): `CN=forge-client:<name>`, one O per scope granted,
+`stormcentral:forge-client:read`, `…:map`, `…:seal`, no SAN, at most 720 h
+(stormcert's policy, stormcos#1709). stormcentral's own
+`CN=stormcentral, O=stormcentral:forge` is not one, and is unchanged.
+
+- **Which:** a node-CA certificate whose CN starts `forge-client:`, or that
+  carries any O starting `stormcentral:forge-client:` (stormcentral#1996's
+  first spelling, `CN=sc-cred-*` / `O=stormcentral:credential`, too). It is
+  **never** the node token's tier, whatever else it carries.
+- **Every request** is put to the one scope it needs
+  (`mgmt::forge_clients::scope`):
+
+  | scope | reaches |
+  |---|---|
+  | `read` | `GET`/`HEAD` `/api/v1/volumes`, `/api/v1/volumes/{id}` and its `health`, `lineage`, `legs`, `attach`; `/api/v1/exports`, `/api/v1/exports/{id}` |
+  | `map` | `POST /api/v1/volumes` (create), `POST …/{id}/clone`, `POST`/`DELETE …/{id}/attach`, `POST /api/v1/exports`, `DELETE /api/v1/exports/{id}` |
+  | `seal` | `POST /api/v1/volumes/{id}/seal` |
+
+  Anything else (any other route, `/v1`, `/serve/v1`, the kube surface, a
+  volume's delete or unseal, `/api/v1/forge-clients` itself) is **403**,
+  before any review. The public probes stay open.
+- **The review:** a SubjectAccessReview to `[management.kubernetes]`'s
+  apiserver for the user (the CN), the groups (every O, plus
+  `system:authenticated`), verb = the scope, `storage.storm.io` resource
+  `forge-clients`, no name, no namespace; cached a minute as other reviews
+  are. stormcos binds `stormcentral:forge-client:<scope>` to just that verb
+  (`stormcos:forge-client-<scope>`), so a certificate reaches what its O
+  values say and RBAC can take a scope away. Denied → 403 with the reason;
+  the apiserver unreachable → 503; no apiserver named → 403.
+  `admin_gate = audit` loosens none of it.
+- **Revoked:** `tls_client_crl` names the node CA's CRL (PEM or DER;
+  `/etc/stormcert/crl/root.crl` on stormcos), re-read when it changes. A
+  named client's certificate it lists, or whose status it cannot give, is no
+  credential: **401** (`… is revoked by the node CA's CRL`), from its next
+  connection: a changed CRL ends open ones after their request in flight, as
+  forge's does. Unset, or set and not there yet: **no** named client is a
+  credential (it could not be revoked). Any other node-CA certificate the CRL
+  lists is no credential either (stormcos's engine-TLS test revokes one); one
+  whose status it cannot give (another CA's of the bundle) is let be, and
+  with no CRL they are not checked, as before.
+- **Expired:** refused at the handshake, as any certificate is: no HTTP
+  answer.
+- **Seen:** every request is in the record by serial
+  (`<data_dir>/forge-clients.json`, 0600, written at a first sight, a
+  refusal, and at most a minute after a use): `GET /api/v1/forge-clients`
+  (an ordinary read: the node token, stormcentral's certificate, a reviewed
+  `list forge-clients`) answers `{items: [{name, serial, fingerprint, scopes,
+  not_after, expired, first_seen_at, last_used_at, last_allowed_at,
+  last_refused_at, last_request, last_decision, uses, refused,
+  revoked_seen_at}]}`; `GET /api/v1/forge-clients/{name}` one name's serials
+  (a renewal is a new serial). No certificate material. The audit log names
+  it `forge-client:<name>:sha256:<16 hex>`, for every refusal and every call
+  that is not a read; the volumes it makes are recorded as its (#422).
+
 **Renewal.** stormcert renews the pair. The listener looks at the pair's and
 the CA's modification times at most every 5 s, as connections arrive. A set
 that loads is used from the next connection on, with no restart. A set that
@@ -684,6 +744,7 @@ looked at every 5 s, connection or not):
 |---|---|
 | `tls_cert` or `tls_key` | **plain HTTP**, as with no TLS configured, tokens in the clear with it. When both are there new connections are HTTPS and plain ones end after their request in flight. Once a pair has been served, this process never goes back to plain: if the files go, it keeps the pair it holds. A restart with the pair gone serves plain again, and says so |
 | `tls_client_ca` | no client certificate is a credential at the node token's tier |
+| `tls_client_crl` | no named forge client certificate is a credential; the node CA's others are not checked for revocation |
 | `tls_admin_ca` | no certificate is admin, nor a forge node |
 | `tls_admin_crl` (with the key set) | **fails closed**: whether a certificate from forge's CA is revoked cannot be told, so none is admin or a forge node. Unlike the key unset, where revocation is not checked and the start says so |
 
@@ -784,6 +845,8 @@ stormcos's (stormcos#81).
   the middleware the whole router is wrapped in, and the boot line.
 * `src/mgmt/tls.rs` — the TLS pair, the node CA a client certificate is
   verified against, and the reload when they are renewed (#203).
+* `src/mgmt/forge_clients.rs` — a named forge client's scopes, its review
+  and the last-used record (#772).
 * `src/serve/api.rs` — `decide`, `is_public`, `is_destructive`: the check
   itself, in one place, so `/api/v1`, `/v1`, `/serve/v1` and the kube surface
   cannot answer differently.

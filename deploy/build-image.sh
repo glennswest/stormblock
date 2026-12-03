@@ -94,6 +94,10 @@ install -m 0755 "$BIN" "$out/usr/bin/stormblock"
 # boot port is plain for good: pre-boot firmware has no TLS (#524, the owner's
 # option A), and it serves the boot verbs alone.
 #
+# The node CA's CRL (stormcos#1709, #772): a node-CA client certificate it lists
+# is no credential, re-read with no restart; a named forge client
+# (CN=forge-client:<name>) is none at all until it is there.
+#
 # Forge's CA and CRL (stormcos#497, #379/#453): stormcert-forge-trust keeps
 # them in tier-0, and the engine takes each up when it appears (#483). Only CN
 # stormcentral from forge's CA is admin here; with either file absent no forge
@@ -106,6 +110,7 @@ data_dir = "/data"
 tls_cert = "/etc/stormcert/stormblock.crt"
 tls_key = "/etc/stormcert/stormblock.key"
 tls_client_ca = "/etc/stormcert/ca.crt"
+tls_client_crl = "/etc/stormcert/crl/root.crl"
 tls_mode = "optional"
 boot_listen = "0.0.0.0:9089"
 tls_admin_ca = "/etc/stormcert/forge-ca.crt"

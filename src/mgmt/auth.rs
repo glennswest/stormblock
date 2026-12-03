@@ -477,6 +477,18 @@ pub async fn require_token(
             "anonymous"
         });
     }
+    // A named forge client's certificate (#772): its scopes' calls, each
+    // reviewed, and nothing else; never the node token's tier. A caller that
+    // presents a bearer beside it is judged by the bearer.
+    if let Some(named) = cert.as_ref().and_then(|c| c.named.clone()) {
+        if presented.is_none() && class != Class::Public {
+            if let Some(s) = &slot {
+                s.set("forge-client");
+            }
+            let fp = cert.as_ref().map(|c| c.fingerprint.clone()).unwrap_or_default();
+            return super::forge_clients::serve(&state, named, fp, req, next).await;
+        }
+    }
     // A machine's own host secret (#247): only on its own boothost's
     // re-point, rollback and intent, and only when it is the secret its last
     // claim was handed. Anything else it is presented for is an unknown

@@ -6,7 +6,8 @@
 # A node's engine starts long before stormcert mints its pair, so this starts it
 # with no pair and adds one: plain until then, both after it with no restart, and
 # the boot port beside them answering the boot verbs and nothing else. Then
-# forge's CA and CRL the same way (#497).
+# forge's CA and CRL the same way (#497), and the node-CA CRL that revokes a
+# client certificate with no restart (stormcos#1709, #772).
 #
 # Moved from stormcos deploy/test/engine-tls.sh with the golden's recipe (#755);
 # run by ci-golden.sh on the tree deploy/build-image.sh writes. Issue numbers
@@ -26,7 +27,8 @@ python3 -I - "$conf" << 'PY' || fail "the golden's config does not name the node
 import sys, tomllib
 m = tomllib.load(open(sys.argv[1], "rb"))["management"]
 want = {"tls_cert": "/etc/stormcert/stormblock.crt", "tls_key": "/etc/stormcert/stormblock.key",
-        "tls_client_ca": "/etc/stormcert/ca.crt", "tls_mode": "optional", "boot_listen": "0.0.0.0:9089",
+        "tls_client_ca": "/etc/stormcert/ca.crt", "tls_client_crl": "/etc/stormcert/crl/root.crl",
+        "tls_mode": "optional", "boot_listen": "0.0.0.0:9089",
         "tls_admin_ca": "/etc/stormcert/forge-ca.crt", "tls_admin_crl": "/etc/stormcert/forge.crl",
         "tls_admin_subjects": ["stormcentral"]}
 bad = {k: m.get(k) for k, v in want.items() if m.get(k) != v}
@@ -73,6 +75,20 @@ pair() { # name, extension line
 pair stormblock 'subjectAltName=IP:127.0.0.1,DNS:localhost'
 pair client 'extendedKeyUsage=clientAuth'
 cp "$W/ca.pem" "$C/ca.crt"
+mkdir -p "$C/crl"
+: > "$W/node-index"; echo 01 > "$W/node-crlnumber"
+cat > "$W/node-ca.cnf" << CNF
+[ca]
+default_ca = d
+[d]
+database = $W/node-index
+crlnumber = $W/node-crlnumber
+certificate = $W/ca.pem
+private_key = $W/ca.key
+default_md = sha256
+default_crl_days = 2
+CNF
+openssl ca -config "$W/node-ca.cnf" -gencrl -out "$C/crl/root.crl" 2> /dev/null
 install -m 0600 "$W/stormblock.key" "$C/stormblock.key"
 cp "$W/stormblock.crt" "$C/stormblock.crt"
 
@@ -90,6 +106,21 @@ h=$(curl -sf --max-time 10 --cacert "$C/ca.crt" "$tls/api/v1/health") || fail "n
 [ "$(code --cacert "$C/ca.crt" "$tls/api/v1/volumes?limit=1")" = 401 ] || fail "https: no credential is let in"
 [ "$(code --cacert "$C/ca.crt" --cert "$W/client.crt" --key "$W/client.key" "$tls/api/v1/volumes?limit=1")" = 200 ] \
     || fail "https: the node CA's client certificate is not a credential"
+# The node CA's CRL is reloaded without restarting the engine. Revocation
+# removes this certificate's node-token privilege, while another stays valid.
+pair kept 'extendedKeyUsage=clientAuth'
+openssl ca -config "$W/node-ca.cnf" -revoke "$W/client.crt" 2> /dev/null
+openssl ca -config "$W/node-ca.cnf" -gencrl -out "$W/new-root.crl" 2> /dev/null
+mv "$W/new-root.crl" "$C/crl/root.crl"
+for _ in $(seq 60); do
+    [ "$(code --cacert "$C/ca.crt" --cert "$W/client.crt" --key "$W/client.key" "$tls/api/v1/volumes?limit=1")" = 401 ] && break
+    sleep 0.5
+done
+[ "$(code --cacert "$C/ca.crt" --cert "$W/client.crt" --key "$W/client.key" "$tls/api/v1/volumes?limit=1")" = 401 ] \
+    || fail "a node-CA certificate stayed usable after its CRL changed"
+[ "$(code --cacert "$C/ca.crt" --cert "$W/kept.crt" --key "$W/kept.key" "$tls/api/v1/volumes?limit=1")" = 200 ] \
+    || fail "a non-revoked node-CA certificate was refused"
+echo "   node CA: changed CRL revoked one client (401), kept another, no restart (#1709)"
 # A caller that has not moved: the whole point of `optional` during the move.
 [ "$(code "${auth[@]}" "$plain/api/v1/volumes?limit=1")" = 200 ] || fail "plain: a caller that has not moved is refused"
 # Another CA's server view: an unverifiable engine is not reached by a checking client.
@@ -142,7 +173,7 @@ case "$d" in 401|403|000) fail "CN stormcentral may not make a destructive call 
 o=$(del --cert "$F/other.crt" --key "$F/other.key")
 case "$o" in 401|403) ;; *) fail "another forge CN reached a destructive verb (got $o)" ;; esac
 echo "   forge: DELETE of a missing volume: CN stormcentral $d, another forge CN $o"
-[ "$(code --cacert "$C/ca.crt" --cert "$W/client.crt" --key "$W/client.key" "$tls/api/v1/volumes?limit=1")" = 200 ] \
+[ "$(code --cacert "$C/ca.crt" --cert "$W/kept.crt" --key "$W/kept.key" "$tls/api/v1/volumes?limit=1")" = 200 ] \
     || fail "the node CA's client certificate stopped working with forge's CA there"
 echo "   forge: CA + CRL: CN stormcentral admin, no restart; another CN nothing; the node CA's still works"
 openssl ca -config "$F/ca.cnf" -revoke "$F/sc.crt" 2> /dev/null
@@ -153,4 +184,4 @@ for _ in $(seq 40); do [ "$(sc)" != 200 ] && break; sleep 0.5; done
 echo "   forge: revoked by a new CRL: refused, no restart"
 kill -0 "$pid" 2>/dev/null || fail "the engine exited during the forge steps"
 grep -iE 'tls_admin|forge-ca|forge\.crl' "$W/engine.log" | cut -c1-200 | head -8 || true
-echo "engine-tls: PASS (no pair = plain; pair = https + plain, no restart; client cert, token, count; boot port verbs only; forge CN stormcentral only with CA + CRL, until revoked)"
+echo "engine-tls: PASS (no pair = plain; pair = https + plain, no restart; node-CA CRL reload and 401; client cert, token, count; boot port verbs only; forge CN stormcentral only with CA + CRL, until revoked)"

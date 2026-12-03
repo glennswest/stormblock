@@ -439,6 +439,7 @@ Every section is optional; unknown keys are ignored silently. Sizes take
 | `boot_listen` | — | a plain listener for the boot verbs alone (#524; 9089 by convention, stormbootx asks it first); anything else there is 404, and what a claim answers crosses it in the clear ([docs/auth.md](docs/auth.md#tls)); `/api/v1/health` `boot_listen {addr, listening}` |
 | `tls_mode` | `required` | `optional`: plain and TLS on one port by a connection's first byte, while callers move (#525, [docs/auth.md](docs/auth.md#tls)); `stormblock_mgmt_plain_requests_total{caller,route}` says who is left. Tokens cross in the clear from such a caller; for the move only |
 | `tls_client_ca` | — | the node CA: a client certificate it issued is a credential at the node token's tier (#203, [docs/auth.md](docs/auth.md#tls)), and admin where a SubjectAccessReview for its CN and O groups allows the destructive verb (#731, with `[management.kubernetes]`); asked for, not required; needs `tls_cert`/`tls_key`. The pair and the CA are re-read when renewed |
+| `tls_client_crl` | — | the node CA's CRL, PEM or DER (#772, stormcos#1709), re-read when it changes: a node-CA certificate it revokes is no credential (401) from the caller's next connection, with no restart. A named forge client (`CN=forge-client:<name>`) needs it: unset, or set and not there yet, no named client is a credential; the node CA's other certificates are then not checked (said at start). Needs `tls_client_ca` |
 | `tls_admin_ca` | — | forge's CA (#379, stormcentral#416): a client certificate it issued to a CN in `tls_admin_subjects` or a name in `tls_admin_names`, not revoked by `tls_admin_crl`, is the admin token's tier. Any other certificate it issued and has not revoked (every enrolled node has one) may read a sealed volume's content and a release's manifest, nothing else (#383). Re-read on change |
 | `tls_admin_crl` | — | forge's CRL, PEM or DER (stormcert#61); unset, a revoked certificate stays admin (said at start); set and not there yet, no certificate from forge's CA proves anything until it is (#483) |
 | `tls_admin_subjects` | `[]` | the subject CNs a forge-issued certificate is admin for (#453): a forge client certificate carries no SAN (stormcert#117), so `["stormcentral"]` is how stormcentral is named. One CN, matched whole; never a `system:` name |
@@ -1052,6 +1053,40 @@ zero_bytes, ranges, message, next_offset, …}`.
 
 The engine's own NVMe/TCP target does WRITE ZEROES now (ONCS bit 3). With
 DEAC the range is deallocated first, then zeroed.
+
+### Named forge client certificates (#772)
+
+A tool on forge (the owner's drive tool, ktest, later the installer) holds a
+client certificate stormcentral issued from the node CA (stormcentral#1996):
+`CN=forge-client:<name>`, one O per scope, `stormcentral:forge-client:read`,
+`…:map`, `…:seal` (stormcos#1709). It is **never** the node token's tier:
+each request is put to the one scope it needs, and a SubjectAccessReview asks
+the node's apiserver whether that CN and those O groups may `<scope>`
+`storage.storm.io` `forge-clients`; stormcos binds each O to just its verb.
+
+| scope | reaches |
+|---|---|
+| `read` | `GET /api/v1/volumes`, `/api/v1/volumes/{id}` and its `health`, `lineage`, `legs`, `attach`; `GET /api/v1/exports`, `/api/v1/exports/{id}` |
+| `map` | `POST /api/v1/volumes`, `POST …/{id}/clone`, `POST`/`DELETE …/{id}/attach`, `POST /api/v1/exports`, `DELETE /api/v1/exports/{id}` |
+| `seal` | `POST /api/v1/volumes/{id}/seal` |
+
+Anything else is `403` (`… is in none of them`), with no review; a scope the
+review refuses is `403` with the apiserver's reason; no
+`[management.kubernetes]`, `403`. A certificate the node CA's CRL
+(`tls_client_crl`) revokes is `401` from its next connection, the CRL re-read
+with no restart; an expired one is refused at the handshake. The volumes it
+makes are recorded as `forge-client:<name>:sha256:<16 hex>`'s, its seals and
+refusals are in the audit log.
+
+`GET /api/v1/forge-clients` (node token, or a node-CA certificate of the node
+token's tier such as stormcentral's) lists each named certificate seen, by
+serial: `name`, `serial`, `fingerprint`, `scopes`, `not_after`, `expired`,
+`first_seen_at`, `last_used_at`, `last_allowed_at`, `last_refused_at`,
+`last_request` (`POST /api/v1/volumes/{id}/seal`), `last_decision`, `uses`,
+`refused`, `revoked_seen_at`. `GET /api/v1/forge-clients/{name}` (`drive-tool`
+or `forge-client:drive-tool`) one name's serials; never seen, `404`. Kept in
+`<data_dir>/forge-clients.json` (0600); no certificate material.
+[docs/auth.md](docs/auth.md#named-forge-client-certificates-772).
 
 ### A store's per-node backup credentials (#693)
 

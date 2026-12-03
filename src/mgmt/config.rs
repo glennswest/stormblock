@@ -639,6 +639,15 @@ pub struct ManagementConfig {
     /// `tls_cert`/`tls_key`. The pair and this CA are re-read when their
     /// files change.
     pub tls_client_ca: Option<String>,
+    /// The node CA's CRL (PEM or DER, #772, stormcos#1709), re-read when it
+    /// changes: a node-CA client certificate it revokes is no credential
+    /// (401), from the caller's next connection. A named forge client
+    /// (`CN=forge-client:<name>`) needs it: set and not there yet, or unable
+    /// to say a named client is not revoked, no named client is a credential.
+    /// Unset: node-CA certificates are not checked and no named client is a
+    /// credential (said at start). Needs
+    /// `tls_client_ca`.
+    pub tls_client_crl: Option<String>,
     /// Forge's CA (PEM, #379, stormcentral#416). A client certificate it
     /// issued to one of `tls_admin_names` (a SAN DNS name), not revoked by
     /// `tls_admin_crl`, is the admin token's tier: what stormcentral uses on
@@ -803,6 +812,7 @@ impl Default for ManagementConfig {
             boot_listen: None,
             tls_mode: None,
             tls_client_ca: None,
+            tls_client_crl: None,
             tls_admin_ca: None,
             tls_admin_crl: None,
             tls_admin_names: Vec::new(),
@@ -1608,12 +1618,16 @@ impl StormBlockConfig {
         }
         for (key, file) in [
             ("tls_client_ca", &self.management.tls_client_ca),
+            ("tls_client_crl", &self.management.tls_client_crl),
             ("tls_admin_ca", &self.management.tls_admin_ca),
             ("tls_admin_crl", &self.management.tls_admin_crl),
         ] {
             if file.is_some() && self.management.tls_cert.is_none() {
                 anyhow::bail!("{key} needs tls_cert and tls_key: client certificates are asked for over TLS only");
             }
+        }
+        if self.management.tls_client_crl.is_some() && self.management.tls_client_ca.is_none() {
+            anyhow::bail!("tls_client_crl needs tls_client_ca: it revokes what the node CA issued");
         }
 
         // Check for port conflicts
