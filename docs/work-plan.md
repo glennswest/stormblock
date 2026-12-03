@@ -4,6 +4,37 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #772 — named forge client certificates: scopes on every request, the node-CA CRL, last-used (2026-12-03, P0, stormcentral#1996)
+
+The contract is stormcos@d9677b4 (stormcos#1709): `CN=forge-client:<name>`, O
+`stormcentral:forge-client:{read,map,seal}`, each O bound to just that verb on
+the synthetic `storage.storm.io/forge-clients`; `tls_client_crl =
+"/etc/stormcert/crl/root.crl"` in the golden's config. stormcentral's own
+`CN=stormcentral, O=stormcentral:forge` is untouched.
+
+Plan:
+- `tls.rs`: a node-CA certificate whose CN is `forge-client:*` (or an O
+  `stormcentral:forge-client:*`) is a **named client**, never the node
+  token's tier. `tls_client_crl` read and re-read like `tls_admin_crl`: a
+  revoked node-CA certificate (any) is no credential (401); unknown status
+  refuses a named client and lets the others be (their CRL may be another
+  CA's). Configured and not there: named clients prove nothing, the rest as
+  before. A changed CRL ends open connections (as the admin CRL does).
+- `auth.rs`: every request of a named client is put to one scope
+  (`forge_clients::scope`): read = GET volumes/exports, map = create, clone,
+  attach/detach, export/unexport, seal = `POST …/seal`; none → 403. In scope →
+  SubjectAccessReview `{scope} storage.storm.io/forge-clients` for CN/O; no
+  apiserver → 403. admin_gate=audit does not loosen it.
+- `forge_clients.rs`: the last-used record by serial (`forge-clients.json`,
+  0600): name, scopes, fingerprint, not_after, first/last used, last allowed
+  and refused, the route family, counts; a revoked presentation noted.
+  `GET /api/v1/forge-clients[/{name}]`.
+- Tests: real TLS in `tests/it/integration_mgmt_tls.rs`: list (read), map
+  (create, attach), seal, an unrelated ordinary verb (403), a destructive one
+  (403), no scope (403), expiry (handshake refused), revoke by a changed CRL
+  → 401 with no restart while another stays, last-used read back.
+- docs/auth.md, README, CHANGELOG, config example.
+
 ## #750 — an import from the node registry over https trusts the node CA (2026-11-27)
 
 `client_for` trusted webpki roots only, unless `ImportSpec.tls` (kernelopt's,
