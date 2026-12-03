@@ -858,6 +858,12 @@ mod tests {
     /// for another task, nor once the guard is gone.
     #[tokio::test]
     async fn a_task_asking_again_for_a_lock_it_holds_is_said_with_both_sites() {
+        // In a task of its own: a holder is known by its tokio task id, and a
+        // `#[tokio::test]` body is no task (`try_id()` is `None` there).
+        tokio::spawn(reentry_in_a_task()).await.unwrap();
+    }
+
+    async fn reentry_in_a_task() {
         let l = Arc::new(TrackedRwLock::new(ReentryLock));
         let here = Location::caller();
         let g = named("the eraser", l.write()).await;
