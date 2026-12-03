@@ -448,6 +448,10 @@ struct Deferred {
     old: Option<Leg>,
     beside: Leg,
     new: Leg,
+    /// The share count the new slot was given when it was copied: the
+    /// maps that shared the extent then. Set again at publication to the
+    /// maps that name it, a clone made in between being one more (#760).
+    shares: u32,
 }
 
 /// What one extent or stripe of a resync did.
@@ -1406,6 +1410,23 @@ impl ThinVolumeHandle {
         rung: &str,
         generation: u64,
     ) -> DriveResult<Leg> {
+        self.allocate_apart_as(registry, (self.id, vext_tag), apart_from, rung, generation).await
+    }
+
+    /// [`allocate_apart`](Self::allocate_apart), the slot recorded as
+    /// `owner`'s (#760): a leg added to a shared extent is the shared slot's
+    /// owner's, never the map's that asked for it (#370's rule for moves).
+    /// Recorded as a clone's, it was the clone's once the clone wrote there
+    /// or was deleted, while the golden still mapped it.
+    async fn allocate_apart_as(
+        &self,
+        registry: &mut SlabRegistry,
+        owner: (VolumeId, u64),
+        apart_from: &[FailureDomain],
+        rung: &str,
+        generation: u64,
+    ) -> DriveResult<Leg> {
+        let (owner_id, vext_tag) = owner;
         if let Some(pin) = self.placement.pinned {
             if self.is_failed(pin) {
                 return Err(DriveError::Other(anyhow::anyhow!(
@@ -1418,7 +1439,7 @@ impl ThinVolumeHandle {
                 )));
             }
             let slab = registry.get_mut(&pin).expect("checked above");
-            let slot_idx = slab.allocate_deferred(self.id, vext_tag, generation).await?;
+            let slot_idx = slab.allocate_deferred(owner_id, vext_tag, generation).await?;
             registry.reserve(pin, slot_idx);
             return Ok(Leg::new(pin, slot_idx));
         }
@@ -1440,7 +1461,7 @@ impl ThinVolumeHandle {
             let mut not_space: Option<DriveError> = None;
             for (slab_id, _) in cands {
                 let Some(slab) = registry.get_mut(&slab_id) else { continue };
-                match slab.allocate_deferred(self.id, vext_tag, generation).await {
+                match slab.allocate_deferred(owner_id, vext_tag, generation).await {
                     Ok(slot_idx) => {
                         registry.reserve(slab_id, slot_idx);
                         return Ok(Leg::new(slab_id, slot_idx));
@@ -1488,7 +1509,7 @@ impl ThinVolumeHandle {
                     tried.push(slab_id);
                     continue;
                 };
-                match slab.allocate_deferred(self.id, vext_tag, generation).await {
+                match slab.allocate_deferred(owner_id, vext_tag, generation).await {
                     Ok(slot_idx) => {
                         registry.reserve(slab_id, slot_idx);
                         return Ok(Leg::new(slab_id, slot_idx));
@@ -1599,6 +1620,20 @@ impl ThinVolumeHandle {
             }
             reg.commit(l.slab_id, l.slot_idx);
         }
+    }
+
+    /// The slot table's owner of the first of `legs` it records as owned
+    /// (#760): who a leg added beside them belongs to.
+    async fn leg_owner(&self, legs: &[Leg]) -> Option<(VolumeId, u64)> {
+        let reg = self.registry.read().await;
+        for l in legs {
+            if let Some(s) = reg.get(&l.slab_id) {
+                if let Some(o) = s.owner(l.slot_idx).await {
+                    return Some(o);
+                }
+            }
+        }
+        None
     }
 
     async fn commit_legs(&self, legs: &[Leg]) {
@@ -2911,11 +2946,14 @@ impl ThinVolumeHandle {
             healthy.iter().map(|l| reg.domain_of(&l.slab_id)).collect()
         };
         let exclusive = loc.ref_count <= 1;
+        // Shared (a golden and its clones): the new legs are the owner's of
+        // the slot they copy (#760), whichever sharer is resynced.
+        let owner = if exclusive { (self.id, vext) } else { self.leg_owner(&healthy).await.unwrap_or((self.id, vext)) };
         let mut old_iter = missing.into_iter();
         for _ in 0..want_new {
             let new = {
                 let mut reg = self.registry.write().await;
-                match self.allocate_apart(&mut reg, vext, &taken, &policy.spread, loc.generation).await {
+                match self.allocate_apart_as(&mut reg, owner, &taken, &policy.spread, loc.generation).await {
                     Ok(l) => {
                         taken.push(reg.domain_of(&l.slab_id));
                         l
@@ -2944,7 +2982,7 @@ impl ThinVolumeHandle {
             }
             let old = old_iter.next();
             if !exclusive {
-                out.deferred.push(Deferred { unit: vext, vext, parity: false, old, beside: healthy[0], new });
+                out.deferred.push(Deferred { unit: vext, vext, parity: false, old, beside: healthy[0], new, shares: loc.ref_count.max(1) });
                 continue;
             }
             // Ours alone: publish now, while the lock keeps writes out.
@@ -2986,9 +3024,13 @@ impl ThinVolumeHandle {
         let mut adds: Vec<(Leg, Leg)> = Vec::new();
         let mut back: Vec<Leg> = Vec::new();
         let mut redo: Vec<u64> = Vec::new();
+        let mut raised: HashMap<Leg, u32> = HashMap::new();
+        // How far each published slot's count is from the maps naming it.
+        let mut off: Vec<(Leg, i64)> = Vec::new();
         {
             let mut gem = self.gem.write().await;
             for d in deferred {
+                raised.insert(d.new, d.shares);
                 let still_shared = if d.parity {
                     gem.lookup_parity(self.id, d.vext)
                         .map(|g| g.ref_count > 1 && d.old.map(|o| g.legs.contains(&o)).unwrap_or(false))
@@ -3021,8 +3063,35 @@ impl ThinVolumeHandle {
             for (beside, new) in &adds {
                 gem.add_leg_beside(*beside, *new);
             }
+            // The count a new slot got is the sharers when it was copied; a
+            // clone taken since shares it too (#760: pvetest3's root, cloned
+            // while the system legs were laid). Counted now, under the lock
+            // that published it, and the slot set to that.
+            let new_legs: HashSet<Leg> = moves.values().copied().chain(adds.iter().map(|(_, n)| *n)).collect();
+            let named = gem.count_naming(&new_legs);
+            for leg in &new_legs {
+                let want = i64::from(named.get(leg).copied().unwrap_or(0));
+                let had = i64::from(raised.get(leg).copied().unwrap_or(1));
+                if want > 0 && want != had {
+                    off.push((*leg, want - had));
+                }
+            }
         }
         let published: Vec<Leg> = moves.values().copied().chain(adds.iter().map(|(_, n)| *n)).collect();
+        if !off.is_empty() {
+            let mut reg = self.registry.write().await;
+            for (leg, by) in &off {
+                let Some(s) = reg.get_mut(&leg.slab_id) else { continue };
+                for _ in 0..by.unsigned_abs() {
+                    let r = if *by > 0 { s.inc_ref(leg.slot_idx).await } else { s.dec_ref(leg.slot_idx).await.map(|_| ()) };
+                    if let Err(e) = r {
+                        tracing::warn!(volume = %self.id, slab = %leg.slab_id, slot = leg.slot_idx, "a new leg's share count not set to its maps: {e}");
+                        break;
+                    }
+                }
+            }
+            tracing::info!(volume = %self.id, legs = off.len(), "resync: new legs' share counts set to the maps that name them (#760)");
+        }
         self.commit_legs(&published).await;
         self.give_back(&back).await;
         report.legs_rebuilt += moves.len();
@@ -3144,7 +3213,7 @@ impl ThinVolumeHandle {
                         }
                     }
                 }
-                out.deferred.push(Deferred { unit: stripe, vext, parity: false, old: Some(loc.primary()), beside: loc.primary(), new });
+                out.deferred.push(Deferred { unit: stripe, vext, parity: false, old: Some(loc.primary()), beside: loc.primary(), new, shares: loc.ref_count.max(1) });
                 continue;
             }
             let ok = { self.gem.write().await.replace_leg(self.id, vext, loc.primary(), new) };
@@ -3173,6 +3242,16 @@ impl ThinVolumeHandle {
                 }
             }
             Some(g) => {
+                // A shared group's new parity legs are its owner's (#760).
+                let owner_vol: Option<VolumeId> = if g.ref_count > 1 {
+                    let present: Vec<Leg> = {
+                        let reg = self.registry.read().await;
+                        g.legs.iter().copied().filter(|l| reg.get(&l.slab_id).is_some()).collect()
+                    };
+                    self.leg_owner(&present).await.map(|(v, _)| v)
+                } else {
+                    None
+                };
                 for (i, leg) in g.legs.iter().enumerate() {
                     let present = {
                         let reg = self.registry.read().await;
@@ -3190,7 +3269,8 @@ impl ThinVolumeHandle {
                     let taken = self.stripe_domains(stripe, width, None).await;
                     let new = {
                         let mut reg = self.registry.write().await;
-                        match self.allocate_apart(&mut reg, parity_vext(i as u8, stripe), &taken, &policy.spread, g.generation).await {
+                        let owner = (owner_vol.unwrap_or(self.id), parity_vext(i as u8, stripe));
+                        match self.allocate_apart_as(&mut reg, owner, &taken, &policy.spread, g.generation).await {
                             Ok(l) => l,
                             Err(e) => {
                                 out.errors.push(format!("stripe {stripe} parity {i}: {e}"));
@@ -3213,7 +3293,7 @@ impl ThinVolumeHandle {
                                 }
                             }
                         }
-                        out.deferred.push(Deferred { unit: stripe, vext: stripe, parity: true, old: Some(*leg), beside: *leg, new });
+                        out.deferred.push(Deferred { unit: stripe, vext: stripe, parity: true, old: Some(*leg), beside: *leg, new, shares: g.ref_count.max(1) });
                         continue;
                     }
                     let ok = { self.gem.write().await.replace_parity_leg(self.id, stripe, *leg, new) };

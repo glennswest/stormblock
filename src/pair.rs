@@ -402,6 +402,123 @@ mod tests {
         assert!(again.is_whole() && again.legs_added == 0 && again.policies_set == 0, "{again:?}");
     }
 
+    /// Three System slabs and a sealed golden of 16 extents, each extent's
+    /// bytes its own; the manager and the golden.
+    async fn legs_and_a_golden(dir: &tempfile::TempDir, slot: u64) -> (VolumeManager, VolumeId, Vec<u8>) {
+        let mut mgr = VolumeManager::new(slot);
+        for n in ["a", "b", "c"] {
+            let p = dir.path().join(format!("leg-{n}.raw")).display().to_string();
+            let dev = crate::drive::filedev::FileDevice::open_with_capacity(&p, 32 * 1024 * 1024).await.unwrap();
+            mgr.add_slab(Slab::format(Arc::new(dev), slot, StorageTier::Hot).await.unwrap()).await;
+        }
+        let golden = mgr.create_volume_with("snapshot-controller.golden", 16 * slot, crate::volume::CreateOptions::default()).await.unwrap();
+        let bytes: Vec<u8> = (0..16 * slot as usize).map(|i| ((i / slot as usize) as u8).wrapping_mul(37) ^ (i % 251) as u8).collect();
+        {
+            let v = mgr.get_volume(&golden).unwrap();
+            v.write(0, &bytes).await.unwrap();
+            v.flush().await.unwrap();
+        }
+        mgr.seal_volume(golden, None).await.unwrap();
+        mgr.persist().await;
+        (mgr, golden, bytes)
+    }
+
+    async fn golden_whole(vm: &TrackedMutex<VolumeManager>, golden: VolumeId, bytes: &[u8], when: &str) {
+        VolumeManager::check_golden_slots_unlocked(vm, golden)
+            .await
+            .unwrap_or_else(|e| panic!("{when}: the golden's slots are not all counted for it: {e}"));
+        let v = vm.lock().await.get_volume(&golden).unwrap();
+        let mut got = vec![0u8; bytes.len()];
+        v.read(0, &mut got).await.unwrap();
+        assert!(got == bytes, "{when}: the golden reads as it was sealed");
+    }
+
+    /// #760 (pvetest3, 14.09 and 14.13): the system legs mirrored a
+    /// container's root, a clone of snapshot-controller's golden, and the
+    /// legs it added to the extents it shared were allocated as the root's,
+    /// not the golden's (#370's rule, missed here). Published into every map
+    /// that shared the extent, the golden's among them, they were the
+    /// root's in the slot table: once the root wrote or was deleted, the
+    /// golden mapped slots recorded as another volume's, then slots let go,
+    /// and every clone of it was refused. A leg added to a shared extent is
+    /// the shared slot's owner's.
+    #[tokio::test]
+    async fn legs_added_through_a_clone_are_the_goldens() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = 64 * 1024;
+        let (mut mgr, golden, bytes) = legs_and_a_golden(&dir, slot).await;
+        let root = mgr.create_snapshot(golden, "ct-root").await.unwrap();
+        // The legs job resyncs the root on its own, as it did on pvetest3.
+        let h = mgr.get_volume_handle(&root).unwrap();
+        h.set_redundancy(RedundancyPolicy::mirror(3)).unwrap();
+        let vm = TrackedMutex::new(mgr);
+        let r = h.resync_with(&ResyncOptions::default()).await;
+        assert!(r.errors.is_empty() && r.unrecoverable == 0, "{r:?}");
+        assert!(r.legs_added >= 32, "two legs for each of 16 shared extents: {r:?}");
+        VolumeManager::persist_detached(&vm).await;
+        golden_whole(&vm, golden, &bytes, "after the root's resync").await;
+
+        // The root writes one extent (copy-on-write), then is deleted.
+        let rv = vm.lock().await.get_volume(&root).unwrap();
+        rv.write(3 * slot, &vec![0xEE; 4096]).await.unwrap();
+        rv.flush().await.unwrap();
+        drop(rv);
+        golden_whole(&vm, golden, &bytes, "after the root wrote").await;
+        vm.lock().await.delete_volume(root).await.unwrap();
+        VolumeManager::persist_detached(&vm).await;
+        golden_whole(&vm, golden, &bytes, "after the root was deleted").await;
+        // And it clones and is checked again, as the kubelet's next root.
+        vm.lock().await.create_snapshot(golden, "ct-root-2").await.unwrap();
+        golden_whole(&vm, golden, &bytes, "after the next clone").await;
+    }
+
+    /// #760: roots cloned, written and deleted while the legs job mirrors
+    /// the golden and its clones: a clone made between a leg's copy and its
+    /// publication shares the new leg, and the slot counts every map that
+    /// names it, never the count it had when it was copied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn roots_cloned_while_the_legs_are_laid_leave_the_golden_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = 64 * 1024;
+        let (mut mgr, golden, bytes) = legs_and_a_golden(&dir, slot).await;
+        for n in 0..3 {
+            mgr.create_snapshot(golden, &format!("ct-old-{n}")).await.unwrap();
+        }
+        let vm = Arc::new(TrackedMutex::new(mgr));
+        let job = {
+            let vm = vm.clone();
+            tokio::spawn(async move { legs_up_unlocked(&vm, 3).await })
+        };
+        let mut roots = 0;
+        while !job.is_finished() || roots < 8 {
+            let root = vm.lock().await.create_snapshot(golden, &format!("ct-{roots}")).await.unwrap();
+            let rv = vm.lock().await.get_volume(&root).unwrap();
+            rv.write((roots % 16) * slot + 512, &[0xAB; 512]).await.unwrap();
+            drop(rv);
+            if roots % 2 == 0 {
+                vm.lock().await.delete_volume(root).await.unwrap();
+            }
+            roots += 1;
+            if roots > 400 {
+                break;
+            }
+        }
+        let r = job.await.unwrap();
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        VolumeManager::persist_detached(&vm).await;
+        golden_whole(&vm, golden, &bytes, "after the legs job and the roots").await;
+        // Every root that is left deleted: the golden keeps every slot.
+        let left: Vec<VolumeId> = {
+            let m = vm.lock().await;
+            m.volume_ids().into_iter().filter(|id| *id != golden).collect()
+        };
+        for id in left {
+            vm.lock().await.delete_volume(id).await.unwrap();
+        }
+        VolumeManager::persist_detached(&vm).await;
+        golden_whole(&vm, golden, &bytes, "after every clone was deleted").await;
+    }
+
     /// One leg here: nothing to mirror onto, nothing changed.
     #[tokio::test]
     async fn one_leg_alone_changes_nothing() {

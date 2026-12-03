@@ -768,6 +768,32 @@ impl GlobalExtentMap {
     /// `existing` — the golden and every clone sharing the slot. Returns how
     /// many maps gained the leg.
     #[track_caller]
+    /// How many in-memory locations name each of `legs`, extents and parity
+    /// groups alike (#760): the share count a slot ought to have.
+    pub fn count_naming(&self, legs: &std::collections::HashSet<Leg>) -> HashMap<Leg, u32> {
+        let mut out: HashMap<Leg, u32> = HashMap::new();
+        if legs.is_empty() {
+            return out;
+        }
+        for vmap in self.volumes.values() {
+            for (_, loc) in vmap.extents.iter() {
+                for l in loc.legs() {
+                    if legs.contains(&l) {
+                        *out.entry(l).or_default() += 1;
+                    }
+                }
+            }
+            for g in vmap.parity.values() {
+                for l in &g.legs {
+                    if legs.contains(l) {
+                        *out.entry(*l).or_default() += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn add_leg_beside(&mut self, existing: Leg, new: Leg) -> usize {
         self.check_all();
         let mut added = 0usize;

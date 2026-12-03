@@ -4,6 +4,24 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #760 — a golden's legs recorded as a clone's: the system legs job allocated them as the sharer it resynced (2026-12-03, P0; pvetest3 14.09 and 14.13 tombstoned)
+
+**What the logs show (pvetest3-1796167724).**
+- 23:32:01 snapshot-controller's root (9111f332) cloned from the golden (e7135c82).
+- 23:33–23:36 the system legs job (#573, `pair::legs_up_unlocked`) mirrors 178 system volumes onto the three legs (10.6 GB). It takes its list of volumes when it starts, so the root is in it.
+- 23:35:23 the golden is NOT intact.
+- 23:36:30 #370's check: 280 legs (all three of 93 extents, `17, 17, 17` being extent 17's legs) recorded as another volume's with a count of one.
+- 23:36:40 the root's DELETE lets them go (279 freed, only 16 of the root's own slots erased), and later allocations take them.
+
+**Cause.** `resync_mirror` allocates a shared extent's new legs as the volume it resyncs (`allocate_apart`, `self.id`). `publish_deferred` puts them into every map that names the extent, the golden's included. Resynced through the root, the golden's new legs were the root's in the slot table: #370's rule (a moved slot is its owner's) was missed here. A second fault: the new slot's count is the sharers when it was copied, so a clone taken before publication names it uncounted.
+
+**Fix.**
+- A shared extent's new legs, and a shared parity group's, are allocated as the copied slot's owner (`allocate_apart_as`, `leg_owner`).
+- At publication each new slot's count is set to the maps that name it (`GlobalExtentMap::count_naming`, `Deferred::shares`).
+- Tests: `pair::tests::legs_added_through_a_clone_are_the_goldens` (deterministic, as on pvetest3) and `pair::tests::roots_cloned_while_the_legs_are_laid_leave_the_golden_whole` (the race), each checking #370's check and the golden's bytes after each step.
+
+Ask 2 (repair online): a slot let go may already be erased (#286). The golden is laid again by an install or a stage. A slot only miscounted is given back by the next start (#370's reclaim). Fixing the cause makes neither happen.
+
 ## #775 — a local boot over an unreadable data half fell back to an install and ran diskless: stormcert-data blank, a new node CA (2026-12-03, P0, stormcos#1711, stormcert#190) — DONE
 
 **Root cause (forge1-p2's syslog at stormcentral).** Not late drives: at
