@@ -4,6 +4,29 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #764 — one ublk queue unanswered; then the engine (pvetest3 14.12, 2026-11-29 04:25Z and 13:28Z) (2026-12-03, P1)
+
+**What the logs show.**
+- 04:25Z: 120 writes on q2 of /dev/ublkb94, a perf-stress PVC, unanswered 24+ min. No lock was held and no stall was logged.
+- 13:28:21: the same shape on q2 of /dev/ublkb96 (another PVC). From 13:30:
+  - a copy-on-write holds the slab registry for writing (thin.rs:2068 at v24.47.0, `dec_ref` under the write lock);
+  - `health_resident` holds the extent map and waits for the registry (thin.rs:2607);
+  - the I/O path waits at `on_leaving_slab` (thin.rs:1881), 936 waiters;
+  - two engine tokio workers are in D in `vfs_statx` → `ext4_lookup` → `ext4_read_bh`: synchronous stats of files on ext4 volumes this engine serves;
+  - fastetcd-data's writes go unanswered for 10 h.
+- One writer's requests all go to its CPU's queue, hence q2: the PVC's writes were waiting in the engine. The syslog has no "SQ full" (lost wake/commit) line at either onset.
+- What the first queue waited on is not named by what is left: no stacks or task dump at 04:25. The registry writer is not in D, so it is an await not woken.
+
+**Done in this change.**
+- Ask 3: a request unanswered for 120 s or more (`UBLK_HUNG_AFTER`) is an ERROR with the blocked threads. Health gets `ublk_hung` (requests, oldest, devices) and `status: degraded`. `/metrics` gets `storm_ublk_requests_unanswered`, `storm_ublk_requests_hung` and `storm_ublk_oldest_unanswered_seconds`.
+- Part of ask 2: kubeauth's reads of the cluster record and the CA (a stat on every bearer review) run through `off_worker` (`block_in_place`). A worker that waits on a served volume no longer holds the tasks queued on it.
+
+**Needs the owner's decision (ask 2, the bound).** Failing a request with EIO after a bound, while its task still runs:
+- with USER_COPY and zero copy, a late finish copies into or from a tag the kernel has already reused for another request;
+- cancelling the task mid-write can leave a copy-on-write half done (slots allocated and unpublished, a map changed and its counts not).
+
+Either needs a cancellation-safe write path or a choice to accept the risk.
+
 ## #763 — a root that would not mount; the fallback died on the failed engine's ublk ids (2026-12-03, P1; pvetest1 14.11, pvetest2 14.12)
 
 **Defect 2: the fallback (fixed).**

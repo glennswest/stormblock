@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-03
+- **fix:** #764 (pvetest3 14.12: one PVC queue's writes unanswered for 24+ min, then fastetcd-data's for 10 h, said only as a WARN every 30 s).
+  - A ublk request unanswered for 120 s or more is now an ERROR with the kernel's blocked threads. Health says `ublk_hung` (requests, oldest, devices) and `status: degraded`. `/metrics` has `storm_ublk_requests_unanswered`, `storm_ublk_requests_hung` and `storm_ublk_oldest_unanswered_seconds`.
+  - Kubernetes bearer reviews read the cluster record and the CA off the runtime's workers (`kubeauth::off_worker`). On the node those files are on volumes this engine serves, and two workers sat in D in `vfs_statx` holding the tasks the volume's I/O waited on.
+  - Tests: `mgmt::api::ublk_hung_tests`, `mgmt::kubeauth::off_worker_tests`.
 - **fix:** #763 (pvetest1 14.11, pvetest2 14.12: the local root would not mount, then the fallback died with "ublk id(s) already in use" and the node went dark). The engine that served the failed root released its devices for recovery on SIGTERM rather than deleting them. /init's wait then took the old `/dev/ublkb0` for the claimed image's root, and the next engine refused every id. Now:
   - `root_fallback` runs `stormblock ublk-clear-orphans` once the stopped engine left its root device behind. The new subcommand removes every ublk device whose server process is gone; a device a live process serves is left.
   - boot-local removes orphaned devices on the ids it wants before #605's refusal. An id a live process serves is still refused.

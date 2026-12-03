@@ -651,6 +651,11 @@ pub fn start(_state: Arc<AppState>) {
             // every 30 s while it lasts, with its op and age, so a consumer
             // whose fsync never returns can be told it is below it.
             let stuck = crate::drive::ublk::stuck(crate::mgmt::api::UBLK_STUCK_AFTER);
+            let hung = stuck.iter().filter(|s| s.secs >= crate::mgmt::api::UBLK_HUNG_AFTER.as_secs_f64()).count();
+            // On /metrics too (#764): what a dashboard alerts on.
+            metrics::gauge!("storm_ublk_requests_unanswered").set(stuck.len() as f64);
+            metrics::gauge!("storm_ublk_requests_hung").set(hung as f64);
+            metrics::gauge!("storm_ublk_oldest_unanswered_seconds").set(stuck.first().map(|s| s.secs).unwrap_or(0.0));
             if !stuck.is_empty() && last_ublk.map(|t| t.elapsed() >= REPORT_AGAIN).unwrap_or(true) {
                 last_ublk = Some(Instant::now());
                 let list: Vec<String> = stuck
@@ -658,13 +663,24 @@ pub fn start(_state: Arc<AppState>) {
                     .take(16)
                     .map(|s| format!("{} {} ({}) q{} tag {}: {:.0}s", s.op, s.ublk, s.device, s.queue, s.tag, s.secs))
                     .collect();
-                tracing::warn!(
+                let line = format!(
                     "ublk: {} request(s) unanswered for {}s or more: {}{}",
                     stuck.len(),
                     crate::mgmt::api::UBLK_STUCK_AFTER.as_secs(),
                     list.join("; "),
                     if stuck.len() > 16 { "; …" } else { "" }
                 );
+                // Hung past the bound (#764): an ERROR, with the threads the
+                // kernel has blocked, and health says degraded.
+                if hung > 0 {
+                    tracing::error!(
+                        "ublk: HUNG: {hung} request(s) unanswered for {}s or more; health is degraded (#764). {line}; threads in D: {}",
+                        crate::mgmt::api::UBLK_HUNG_AFTER.as_secs(),
+                        { let b = blocked_threads(8); if b.is_empty() { " none".to_string() } else { b } }
+                    );
+                } else {
+                    tracing::warn!("{line}");
+                }
             }
             let beat_age = since_start_ms().saturating_sub(HEARTBEAT.load(Ordering::Relaxed));
             let starved = beat_age > 5_000;

@@ -290,6 +290,18 @@ impl KubeAuth {
         }
     }
 
+    /// [`target`](Self::target) from an async caller (#764): it stats and
+    /// reads files that, on a node, live on volumes this engine serves. Run
+    /// in place on a runtime worker, a stat that waits on one of those
+    /// volumes held the worker, and the tasks queued on it, while the
+    /// volume's I/O waited on them: pvetest3 14.12's workers sat in D in
+    /// `vfs_statx` → `ext4_lookup` while fastetcd-data's writes went
+    /// unanswered. Told to the runtime as blocking, its other tasks move to
+    /// another worker meanwhile.
+    fn target_blocking(&self) -> Result<Arc<Target>, String> {
+        off_worker(|| self.target())
+    }
+
     /// The apiserver to ask: the cluster's while the record is there, else
     /// this node's. An error means nothing can be reviewed.
     fn target(&self) -> Result<Arc<Target>, String> {
@@ -356,7 +368,7 @@ impl KubeAuth {
     /// Node's name and its `InternalIP`s, as the apiserver lists them. The
     /// engine's own bearer must be allowed `list nodes`.
     pub async fn list_nodes(&self) -> Result<Vec<(String, Vec<String>)>, String> {
-        let t = self.target()?;
+        let t = self.target_blocking()?;
         let url = format!("{}/api/v1/nodes", t.api_url);
         let r = t
             .client
@@ -378,7 +390,7 @@ impl KubeAuth {
     /// PATCH (a JSON merge patch) or DELETE; `path` starts at `/apis`. The
     /// HTTP status and the body; an error when nothing answered.
     pub async fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
-        let t = self.target()?;
+        let t = self.target_blocking()?;
         let url = format!("{}{path}", t.api_url);
         let c = &t.client;
         let rb = match method {
@@ -435,7 +447,7 @@ impl KubeAuth {
     }
 
     async fn cached(&self, who: Who<'_>, resource: &str, verb: &str, name: Option<&str>, namespace: Option<&str>) -> Review {
-        let target = match self.target() {
+        let target = match self.target_blocking() {
             Ok(t) => t,
             Err(e) => return Review::Unavailable(e),
         };
@@ -628,5 +640,40 @@ pub fn append_audit(p: &std::path::Path, rec: &AuditRecord) {
             let _ = writeln!(f, "{line}");
         }
         Err(e) => tracing::warn!("audit log {}: {e}", p.display()),
+    }
+}
+
+/// Run `f`, which may block on a file a served volume holds, without holding
+/// a runtime worker's queue (#764): `block_in_place` on a multi-thread
+/// runtime hands the worker's other tasks to another thread first. On a
+/// current-thread runtime (a test's), or outside one, it runs as it is.
+pub fn off_worker<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+#[cfg(test)]
+mod off_worker_tests {
+    /// #764: a read that waits on what another task of the same runtime must
+    /// do (a stat of a file on a volume this engine serves, waiting on that
+    /// volume's I/O) completes from `off_worker` even with one worker: the
+    /// worker's other tasks run elsewhere meanwhile. In place it waited
+    /// forever, as pvetest3's workers did in `vfs_statx`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_blocking_read_does_not_hold_the_tasks_it_waits_on() {
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        // The "I/O" the read waits on: a task on this same runtime.
+        tokio::spawn(async move {
+            let _ = go_rx.await;
+            tx.send(7).unwrap();
+        });
+        let got = super::off_worker(|| {
+            go_tx.send(()).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+        });
+        assert_eq!(got, Ok(7), "the task it waited on ran while it blocked");
     }
 }

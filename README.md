@@ -823,8 +823,13 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   not answered for 30 s or more, oldest first, with `device`
   (`volume:<id>`), `ublk` (`/dev/ublkbN`), `queue`, `tag`, `op` (`flush`,
   `write`, …) and `secs`. A `flush` there is a consumer's fsync that has not
-  returned. Left out when there is none; `status` stays `ok`. The watchdog
-  logs the same list (WARN) every 30 s while it lasts.
+  returned. Left out when there is none. A slow request alone leaves
+  `status` `ok`, and the watchdog logs the list as a WARN every 30 s while it
+  lasts. A request unanswered for 120 s or more is hung (#764): health adds
+  `"ublk_hung"` (`requests`, `oldest_seconds`, `devices`) and `status` is
+  `degraded`. The watchdog's line is then an ERROR with the kernel's
+  blocked threads. `/metrics` has `storm_ublk_requests_unanswered`,
+  `storm_ublk_requests_hung` and `storm_ublk_oldest_unanswered_seconds`.
   And `"ublk_lost"` (#299): every ublk device this engine served that
   another process stopped or deleted (any process with CAP_SYS_ADMIN and
   `/dev/ublk-control` can; a privileged test pod did it to pvetest1's root),

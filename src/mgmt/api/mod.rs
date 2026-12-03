@@ -78,6 +78,28 @@ use super::AppState;
 /// How long a ublk request may go unanswered before health names it (#337).
 pub const UBLK_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A ublk request unanswered this long is hung, not slow (#764): an ERROR
+/// in the log, `ublk_hung` and `status: degraded` in health. pvetest3 14.12:
+/// 120 writes on one PVC queue went unanswered for 24+ minutes and then
+/// fastetcd-data's for 10 hours, said only as a WARN every 30 s.
+pub const UBLK_HUNG_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Health's word for requests unanswered (#764): `degraded` once one is
+/// hung ([`UBLK_HUNG_AFTER`]); a slow one alone changes nothing.
+pub fn ublk_status(stuck: &[crate::drive::ublk::Stuck]) -> Option<&'static str> {
+    stuck.iter().any(|s| s.secs >= UBLK_HUNG_AFTER.as_secs_f64()).then_some("degraded")
+}
+
+/// How many requests are hung, and the oldest's age in seconds (#764).
+pub fn ublk_hung(stuck: &[crate::drive::ublk::Stuck]) -> Option<serde_json::Value> {
+    let hung: Vec<&crate::drive::ublk::Stuck> = stuck.iter().filter(|s| s.secs >= UBLK_HUNG_AFTER.as_secs_f64()).collect();
+    let oldest = hung.iter().map(|s| s.secs).fold(0.0f64, f64::max);
+    let mut devices: Vec<&str> = hung.iter().map(|s| s.ublk.as_str()).collect();
+    devices.sort_unstable();
+    devices.dedup();
+    (!hung.is_empty()).then(|| serde_json::json!({ "requests": hung.len(), "oldest_seconds": oldest.round(), "devices": devices }))
+}
+
 async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> Response {
     #[derive(Serialize)]
     struct Health {
@@ -194,6 +216,11 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         /// every device does.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         ublk_stuck: Vec<crate::drive::ublk::Stuck>,
+        /// Requests unanswered for [`UBLK_HUNG_AFTER`] or more (#764):
+        /// `requests`, `oldest_seconds`, `devices`; `status` is `degraded`
+        /// while there is one. Left out when there is none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ublk_hung: Option<serde_json::Value>,
         /// ublk devices this engine served that another process stopped or
         /// deleted (#299): `ublk`, `device`, `mount`, `how`, `since`, `boot`.
         /// A boot device lost makes `status` `failed`; another, `degraded`.
@@ -305,11 +332,13 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
     let metadata = crate::mgmt::api::slabs::summary_for_health(&state).await;
     let boot_mounts = crate::mgmt::boot_mounts::read();
     let mounts_failed = boot_mounts.as_ref().is_some_and(|m| !m.failed.is_empty());
+    let ublk_stuck = crate::drive::ublk::stuck(UBLK_STUCK_AFTER);
+    let hung_status = ublk_status(&ublk_stuck);
     Json(Health {
         status: if mounts_failed {
             "failed"
         } else {
-            lost_status.unwrap_or(if durability.is_some() { "degraded" } else { "ok" })
+            lost_status.or(hung_status).unwrap_or(if durability.is_some() { "degraded" } else { "ok" })
         },
         durability,
         digests,
@@ -332,7 +361,8 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         mode: crate::boot_mode::mode(),
         formats: super::format_job::summary(),
         metadata,
-        ublk_stuck: crate::drive::ublk::stuck(UBLK_STUCK_AFTER),
+        ublk_hung: ublk_hung(&ublk_stuck),
+        ublk_stuck,
         #[cfg(target_os = "linux")]
         ublk_lost: lost_devices.clone(),
         #[cfg(target_os = "linux")]
@@ -1106,4 +1136,36 @@ pub async fn volumes_in_use(state: &AppState) -> std::collections::HashSet<uuid:
 pub struct ListResponse<T: Serialize> {
     pub items: Vec<T>,
     pub count: usize,
+}
+
+#[cfg(test)]
+mod ublk_hung_tests {
+    use super::*;
+
+    fn req(dev: u32, secs: f64) -> crate::drive::ublk::Stuck {
+        crate::drive::ublk::Stuck {
+            device: format!("volume:{dev}"),
+            ublk: format!("/dev/ublkb{dev}"),
+            queue: 2,
+            tag: 0,
+            op: "write",
+            secs,
+        }
+    }
+
+    /// #764: a request slow for 30 s is said and changes nothing; one
+    /// unanswered for 120 s or more is hung: health says degraded, and how
+    /// many, how old, on which devices.
+    #[test]
+    fn a_request_unanswered_past_the_bound_degrades_health() {
+        assert_eq!(ublk_status(&[]), None);
+        assert_eq!(ublk_status(&[req(94, 45.0)]), None, "slow is not hung");
+        assert_eq!(ublk_hung(&[req(94, 45.0)]), None);
+        let stuck = [req(94, 1470.0), req(94, 1469.0), req(24, 130.0), req(24, 31.0)];
+        assert_eq!(ublk_status(&stuck), Some("degraded"));
+        let h = ublk_hung(&stuck).unwrap();
+        assert_eq!(h["requests"], 3);
+        assert_eq!(h["oldest_seconds"], 1470.0);
+        assert_eq!(h["devices"], serde_json::json!(["/dev/ublkb24", "/dev/ublkb94"]));
+    }
 }
