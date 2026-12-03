@@ -2724,9 +2724,19 @@ impl VolumeManager {
         let res = snapshot::delete_snapshot_with(id, &mut gem, &mut reg, &pre).await;
         reg.set_erase_override(None);
         let (slots, bytes) = reg.take_retired_for_erase();
-        res?;
         drop(gem);
         drop(reg);
+        // The table writes and discards with neither lock held (#761): on
+        // forge1 14.11 a root's delete held both 7+ minutes on a write to
+        // the node-data set while its server was stuck, and every volume's
+        // I/O waited behind it. The slots it let go are reused only once
+        // their entries are written.
+        for f in res? {
+            let slab = f.slab();
+            if let Err(e) = f.finish().await {
+                tracing::warn!(volume = %id, slab = %slab, "deleting volume: its freed slots' entries not written ({e}); kept out of use until the next start recounts them");
+            }
+        }
 
         self.persist().await;
         Ok(Scrubbed { volume: id, level, slots, bytes })
@@ -5558,6 +5568,137 @@ mod redundancy_tests {
         let _ = std::fs::remove_file(&path);
         let dev = FileDevice::open_with_capacity(&path_str, 8 * 1024 * 1024).await.unwrap();
         (Slab::format(Arc::new(dev), slot, StorageTier::Hot).await.unwrap(), path_str)
+    }
+
+    /// A device whose writes below `below` (the slot table) wait while
+    /// `hang` is set, as the node-data set's did on forge1 14.11 (#761).
+    struct TableHang {
+        inner: Arc<dyn crate::drive::BlockDevice>,
+        hang: Arc<std::sync::atomic::AtomicBool>,
+        hit: Arc<std::sync::atomic::AtomicBool>,
+        below: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::drive::BlockDevice for TableHang {
+        fn id(&self) -> &crate::drive::DeviceId {
+            self.inner.id()
+        }
+        fn capacity_bytes(&self) -> u64 {
+            self.inner.capacity_bytes()
+        }
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn optimal_io_size(&self) -> u32 {
+            self.inner.optimal_io_size()
+        }
+        fn device_type(&self) -> crate::drive::DriveType {
+            self.inner.device_type()
+        }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            self.inner.read(offset, buf).await
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if offset < self.below.load(SeqCst) && self.hang.load(SeqCst) {
+                self.hit.store(true, SeqCst);
+                while self.hang.load(SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+            self.inner.write(offset, buf).await
+        }
+        async fn write_zeroes(&self, offset: u64, len: u64) -> crate::drive::DriveResult<()> {
+            self.inner.write_zeroes(offset, len).await
+        }
+        async fn flush(&self) -> crate::drive::DriveResult<()> {
+            self.inner.flush().await
+        }
+        async fn discard(&self, offset: u64, len: u64) -> crate::drive::DriveResult<()> {
+            self.inner.discard(offset, len).await
+        }
+    }
+
+    /// #761 (forge1 14.11): a container root's delete waited 7+ minutes on
+    /// its slot-table write to the node-data set, whose server was stuck,
+    /// holding the extent map and the slab registry; every volume's I/O
+    /// waited on them and the apiserver never listened. Now the write is
+    /// made with neither held: while it waits, both are free and another
+    /// volume reads and writes; the deleted volume's slots are not reused
+    /// until it is written, and are free once it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_waits_on_its_table_write_with_the_extent_map_and_registry_free() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        let d = dir();
+        let slot = 4096u64;
+        let path = d.join("node-data.bin").to_str().unwrap().to_string();
+        let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
+        let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let dev = Arc::new(TableHang { inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0) });
+        let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
+        dev.below.store(slab.data_offset(), SeqCst);
+        let slab_id = slab.slab_id();
+        let mut mgr = VolumeManager::new(slot);
+        mgr.add_slab(slab).await;
+        let root = mgr.create_volume_any("ctr-root", 8 * slot).await.unwrap();
+        let etcd = mgr.create_volume_any("fastetcd-data", 4 * slot).await.unwrap();
+        for (v, n, b) in [(root, 8u64, 0x11u8), (etcd, 4, 0x22)] {
+            let h = mgr.get_volume(&v).unwrap();
+            h.write(0, &vec![b; (n * slot) as usize]).await.unwrap();
+            h.flush().await.unwrap();
+        }
+        let (gem, reg) = (mgr.gem.clone(), mgr.registry.clone());
+        let etcd_dev = mgr.get_volume(&etcd).unwrap();
+        let free_before = reg.read().await.get(&slab_id).unwrap().free_slots();
+        let vm = Arc::new(crate::lockwatch::TrackedMutex::new(mgr));
+
+        hang.store(true, SeqCst);
+        let del = {
+            let vm = vm.clone();
+            tokio::spawn(async move { vm.lock().await.delete_volume(root).await })
+        };
+        let t0 = std::time::Instant::now();
+        while !hit.load(SeqCst) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the delete reaches its table write");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!del.is_finished(), "the delete is waiting on its table write");
+        let quick = std::time::Duration::from_secs(2);
+        drop(tokio::time::timeout(quick, gem.read()).await.expect("the extent map is not held by the delete"));
+        let free_now = {
+            let r = tokio::time::timeout(quick, reg.read()).await.expect("the slab registry is not held by the delete");
+            r.get(&slab_id).unwrap().free_slots()
+        };
+        assert_eq!(free_now, free_before, "the deleted volume's slots are not reusable before their entries are written");
+        // fastetcd-data's I/O goes on.
+        tokio::time::timeout(quick, async {
+            etcd_dev.write(slot, &vec![0x33u8; slot as usize]).await.unwrap();
+            let mut buf = vec![0u8; slot as usize];
+            etcd_dev.read(slot, &mut buf).await.unwrap();
+            assert!(buf.iter().all(|b| *b == 0x33));
+        })
+        .await
+        .expect("another volume's I/O is answered while the delete waits");
+
+        hang.store(false, SeqCst);
+        del.await.unwrap().unwrap();
+        let free_after = reg.read().await.get(&slab_id).unwrap().free_slots();
+        assert_eq!(free_after, free_before + 8, "the root's 8 slots are let go once written");
+        let r = reg.read().await;
+        let s = r.get(&slab_id).unwrap();
+        let owned_by_root = {
+            let mut n = 0;
+            for i in 0..s.total_slots() {
+                if s.owner(i).await.map(|o| o.0) == Some(root) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(owned_by_root, 0, "the table names no slot as the deleted root's");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn dir() -> std::path::PathBuf {

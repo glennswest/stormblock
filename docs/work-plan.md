@@ -4,6 +4,21 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #761 — a boot-time delete held the extent map and the registry on a table write to a stuck node-data set (2026-12-03, P1; forge1 14.11)
+
+**What the SOL log shows (`forge1-20261127-155508.log`).**
+- The data slabs are on `/dev/ublkb65535`, the node-data set. The initramfs's stormraid serves it (process 7923); the node engine reaches it "through the handover".
+- 16:00:2x: stormpump starts the stormraid container. It scans the disks and takes the set over from the initramfs's process (stormraid main.rs: "a set another process serves … is taken over by a handover"). By 16:00:39 it is "in uninterruptible I/O".
+- 16:00:25: the root ctr-ct-ac4820df-00000006 (520f05d9) is detached, then DELETEd (req 63). `delete_snapshot_with` runs `dec_ref_batch_with` under the extent map and registry write locks. That writes the freed entries to the slot table (on ublkb65535) and discards. The io-wq thread sits in D in `blkdev_fsync` → `submit_bio_wait`. Nothing answers on ublkb65535, so the delete never returns. Every volume's I/O waits on the two locks (149 waiters; reads of ublkb89 on the system half too).
+- Ask 1: it waits on the slot-table write to the data slab on `/dev/ublkb65535`, whose server was stuck mid-handover. Why stormraid stuck is stormraid's (issue filed there).
+- Ask 3: the 45 "slab not in registry" lines at 16:00:00 are the initramfs install's drop of old system-half volumes. Their mirrors are on the system legs' old slabs (6d1ca0d7, 1530c38a, 88300f36), which #700 never opens and lays again. Nothing leaks, and it is not the node engine's boot.
+
+**Fix.**
+- `Slab::dec_ref_batch_deferred` changes the counts and states in memory and returns a `FreeFinisher`.
+- `delete_snapshot_with` returns the finishers. `delete_volume_preread` runs them after dropping the extent map and the registry: the table write, then the discard, then `freeing` / the erase queue. A slot is never reused before its entry is written.
+- An install marks its relaid legs' slabs (`SlabRegistry::set_relaid`): no warning for extents there.
+- Test: `volume::redundancy_tests::a_delete_waits_on_its_table_write_with_the_extent_map_and_registry_free`.
+
 ## #760 — a golden's legs recorded as a clone's: the system legs job allocated them as the sharer it resynced (2026-12-03, P0; pvetest3 14.09 and 14.13 tombstoned)
 
 **What the logs show (pvetest3-1796167724).**

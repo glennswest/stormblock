@@ -28,6 +28,10 @@ pub struct SlabRegistry {
     /// in flight, and any slot left stranded by a crash mid-write is a real
     /// orphan that the collector should reclaim.
     in_flight: HashSet<(SlabId, u64)>,
+    /// Slabs this boot lays again and never opens (#700: an install's
+    /// system legs): a volume dropped with legs there has nothing to
+    /// release on them (#761).
+    relaid: HashSet<SlabId>,
     /// What fails together with each slab. Defaults to the identity of the
     /// device the slab lives on; widened by drive labels when a drive was
     /// registered with them (#70) or set outright.
@@ -58,6 +62,7 @@ impl SlabRegistry {
             slabs: HashMap::new(),
             tier_index: HashMap::new(),
             in_flight: HashSet::new(),
+            relaid: HashSet::new(),
             domains: HashMap::new(),
             device_labels: HashMap::new(),
             node_labels: FailureDomain::new(),
@@ -161,6 +166,15 @@ impl SlabRegistry {
             self.quarantined.remove(&id);
         }
         true
+    }
+
+    /// Mark slabs this boot lays again without opening them (#700, #761).
+    pub fn set_relaid(&mut self, ids: impl IntoIterator<Item = SlabId>) {
+        self.relaid.extend(ids);
+    }
+
+    pub fn is_relaid(&self, id: &SlabId) -> bool {
+        self.relaid.contains(id)
     }
 
     pub fn is_quarantined(&self, id: &SlabId) -> bool {

@@ -11960,6 +11960,12 @@ async fn handle_boot_local(
         .chain(legs.iter().filter(|_| !install).map(|(p, _)| p.clone()))
         .collect();
     let (mut mgr, resumed) = open_slabs_resuming(&open_paths, meta, true).await?;
+    if install {
+        // The legs' old slabs are laid again, never opened: a volume the
+        // install drops with mirrors there has nothing to release on them
+        // (#761: 45 "slab not in registry" warnings on forge1 14.11).
+        mgr.registry().write().await.set_relaid(legs.iter().flat_map(|(_, ids)| ids.iter().copied()));
+    }
     // Everything in the release image this boot claimed is the release's
     // (#349), whatever the engine that composed it recorded: an install drops
     // what the next release no longer names, and carries what the node made.

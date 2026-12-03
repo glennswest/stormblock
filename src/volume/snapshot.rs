@@ -88,17 +88,27 @@ pub async fn delete_snapshot(
     gem: &mut GlobalExtentMap,
     registry: &mut SlabRegistry,
 ) -> Result<(), VolumeError> {
-    delete_snapshot_with(snap_id, gem, registry, &HashMap::new()).await
+    for f in delete_snapshot_with(snap_id, gem, registry, &HashMap::new()).await? {
+        let slab = f.slab();
+        if let Err(e) = f.finish().await {
+            tracing::warn!(volume = %snap_id, slab = %slab, "failed to release extents while deleting volume: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// [`delete_snapshot`] with each slab's entries read before the locks were
-/// taken (#438).
+/// taken (#438), and nothing written or discarded (#761): what each slab
+/// must still be told comes back, for the caller to finish once it has let
+/// go of the extent map and the registry. A slot it let go is reused only
+/// after its finisher has run.
 pub async fn delete_snapshot_with(
     snap_id: VolumeId,
     gem: &mut GlobalExtentMap,
     registry: &mut SlabRegistry,
     pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
-) -> Result<(), VolumeError> {
+) -> Result<Vec<crate::drive::slab::FreeFinisher>, VolumeError> {
+    let mut finish = Vec::new();
     // A never-written volume has no GEM map — nothing to free.
     if let Some(vmap) = gem.remove_volume(snap_id) {
         // Grouped per slab so the slot table is written by sector and the
@@ -109,6 +119,12 @@ pub async fn delete_snapshot_with(
             by_slab.entry(leg.slab_id).or_default().push(leg.slot_idx);
         }
         for (slab_id, slots) in by_slab {
+            if registry.is_relaid(&slab_id) {
+                // A system leg this install lays again (#700): its slots go
+                // with it, nothing to release and nothing lost (#761).
+                tracing::debug!(volume = %snap_id, slab = %slab_id, extents = slots.len(), "on a system leg laid again: nothing to release");
+                continue;
+            }
             let Some(slab) = registry.get_mut(&slab_id) else {
                 // The map named a slab the registry does not have, so these
                 // extents cannot be released by anyone. Silence here is how
@@ -121,8 +137,11 @@ pub async fn delete_snapshot_with(
                 );
                 continue;
             };
-            match slab.dec_ref_batch_with(&slots, pre.get(&slab_id)).await {
-                Ok(outcome) => {
+            match slab.dec_ref_batch_deferred(&slots, pre.get(&slab_id)).await {
+                Ok((outcome, fin)) => {
+                    if !fin.is_empty() {
+                        finish.push(fin);
+                    }
                     if !outcome.rejected.is_empty() {
                         tracing::warn!(
                             volume = %snap_id,
@@ -143,7 +162,7 @@ pub async fn delete_snapshot_with(
         }
     }
 
-    Ok(())
+    Ok(finish)
 }
 
 /// What a reset actually had to do.

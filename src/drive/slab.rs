@@ -942,6 +942,80 @@ impl EraseFinisher {
     }
 }
 
+/// What a batch that let slots go ([`Slab::dec_ref_batch_deferred`]) still
+/// has to do on the device, done with no slab or registry lock held (#761):
+/// the freed and `Erasing` entries written, the freed slots discarded, and
+/// only then each freed slot `freeing` (reusable once a flush makes its entry
+/// durable) and each erasing slot queued for the eraser.
+///
+/// forge1 14.11: a container root's delete held the extent map and the slab
+/// registry for 7+ minutes on a table write to the node-data set, whose
+/// server was stuck; every volume's I/O waited on those two locks, and the
+/// apiserver never listened. Until `finish` runs, the slots are in no free
+/// map and no erase queue: nothing takes them, and memory says what the
+/// device will.
+#[must_use = "the slots are let go only once finish has run"]
+pub struct FreeFinisher {
+    pending: Arc<std::sync::Mutex<Pending>>,
+    table: Arc<super::slottable::SlotTable>,
+    discarder: SlotDiscarder,
+    freed: Vec<u64>,
+    erasing: Vec<(u64, super::erase::EraseLevel, VolumeId)>,
+}
+
+impl FreeFinisher {
+    pub fn is_empty(&self) -> bool {
+        self.freed.is_empty() && self.erasing.is_empty()
+    }
+
+    /// The slab whose slots these are.
+    pub fn slab(&self) -> uuid::Uuid {
+        self.discarder.slab
+    }
+
+    /// Write, discard, release. A failed write leaves the slots out of every
+    /// free map until the next start recounts them: never reused with the
+    /// device still naming their old owner.
+    pub async fn finish(self) -> DriveResult<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let mut entries: Vec<(u64, [u8; SLOT_ENTRY_SIZE as usize])> = Vec::with_capacity(self.freed.len() + self.erasing.len());
+        {
+            let p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for &idx in &self.freed {
+                entries.push((idx, Slot::free().to_bytes()));
+            }
+            for (idx, _, _) in &self.erasing {
+                let slot = p.entries.get(idx).copied();
+                if let Some(slot) = slot {
+                    entries.push((*idx, slot.to_bytes()));
+                }
+            }
+        }
+        entries.sort_unstable_by_key(|e| e.0);
+        self.table.write(&entries).await?;
+        if !self.freed.is_empty() {
+            self.discarder.discard(&self.freed).await;
+        }
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for &idx in &self.freed {
+            // The device says free: memory need not say it too.
+            if !p.unpublished.contains(&idx) {
+                p.entries.remove(&idx);
+            }
+            p.freeing.push(idx);
+        }
+        for (idx, level, vol) in self.erasing {
+            p.entries.remove(&idx);
+            if p.erasing.insert(idx, (level, vol)).is_none() {
+                *p.erasing_by_volume.entry(vol).or_default() += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Discards freed slots on a slab's device, with no lock on the slab (#521).
 pub struct SlotDiscarder {
     device: Arc<dyn BlockDevice>,
@@ -2003,6 +2077,94 @@ impl Slab {
             self.discard_slots(&freed_slots).await;
         }
         Ok(out)
+    }
+
+    /// [`dec_ref_batch_with`](Self::dec_ref_batch_with) with nothing written
+    /// or discarded (#761): the counts and states change in memory, and what
+    /// the device must be told is returned for the caller to
+    /// [`finish`](FreeFinisher::finish) once it has let go of its locks. A
+    /// table page not in `pre` is still read here.
+    pub async fn dec_ref_batch_deferred(
+        &mut self,
+        slot_indices: &[u64],
+        pre: Option<&super::slottable::Preread>,
+    ) -> DriveResult<(DecRefOutcome, FreeFinisher)> {
+        if !self.preread_valid(pre) {
+            self.table.prefetch(slot_indices.iter().copied()).await;
+        }
+        let mut out = DecRefOutcome::default();
+        let mut fin = FreeFinisher {
+            pending: self.pending.clone(),
+            table: self.table.clone(),
+            discarder: self.discarder(),
+            freed: Vec::new(),
+            erasing: Vec::new(),
+        };
+        let mut seen: HashSet<u64> = HashSet::with_capacity(slot_indices.len());
+        let level = self.erase_now.unwrap_or(self.erase).max(self.erase);
+        for &slot_idx in slot_indices {
+            if !seen.insert(slot_idx) {
+                out.rejected.push((slot_idx, DecRefReject::Duplicate));
+                continue;
+            }
+            if slot_idx >= self.commit.committed() {
+                out.rejected.push((slot_idx, DecRefReject::OutOfRange));
+                continue;
+            }
+            let mut slot = self.slot_with(slot_idx, pre).await?;
+            if !slot.state.is_owned() || slot.ref_count == 0 {
+                out.rejected.push((slot_idx, DecRefReject::AlreadyFree));
+                continue;
+            }
+            slot.ref_count -= 1;
+            if slot.ref_count > 0 {
+                self.set_slot(slot_idx, slot);
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).ready.insert(slot_idx);
+                out.retained += 1;
+                continue;
+            }
+            out.freed += 1;
+            let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            p.ready.remove(&slot_idx);
+            if level != super::erase::EraseLevel::None {
+                // Its bytes may be on the media, published or not: erased.
+                p.unpublished.remove(&slot_idx);
+                p.entries.insert(
+                    slot_idx,
+                    Slot {
+                        state: SlotState::Erasing,
+                        volume_id: slot.volume_id,
+                        virtual_extent_idx: slot.virtual_extent_idx,
+                        ref_count: level.code(),
+                        generation: slot.generation,
+                    },
+                );
+                drop(p);
+                fin.erasing.push((slot_idx, level, slot.volume_id));
+                self.retired_for_erase += 1;
+            } else if p.unpublished.remove(&slot_idx) {
+                // Never published: the device already says free.
+                p.entries.remove(&slot_idx);
+                drop(p);
+                self.free_bitmap.set(slot_idx as usize, true);
+                self.free_count += 1;
+            } else {
+                p.entries.insert(slot_idx, Slot::free());
+                drop(p);
+                fin.freed.push(slot_idx);
+            }
+        }
+        if !out.rejected.is_empty() {
+            tracing::warn!(
+                slab = %self.slab_id(),
+                rejected = out.rejected.len(),
+                freed = out.freed,
+                retained = out.retained,
+                "dec_ref_batch skipped slots: {}",
+                out.rejected.iter().map(|(s, r)| format!("{s}({r})")).collect::<Vec<_>>().join(" ")
+            );
+        }
+        Ok((out, fin))
     }
 
     /// Decrement the reference count on a slot. Returns true if freed (hit 0).
