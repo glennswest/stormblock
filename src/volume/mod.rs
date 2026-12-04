@@ -4207,17 +4207,49 @@ impl VolumeManager {
         if self.metadata_slabs.is_empty() {
             return Ok(None);
         }
-        let reg = self.registry.read().await;
+        // Where each record is, taken under the registry; read after it is
+        // let go (#688: 12.96 forge1 held it 14 s through the boot's restore,
+        // reading every metadata slab's region with it held).
+        enum At {
+            Region(Arc<dyn BlockDevice>, u64, u64),
+            /// A v1 slab's record is read through the slab, under the lock.
+            Legacy,
+        }
+        let places: Vec<(SlabId, SlabRole, At)> = {
+            let reg = self.registry.read().await;
+            let mut v = Vec::with_capacity(self.metadata_slabs.len());
+            for slab_id in &self.metadata_slabs {
+                let slab = reg
+                    .get(slab_id)
+                    .ok_or_else(|| anyhow::anyhow!("metadata slab {} is not attached", slab_id.0))?;
+                let at = if slab.format_version() != crate::drive::slab::SLAB_VERSION_2 {
+                    At::Legacy
+                } else {
+                    match slab.metadata_region() {
+                        Some((d, o, n)) => At::Region(d, o, n),
+                        None => continue,
+                    }
+                };
+                v.push((*slab_id, slab.role(), at));
+            }
+            v
+        };
         let mut out: Vec<(metadata::VolumeRecord, SlabRole)> = Vec::new();
         let mut seen: HashSet<VolumeId> = HashSet::new();
         let mut found = false;
-        for slab_id in &self.metadata_slabs {
-            let slab = reg
-                .get(slab_id)
-                .ok_or_else(|| anyhow::anyhow!("metadata slab {} is not attached", slab_id.0))?;
-            let Some(doc) = metav2::read_slab(slab).await? else { continue };
+        for (slab_id, role, at) in places {
+            let doc = match at {
+                At::Region(d, o, n) => metav2::read_region(d, o, n, &slab_id.to_string()).await?,
+                At::Legacy => {
+                    let reg = self.registry.read().await;
+                    match reg.get(&slab_id) {
+                        Some(slab) => metav2::read_slab(slab).await?,
+                        None => anyhow::bail!("metadata slab {} is not attached", slab_id.0),
+                    }
+                }
+            };
+            let Some(doc) = doc else { continue };
             found = true;
-            let role = slab.role();
             for v in doc.volumes {
                 if seen.insert(v.id) {
                     out.push((v, role));

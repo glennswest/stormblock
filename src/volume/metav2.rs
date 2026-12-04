@@ -1428,8 +1428,19 @@ pub async fn read_slab(slab: &crate::drive::slab::Slab) -> io::Result<Option<Vol
         };
     }
     let Some((dev, off, size)) = slab.metadata_region() else { return Ok(None) };
+    read_region(dev, off, size, &slab.slab_id().to_string()).await
+}
+
+/// A v2 slab's record from its metadata region alone (#688): read with no
+/// slab or registry lock held, the region's device and place taken first.
+pub async fn read_region(
+    dev: std::sync::Arc<dyn crate::drive::BlockDevice>,
+    off: u64,
+    size: u64,
+    slab: &str,
+) -> io::Result<Option<VolumeMetadata>> {
     let Some(mut store) = MetaV2::open(dev, off, size).await? else {
-        return Err(err(format!("slab {}: no metadata v2 superblock checks", slab.slab_id())));
+        return Err(err(format!("slab {slab}: no metadata v2 superblock checks")));
     };
     let entries = store.scan().await?;
     if entries.is_empty() {

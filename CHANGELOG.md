@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #688: the boot's restore reads each metadata slab's record with the slab registry released.
+  - `load_slab_records` held the registry's read lock through every v2 region's scan: 14 s on 12.96 forge1, and 1–3.4 s on every pvetest boot since (`lock: the slab registry (read) was held … by main at src/volume/mod.rs:4101`).
+  - Now the region's device and place are taken under the lock and read after it (`metav2::read_region`). A v1 slab's record is still read through the slab.
+  - Covered by the restore tests in the suite.
 - **fix:** #749 (14.05 pvetest1/pvetest3, every SNO reboot): when a bearer can't be reviewed because this node's own apiserver refuses connections within 10 minutes of the engine's start, the 503 now says the apiserver is not answering yet and asks for a retry. Before this, it gave the worker hint (no `engine-cluster.json`), which fit a node that is its own cluster not at all. After those 10 minutes, or for another fault, the #557 words stand. Every 503 for a review that couldn't be had carries `Retry-After: 10`. Tests: `mgmt::kubeauth::own_apiserver_tests`, `integration_destructive::a_worker_with_no_local_apiserver_reviews_at_the_cluster`.
 - **fix:** #683: in `deploy/crds.yaml`, the volumes CRD's printer column for `.spec.name` is now `Volume`. The apiserver already puts the object's name (the uuid) first, so `kubectl get volumes` printed two NAME columns, and a client that keys columns by name lost one. stormcos copies the file again (stormcos#1050).
 - **fix:** #698: no VolumeFilling or VolumeFull on a filesystem mounted read-only (`ST_RDONLY`) or on a sealed volume. Their fill is a golden's, fixed when it was built, so nothing can act on a condition there. The read-only `modules` volume warned at 85 % on every boot of every node (12.97, pvetest1/pvetest2). Its usage is still read, counted and exported. Test: `mgmt::fill::tests::a_read_only_filesystem_is_never_filling`.
