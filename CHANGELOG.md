@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #787 (pvetest3 14.12, split from #768): /init no longer serves a node-data set that this boot's system half doesn't pair with.
+  - The system half names its data half by slab id (`slab partner`). Once the boot drive's partner is found, a served set that isn't it (on pvetest3, sda's plain region was the partner) is the old layout's. vda/vdb/vdc held it, left there by a reinstall that took sda alone, and it was served degraded with 126 unrecoverable rows.
+  - Such a set is let go before anything reads it, and the console names its drives and why. The running node offers those drives, and an install that takes them lays them again.
+  - Test: `tests/initramfs-stale-set.sh`.
 - **fix:** #688: the boot's restore reads each metadata slab's record with the slab registry released.
   - `load_slab_records` held the registry's read lock through every v2 region's scan: 14 s on 12.96 forge1, and 1–3.4 s on every pvetest boot since (`lock: the slab registry (read) was held … by main at src/volume/mod.rs:4101`).
   - Now the region's device and place are taken under the lock and read after it (`metav2::read_region`). A v1 slab's record is still read through the slab.

@@ -4688,6 +4688,24 @@ if [ "$BOOT_MODE" = "local" ]; then
             ;;
         esac
     fi
+    # --- BEGIN stale set (covered by tests/initramfs-stale-set.sh)
+    # A node-data set this boot's system half does not pair with (#787):
+    # pvetest3 14.12, a reinstall took sda alone (its data on a plain region
+    # there) and vda/vdb/vdc kept the old layout's set members, which the
+    # next boot served, degraded, with 126 unrecoverable rows. The system
+    # half names its data half by slab id; a set it does not name is another
+    # layout's, let go before anything reads it and left to the running node
+    # to offer (blank, replacement, spare).
+    STORAGE_STALE_DISKS=""
+    if [ -n "${STORAGE_SERVED:-}" ] && [ -n "${PARTNER:-}" ] && [ "$PARTNER" != "$STORAGE_SERVED" ]; then
+        STORAGE_STALE_DISKS="${STORAGE_MEMBER_DISKS:-}"
+        echo "WARNING: the node-data set over ${STORAGE_SERVE_MEMBERS:-?} is not this node's: $SLAB's system half"
+        echo "  pairs with $PARTNER, not with the set ($STORAGE_SERVED). It is another layout's, left on"
+        echo "  ${STORAGE_STALE_DISKS:-its drives} by an install that did not take them (#787): not served, never read."
+        echo "  The running node offers those drives (blank, replacement, spare); an install that takes them lays them again."
+        storage_unserve "it is another layout's (#787)"
+    fi
+    # --- END stale set
     # Run with or without an appliance (#294): without one, the checks are
     # what stops a disk that cannot boot this node before it is handed over.
     if [ -z "$HOOK_DECIDED" ] && [ -n "$SLAB" ]; then

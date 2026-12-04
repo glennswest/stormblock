@@ -313,7 +313,10 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 
 - **#688:** the registry is released while metadata regions are read. The sign it worked: no `held … at load_slab_records` line on the next boots.
 
-Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749, #688). The test round waits on pvetest1/3 (stormcentral#2066).
+- **#787:** /init lets go of a set the boot drive's system half doesn't pair with.
+  - Proof needed: a pvetest3 reinstall that takes one drive, then a local boot.
+
+Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749, #688, #787). The test round waits on pvetest1/3 (stormcentral#2066).
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 
