@@ -78,6 +78,10 @@ pub struct StormBlockConfig {
     /// Whether a clone must name its owner (#649).
     #[serde(default)]
     pub owners: OwnersSection,
+    /// The content read cache below the clones (#673): `percent` of the
+    /// node's memory (default 25, none under 8 GiB) or `max_bytes`.
+    #[serde(default)]
+    pub read_cache: crate::volume::read_cache::ReadCacheConfig,
 }
 
 /// `[owners]` (#649): every pod and container traceable to its volumes.
@@ -617,6 +621,7 @@ impl Default for StormBlockConfig {
             redundancy: RedundancySection::default(),
             rollback: RollbackSection::default(),
             owners: OwnersSection::default(),
+            read_cache: crate::volume::read_cache::ReadCacheConfig::default(),
         }
     }
 }

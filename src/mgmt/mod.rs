@@ -922,6 +922,8 @@ async fn serve_connection<IO>(
 
 /// Start the management REST API server.
 pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()> {
+    // The content read cache, sized from the node's memory (#673).
+    crate::volume::read_cache::start(&state.config.read_cache);
     // Drives that come and go while the engine runs (#593): logged, and on a
     // node laid by storage: offered for its layout.
     if std::env::var_os("STORMBLOCK_NO_HOTPLUG").is_none() {

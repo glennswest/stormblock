@@ -1769,6 +1769,9 @@ impl Slab {
             slot_idx as u64,
             Slot { state: SlotState::Allocated, volume_id, virtual_extent_idx: vext_idx, ref_count: 1, generation },
         );
+        // A slot taken again: what the read cache kept of its last tenant
+        // goes (#673).
+        crate::volume::read_cache::global().forget(self.slab_id(), slot_idx as u64);
         Ok(slot_idx as u64)
     }
 

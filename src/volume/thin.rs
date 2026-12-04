@@ -1690,7 +1690,59 @@ impl ThinVolumeHandle {
         Ok(())
     }
 
+    /// [`read_leg`](Self::read_leg) through the read cache (#673): each
+    /// 64 KiB chunk the range falls in served from RAM, or read whole and
+    /// kept unless the slot was written or taken again meanwhile.
+    async fn read_leg_cached(&self, leg: Leg, off: u64, buf: &mut [u8]) -> DriveResult<()> {
+        use crate::volume::read_cache::{self, CHUNK};
+        let rc = read_cache::global();
+        if !rc.enabled() {
+            return self.read_leg(leg, off, buf).await;
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = off + done as u64;
+            let chunk = pos / CHUNK;
+            let start = chunk * CHUNK;
+            let clen = CHUNK.min(self.slot_size.saturating_sub(start)) as usize;
+            let within = (pos - start) as usize;
+            if clen <= within {
+                // Past the slot: the plain read refuses it as before.
+                return self.read_leg(leg, off, buf).await;
+            }
+            let n = (clen - within).min(buf.len() - done);
+            let data = match rc.get(leg.slab_id, leg.slot_idx, chunk as u32) {
+                Some(d) => {
+                    rc.hit(n as u64);
+                    d
+                }
+                None => {
+                    let gen = rc.generation(leg.slab_id, leg.slot_idx);
+                    let mut v = vec![0u8; clen];
+                    self.read_leg(leg, start, &mut v).await?;
+                    let d: Arc<[u8]> = v.into();
+                    rc.put(leg.slab_id, leg.slot_idx, chunk as u32, d.clone(), gen);
+                    rc.miss();
+                    d
+                }
+            };
+            buf[done..done + n].copy_from_slice(&data[within..within + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
     async fn write_leg(&self, leg: Leg, off: u64, buf: &[u8]) -> DriveResult<()> {
+        // What the read cache holds of this slot goes, before and after (a
+        // read in flight across the write keeps nothing, #673).
+        let rc = crate::volume::read_cache::global();
+        rc.forget(leg.slab_id, leg.slot_idx);
+        let r = self.write_leg_uncached(leg, off, buf).await;
+        rc.forget(leg.slab_id, leg.slot_idx);
+        r
+    }
+
+    async fn write_leg_uncached(&self, leg: Leg, off: u64, buf: &[u8]) -> DriveResult<()> {
         let (dev, phys) = self.leg_io(leg, off).await?;
         // Inside a FUA write (#409): a slot already on the device takes the
         // write durable on its own; one whose entry is not published yet
@@ -1733,6 +1785,14 @@ impl ThinVolumeHandle {
     /// Data and zeros are both covered by the next flush, and the slot's
     /// entry is published after it, as before.
     async fn write_fresh(&self, leg: Leg, off_in_slot: u64, buf: &[u8]) -> DriveResult<()> {
+        let rc = crate::volume::read_cache::global();
+        rc.forget(leg.slab_id, leg.slot_idx);
+        let r = self.write_fresh_uncached(leg, off_in_slot, buf).await;
+        rc.forget(leg.slab_id, leg.slot_idx);
+        r
+    }
+
+    async fn write_fresh_uncached(&self, leg: Leg, off_in_slot: u64, buf: &[u8]) -> DriveResult<()> {
         // A slot just taken: its entry is published by a flush (#409).
         let _ = FUA_WRITE.try_with(|f| f.needs_flush.store(true, Ordering::SeqCst));
         let (dev, phys) = self.leg_io(leg, 0).await?;
@@ -1783,8 +1843,12 @@ impl ThinVolumeHandle {
     /// Read a range of an extent from whichever leg answers.
     async fn read_extent(&self, vext: u64, loc: &ExtentLocation, off: u64, buf: &mut [u8]) -> DriveResult<()> {
         let mut last: Option<DriveError> = None;
+        // A sealed volume's extents, and those a clone shares, are never
+        // written in place: their bytes go through the read cache (#673).
+        let cache = self.is_sealed() || loc.ref_count > 1;
         for leg in self.usable_legs(loc, vext) {
-            match self.read_leg(leg, off, buf).await {
+            let r = if cache { self.read_leg_cached(leg, off, buf).await } else { self.read_leg(leg, off, buf).await };
+            match r {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     tracing::warn!(

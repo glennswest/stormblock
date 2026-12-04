@@ -196,6 +196,11 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         /// why. Open like `drive_links`; left out with no card.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         drive_errors: Vec<serde_json::Value>,
+        /// The content read cache (#673): budget, bytes held, slots, hits,
+        /// misses, hit ratio, bytes served, evicted, cuts for memory. Left
+        /// out while it is off.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        read_cache: Option<crate::volume::read_cache::Stats>,
         /// The node's filesystem templates (#663): how many are ready, which
         /// are being minted, and the claim ladder (`pvc-*`) in a line,
         /// `pvc-ladder: 5 of 5 ready` or naming the classes not ready.
@@ -380,6 +385,7 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         storage_layout,
         drive_links,
         drive_errors,
+        read_cache: crate::volume::read_cache::health(),
         fstemplates,
         mode: crate::boot_mode::mode(),
         formats: super::format_job::summary(),

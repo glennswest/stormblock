@@ -49,6 +49,7 @@ mod integration_pallet;
 mod integration_placement;
 mod integration_pull;
 mod integration_replication;
+mod integration_read_cache;
 mod integration_rebalance;
 mod integration_rollback;
 mod integration_power_cut;

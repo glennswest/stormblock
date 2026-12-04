@@ -4,6 +4,7 @@
 //! Each `ThinVolume` implements `BlockDevice`, so target protocols
 //! (NVMe-oF, iSCSI) see volumes as plain block devices.
 
+pub mod read_cache;
 pub mod catalog;
 #[cfg(feature = "stormfs-data")]
 pub mod chunk;
