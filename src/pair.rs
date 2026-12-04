@@ -158,6 +158,9 @@ async fn mirror_up_unlocked(vm: &TrackedMutex<VolumeManager>, role: Option<SlabR
         (handles, sealed, m.gem().clone(), m.registry().clone())
     };
     for (id, h) in &handles {
+        if h.refused().is_some() {
+            continue;
+        }
         if let Some(p) = mirror_policy(&h.redundancy(), copies) {
             match h.set_redundancy(p) {
                 Ok(()) => report.policies_set += 1,
