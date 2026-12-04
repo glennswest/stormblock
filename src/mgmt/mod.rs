@@ -810,11 +810,12 @@ pub async fn serve_tls(
         let app = router.clone();
         let optional = reloader.optional();
         let tally = reloader.plain();
+        let rejudge = reloader.clone();
         tokio::spawn(async move {
             let Some((acceptor, classifier)) = accepted else {
                 // No pair yet (#483): plain, until there is one.
                 let io = hyper_util::rt::TokioIo::new(tcp_stream);
-                serve_connection(io, app, peer, None, Some(tally), until).await;
+                serve_connection(io, app, peer, None, Some(tally), until, None).await;
                 return;
             };
             if optional {
@@ -825,7 +826,7 @@ pub async fn serve_tls(
                     Ok(Ok(1)) if first[0] == TLS_HANDSHAKE => {}
                     Ok(Ok(1)) => {
                         let io = hyper_util::rt::TokioIo::new(tcp_stream);
-                        serve_connection(io, app, peer, None, Some(tally), until).await;
+                        serve_connection(io, app, peer, None, Some(tally), until, None).await;
                         return;
                     }
                     _ => return,
@@ -839,16 +840,31 @@ pub async fn serve_tls(
                 }
             };
             let cert = tls::client_cert(&tls_stream, &classifier);
+            // Kept across a reload of the TLS files while its certificate
+            // proves what it proved (#666): stormcert's PUT of forge trust
+            // rewrites client-ca.crt and its next request came on a pooled
+            // connection the reload had just ended (reset, no close_notify).
+            let chain: Vec<rustls::pki_types::CertificateDer<'static>> = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .map(|c| c.iter().map(|x| x.clone().into_owned()).collect())
+                .unwrap_or_default();
+            let was = cert.clone();
+            let holds: Box<dyn Fn() -> bool + Send> =
+                Box::new(move || rejudge.acceptor().is_some_and(|(_, cl)| cl.classify(&chain) == was));
             let io = hyper_util::rt::TokioIo::new(tls_stream);
-            serve_connection(io, app, peer, cert, None, until).await;
+            serve_connection(io, app, peer, cert, None, until, Some(holds)).await;
         });
     }
 }
 
 /// One connection of the management listener. `until`: when it changes, end
 /// the connection after its request in flight (#483): what it was judged by no
-/// longer holds, and the caller's next connection is judged afresh. `plain`:
-/// this connection is not TLS, and each request on it is counted (#525).
+/// longer holds, and the caller's next connection is judged afresh — unless
+/// `holds` says its client certificate proves the same under the new files
+/// (#666). `plain`: this connection is not TLS, and each request on it is
+/// counted (#525).
 async fn serve_connection<IO>(
     io: IO,
     app: axum::Router,
@@ -856,6 +872,7 @@ async fn serve_connection<IO>(
     cert: Option<tls::ClientCert>,
     plain: Option<Arc<plain::PlainTally>>,
     mut until: tokio::sync::watch::Receiver<u64>,
+    holds: Option<Box<dyn Fn() -> bool + Send>>,
 ) where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -882,11 +899,19 @@ async fn serve_connection<IO>(
     let builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
     let conn = builder.serve_connection(io, service);
     tokio::pin!(conn);
-    tokio::select! {
-        _ = conn.as_mut() => {}
-        _ = until.changed() => {
-            conn.as_mut().graceful_shutdown();
-            let _ = conn.await;
+    loop {
+        tokio::select! {
+            _ = conn.as_mut() => return,
+            r = until.changed() => {
+                if r.is_ok() && holds.as_ref().is_some_and(|h| h()) {
+                    tracing::debug!("{peer}: the TLS files changed; its certificate proves what it did: the connection is kept (#666)");
+                    continue;
+                }
+                tracing::debug!("{peer}: the TLS files changed and what this connection was judged by with them: ended after its request in flight (#483, #666)");
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+                return;
+            }
         }
     }
 }

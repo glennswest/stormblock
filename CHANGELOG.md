@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #666: a reload of the TLS files (client CA, CRL, forge trust) no longer ends every open management connection.
+  - A TLS connection whose client certificate proves the same under the new files is kept. One whose standing changed (newly trusted, revoked, no longer verified) and every plain one still ends after its request in flight (#483).
+  - Both cases are said at debug.
+  - stormcert's PUT of forge trust rewrites `client-ca.crt`, and its next request on the pooled connection met a reset with no close_notify.
+  - The #483 tests cover the ending; the kept connection is proven on a node by stormcert#148's PUT going through with no retry.
 - **fix:** #668: a `/v1` create by name no longer hands back a record whose engine volume is gone (deleted through `/api/v1`). The record is dropped and said, and the volume is made again. Records already left on nodes heal on their next create. Test: `integration_v1_api::v1_create_by_name_never_answers_a_record_with_no_volume_under_it`.
 - **fix:** #679: the serve reconciler's gc no longer warns when an ephemeral volume is already gone (sealed into a template, or deleted by its owner). It logs at debug and drops the export record as before. forge1 12.95 warned 6× an install.
 - **deps:** #669: mkfs-xfs is pinned at 00f96f34 (v0.4.0 and its fixes #14–#22: refusals worded, `-N` writes nothing, malformed superblocks refused rather than panicking, every superblock checked before the first write, FileDevice I/O on the blocking pool). #703: one mkfs-ext4: our c01d8ab3 is patched in under fio-ext4, which still takes e009cf40.
