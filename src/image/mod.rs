@@ -369,6 +369,7 @@ impl OwnerSpec {
             namespace: ns.to_string(),
             name: name.to_string(),
             uid: self.uid.as_deref().map(str::trim).filter(|u| !u.is_empty()).map(str::to_string),
+            container: None,
         })
     }
 }

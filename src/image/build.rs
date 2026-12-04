@@ -1882,6 +1882,7 @@ clones = ["fastetcd-data-b"]
             namespace: "kube-system".into(),
             name: name.into(),
             uid: None,
+            container: None,
         };
         let vols: Vec<&super::VolumeReport> = report.partitions.iter().flat_map(|p| p.volumes.iter()).collect();
         let want = [

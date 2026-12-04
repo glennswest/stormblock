@@ -5953,7 +5953,7 @@ mod redundancy_tests {
         let meta = d.join("meta");
         let slot = 4096u64;
         let path = d.join("own.bin").to_str().unwrap().to_string();
-        let owner = Owner { kind: "Service".into(), namespace: "kube-system".into(), name: "cadvisor".into(), uid: Some("u".into()) };
+        let owner = Owner { kind: "Service".into(), namespace: "kube-system".into(), name: "cadvisor".into(), uid: Some("u".into()), container: None };
         let open = |path: String| async move {
             let dev = FileDevice::open(&path).await.unwrap();
             Slab::open(Arc::new(dev)).await.unwrap()

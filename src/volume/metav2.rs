@@ -1578,6 +1578,8 @@ pub fn header_bytes(rec: &VolumeRecord, extent_size: u64) -> Vec<u8> {
     let secret = record.secret;
     let rollback = record.rollback.take();
     let grow = record.grow.take();
+    // A Pod root's container (#651): never in the bincode owner.
+    let container = rec.owner.as_ref().and_then(|o| o.container.clone()).filter(|c| !c.is_empty() && c.len() <= 255);
     // The default namespace is not written: a stormcos volume's header is
     // byte for byte what it was (#408).
     let namespace = record
@@ -1619,7 +1621,8 @@ pub fn header_bytes(rec: &VolumeRecord, extent_size: u64) -> Vec<u8> {
         || secret
         || namespace.is_some()
         || rollback.is_some()
-        || grow.is_some();
+        || grow.is_some()
+        || container.is_some();
     if origin != super::metadata::Origin::Unmarked || later {
         out.extend_from_slice(HEADER_EXT_TAG);
         out.push(origin.code());
@@ -1662,9 +1665,20 @@ pub fn header_bytes(rec: &VolumeRecord, extent_size: u64) -> Vec<u8> {
             out.extend_from_slice(&g.max.to_le_bytes());
             out.extend_from_slice(&g.step.to_le_bytes());
         }
+        // After the grow policy, the owner's container (#651): `C`, a
+        // length byte, the name.
+        if let Some(c) = container {
+            out.push(CONTAINER_TAG);
+            out.push(c.len() as u8);
+            out.extend_from_slice(c.as_bytes());
+        }
     }
     out
 }
+
+/// The owner's container in a header's extension (#651): after the grow
+/// policy; the tag, a length, the name.
+const CONTAINER_TAG: u8 = b'C';
 
 /// A volume's grow policy in a header's extension (#690): last.
 const GROW_TAG: u8 = b'G';
@@ -1767,6 +1781,12 @@ fn header_ext(rest: &[u8], rec: &mut VolumeRecord) {
                     step: u64::from_le_bytes(d[9..17].try_into().unwrap()),
                 });
                 d = &d[GROW_LEN..];
+            } else if d.len() >= 2 && d[0] == CONTAINER_TAG && d.len() >= 2 + d[1] as usize {
+                let n = d[1] as usize;
+                if let (Ok(c), Some(o)) = (std::str::from_utf8(&d[2..2 + n]), rec.owner.as_mut()) {
+                    o.container = Some(c.to_string());
+                }
+                d = &d[2 + n..];
             } else {
                 break;
             }
@@ -2307,6 +2327,66 @@ mod tests {
         bad.extend_from_slice(HEADER_EXT_TAG);
         bad.extend_from_slice(&[Origin::Unmarked.code(), 0, NAMESPACE_TAG, 3, b'N', b'_', b'x']);
         assert_eq!(document_of(header_entries(id, &bad)).unwrap().volumes[0].namespace, None);
+    }
+
+    /// #651: a Pod root's container rides in the header's extension, after
+    /// the grow policy; the bincode owner is what it always was.
+    #[test]
+    fn a_pod_roots_container_rides_after_the_grow_and_bincode_is_unchanged() {
+        use crate::volume::metadata::{Origin, Owner};
+        let id = VolumeId(uuid::Uuid::new_v4());
+        let owner = |container: Option<&str>| Owner {
+            kind: "Pod".into(),
+            namespace: "kube-system".into(),
+            name: "fastetcd-0".into(),
+            uid: Some("u-1".into()),
+            container: container.map(str::to_string),
+        };
+        let rec = VolumeRecord {
+            id,
+            name: "ctr-ct-1".into(),
+            virtual_size: 1 << 20,
+            array_id: None,
+            extents: Default::default(),
+            retention: Default::default(),
+            redundancy: Default::default(),
+            parity: Default::default(),
+            failed_slabs: Vec::new(),
+            parent: None,
+            sealed: false,
+            template: false,
+            access: Default::default(),
+            fs: None,
+            owner: Some(owner(Some("etcd"))),
+            lba: 4096,
+            extent_size: 0,
+            origin: Origin::Unmarked,
+            tier: None,
+            digest: None,
+            scheme: None,
+            layout: Default::default(),
+            secret: false,
+            namespace: None,
+            rollback: None,
+            grow: None,
+        };
+        let bytes = header_bytes(&rec, 1 << 20);
+        assert!(bytes.ends_with(b"C\x04etcd"), "the container last");
+        let back = &document_of(header_entries(id, &bytes)).unwrap().volumes[0];
+        assert_eq!(back.owner, Some(owner(Some("etcd"))));
+        // The bincode record is the owner as it always was: an engine before
+        // #651 reads the same pod, and stops at the tag it does not know.
+        let plain = VolumeRecord { owner: Some(owner(None)), ..rec.clone() };
+        let plain_bytes = header_bytes(&plain, 1 << 20);
+        assert!(bytes.starts_with(&plain_bytes), "the same bincode header, the extension after it");
+        let mut older = bytes.clone();
+        let at = bytes.len() - 6;
+        older[at] = b'?';
+        let back = &document_of(header_entries(id, &older)).unwrap().volumes[0];
+        assert_eq!(back.owner, Some(owner(None)));
+        // JSON (the API, the Volume object) carries it; absent when not set.
+        assert!(serde_json::to_string(&owner(Some("etcd"))).unwrap().contains("\"container\":\"etcd\""));
+        assert!(!serde_json::to_string(&owner(None)).unwrap().contains("container"));
     }
 
     /// #565: a rollback copy's mark rides last, after the namespace; a

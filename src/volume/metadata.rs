@@ -217,7 +217,7 @@ pub struct VolumeRecord {
     /// one volume with no owner made the whole `volumes.dat` undecodable
     /// (`UnexpectedEnd { additional: 1 }`), which is what every metadata
     /// round-trip test was reporting.
-    #[serde(default)]
+    #[serde(default, with = "owner_bin")]
     pub owner: Option<Owner>,
     /// The logical block size the volume is presented at (#228): 512 for
     /// what firmware reads, 4096 for everything else. V9.
@@ -561,6 +561,46 @@ pub struct Owner {
     /// guessed when it is not.
     #[serde(default)]
     pub uid: Option<String>,
+    /// The container of a Pod whose root this is (#651, rustkube-node#372):
+    /// a pod with two containers has two roots. Absent for every other kind.
+    /// Never written by bincode ([`owner_bin`]): a format v2 header carries
+    /// it last, after the grow policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+}
+
+/// An owner as bincode has always written it (#651): kind, namespace, name,
+/// uid. A field added to [`Owner`] would shift every record after it, so
+/// what bincode carries is this shape, and the rest rides elsewhere.
+pub mod owner_bin {
+    use super::Owner;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Written {
+        kind: String,
+        #[serde(default)]
+        namespace: String,
+        name: String,
+        #[serde(default)]
+        uid: Option<String>,
+    }
+
+    pub fn serialize<S: Serializer>(o: &Option<Owner>, s: S) -> Result<S::Ok, S::Error> {
+        o.as_ref()
+            .map(|o| Written { kind: o.kind.clone(), namespace: o.namespace.clone(), name: o.name.clone(), uid: o.uid.clone() })
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Owner>, D::Error> {
+        Ok(Option::<Written>::deserialize(d)?.map(|w| Owner {
+            kind: w.kind,
+            namespace: w.namespace,
+            name: w.name,
+            uid: w.uid,
+            container: None,
+        }))
+    }
 }
 
 /// What is supposed to happen to a volume's divergence from its golden.
@@ -663,6 +703,7 @@ mod v8 {
         pub template: bool,
         pub access: Access,
         pub fs: Option<FsInfo>,
+        #[serde(with = "super::owner_bin")]
         pub owner: Option<Owner>,
     }
 }
@@ -1805,6 +1846,7 @@ mod tests {
             namespace: String::new(),
             name: "fedora-44".into(),
             uid: None,
+            container: None,
         });
         meta.volumes.push(owned);
         let back = MetadataStore::decode(&MetadataStore::encode(&meta).unwrap())

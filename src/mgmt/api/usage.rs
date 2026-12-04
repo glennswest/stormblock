@@ -85,6 +85,9 @@ pub struct Consumer {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uid: Option<String>,
+    /// A Pod root's container (#651).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
 }
 
 /// What the listing needs to classify volumes, gathered once.
@@ -321,12 +324,14 @@ impl Context {
                 namespace: o.namespace.clone(),
                 name: o.name.clone(),
                 uid: o.uid.clone(),
+                container: o.container.clone(),
             }),
             None => attachments.iter().find_map(|a| a.mounted_at.clone()).map(|m| Consumer {
                 kind: "Mount".into(),
                 namespace: String::new(),
                 name: m,
                 uid: None,
+                container: None,
             }),
         };
         Usage {
@@ -407,8 +412,8 @@ mod tests {
     /// #649: the refusal only with the flag, and an owner with no name is none.
     #[test]
     fn an_ownerless_clone_refused_only_when_asked() {
-        let pod = crate::volume::metadata::Owner { kind: "Pod".into(), namespace: "kube-system".into(), name: "fastetcd-0".into(), uid: None };
-        let blank = crate::volume::metadata::Owner { kind: "Pod".into(), namespace: String::new(), name: " ".into(), uid: None };
+        let pod = crate::volume::metadata::Owner { kind: "Pod".into(), namespace: "kube-system".into(), name: "fastetcd-0".into(), uid: None, container: None };
+        let blank = crate::volume::metadata::Owner { kind: "Pod".into(), namespace: String::new(), name: " ".into(), uid: None, container: None };
         assert!(!ownerless_refused(false, None), "off by default: nothing refused");
         assert!(ownerless_refused(true, None));
         assert!(ownerless_refused(true, Some(&blank)));

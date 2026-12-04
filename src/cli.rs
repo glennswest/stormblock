@@ -15510,7 +15510,7 @@ file = "{state}"
         // #670: the node's state was claimed before N+1 said whose it is;
         // a claim is never replaced by the release's.
         let mut node = node;
-        let claim = crate::volume::metadata::Owner { kind: "PersistentVolumeClaim".into(), namespace: "default".into(), name: "mine".into(), uid: Some("u1".into()) };
+        let claim = crate::volume::metadata::Owner { kind: "PersistentVolumeClaim".into(), namespace: "default".into(), name: "mine".into(), uid: Some("u1".into()), container: None };
         let state_id = node.find_volume("state").await.unwrap();
         node.set_owner(state_id, Some(claim.clone())).await.unwrap();
         let state_before = volume_bytes(&node, "state").await.unwrap();

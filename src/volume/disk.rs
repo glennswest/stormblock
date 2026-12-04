@@ -1738,7 +1738,7 @@ mod tests {
         vm.set_grow_policy(b, Some(bs)).unwrap();
 
         // #670: a's clones are a service's.
-        let svc = crate::volume::metadata::Owner { kind: "Service".into(), namespace: "kube-system".into(), name: "a".into(), uid: None };
+        let svc = crate::volume::metadata::Owner { kind: "Service".into(), namespace: "kube-system".into(), name: "a".into(), uid: None, container: None };
         let spec = SlabVolumeSpec {
             name: "system-1".into(),
             size: 96 * SLOT,
