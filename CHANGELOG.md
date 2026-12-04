@@ -11,7 +11,7 @@
   - A copy no longer persists under the volume manager's lock while making its volume, and checks a golden's slots with no lock held. forge1's lock was held 1-2 s each volume, once 53 s, and every API request waited behind it.
   - The copy reads up to 4 ranges ahead of the one it writes, instead of a read then a write in turn.
   - The replication record is written off the runtime's workers.
-  - The API line names the client (`agent <User-Agent>`, ` cond` for a conditional request): forge1 answered `GET /api/v1/volumes` 16,300 times an hour from its own addresses, and nothing named who asked.
+  - The API line names the client (`agent <User-Agent>`, ` cond` for a conditional request) and the query's keys, never their values (` ?name`, ` ?limit`): forge1 answered `GET /api/v1/volumes` 16,300 times an hour from its own addresses, and nothing named who asked.
   - `GET /api/v1/fstemplates` has an ETag and answers `If-None-Match` with 304.
   - Tests: `mgmt::replication::times_tests`, `integration_pull::a_golden_of_many_ranges_arrives_in_order_with_reads_ahead`, the pull's `times`, the fstemplates ETag.
 - **fix:** #768 (pvetest3 14.12: after an orderly shutdown, pod-logs and other volumes had invalid ext4 checksums, and etcd could not start).

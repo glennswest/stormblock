@@ -202,6 +202,17 @@ fn is_probe(path: &str) -> bool {
     ) || path.starts_with("/debug/")
 }
 
+/// ` ?k1,k2` for a query's keys, at most 8, never a value (#776); empty
+/// when it has none.
+pub(crate) fn query_keys(q: &str) -> String {
+    let keys: Vec<&str> = q.split('&').filter_map(|kv| kv.split('=').next()).filter(|k| !k.is_empty()).take(8).collect();
+    if keys.is_empty() {
+        String::new()
+    } else {
+        format!(" ?{}", keys.join(","))
+    }
+}
+
 /// Middleware: every request is registered while it is being served, runs
 /// under its own activity name (`GET /api/v1/volumes (req 42)`), so a lock it
 /// holds or waits on names it (#365), and ends with one line: method, path,
@@ -232,6 +243,10 @@ pub async fn track(State(state): State<Arc<AppState>>, mut req: Request, next: N
     let cond = req.headers().contains_key(axum::http::header::IF_NONE_MATCH)
         || req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv.starts_with("since=")));
     let agent = if cond { format!("{agent} cond") } else { agent };
+    // The query's keys (#776), never their values (a name, a token): a full
+    // list, a `?name=` lookup and stormpump's `?limit=1` probe log the same
+    // path, and only the keys tell a per-volume poll from a whole list.
+    let query = req.uri().query().map(query_keys).unwrap_or_default();
     let caller = CallerSlot::default();
     req.extensions_mut().insert(caller.clone());
     let since = Instant::now();
@@ -285,12 +300,12 @@ pub async fn track(State(state): State<Arc<AppState>>, mut req: Request, next: N
     let steps = activity.steps_line();
     match answer_level(&path, status, since.elapsed()) {
         tracing::Level::DEBUG => {
-            tracing::debug!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get())
+            tracing::debug!("api: {method} {path}{query} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get())
         }
         tracing::Level::WARN => {
-            tracing::warn!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get())
+            tracing::warn!("api: {method} {path}{query} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get())
         }
-        _ => tracing::info!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get()),
+        _ => tracing::info!("api: {method} {path}{query} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get()),
     }
     resp
 }
@@ -815,6 +830,10 @@ mod view_tests {
     #[test]
     fn a_slow_answer_is_said_where_it_can_be_read() {
         let level = |path, status, ms| answer_level(path, status, Duration::from_millis(ms));
+        assert_eq!(super::query_keys("kind=golden,media&namespace=default"), " ?kind,namespace");
+        assert_eq!(super::query_keys("name=secret-volume-name&token=abc"), " ?name,token", "keys only, never a value");
+        assert_eq!(super::query_keys(""), "");
+        assert_eq!(super::query_keys("&="), "");
         assert_eq!(level("/api/v1/volumes", 200, 999), tracing::Level::INFO);
         assert_eq!(level("/api/v1/volumes", 200, 1000), tracing::Level::WARN);
         assert_eq!(level("/api/v1/volumes", 500, 1), tracing::Level::WARN);

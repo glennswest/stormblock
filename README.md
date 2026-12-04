@@ -922,11 +922,12 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   current-thread runtime is named but never dumped (#334). `stalls` also
   names every zoned or drive-managed SMR disk the engine opened (#282).
 - Every API request ends with one line (#365): `api: <method> <path>
-  <status> <ms>ms lock-wait <ms>ms caller <admin|node|client-cert|bearer|
+  [?<keys>] <status> <ms>ms lock-wait <ms>ms caller <admin|node|client-cert|bearer|
   anonymous|open> peer <addr> agent <User-Agent> req <id>`, INFO (WARN at 5xx or from 1 s, so
   a slow answer's steps reach the console and syslog; health probes,
   `/metrics` and `/debug` at DEBUG). A request whose caller
   went away first is said too (`abandoned by its caller after Ns`).
+  The path is followed by the query's keys, never their values (` ?kind,namespace`).
   `agent` is the client's own name (`-` when it sends none). It is followed
   by ` cond` when the request was conditional (`If-None-Match`, `?since=`),
   so a poller that could take a 304 and does not is named (#776).
