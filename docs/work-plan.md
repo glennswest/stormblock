@@ -320,7 +320,11 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 - **#707/#706/#703/#702:** pins bumped.
 - **#784:** waiting on a recurrence (`root_mount_report`); none in syslog since a654dc50.
 
-Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749, #688, #787, #767, pins). The test round waits on pvetest1/3 (stormcentral#2066).
+- **#739:** the media claim: medium (ro), extras, a kept target, and `namespaces` in the answer.
+  - The contract is posted on stormbootx#260. Booting it (El Torito, several BlockIO handles) is stormbootx's work.
+- Check at 2f90d180: clippy `unnecessary_cast` in #682's test, fixed in ada640dd. Check at ada640dd running.
+
+Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749, #688, #787, #767, pins, #739). The test round waits on pvetest1/3 (stormcentral#2066).
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 

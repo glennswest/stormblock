@@ -2335,3 +2335,87 @@ async fn a_maint_claim_gives_each_host_its_own_clone_of_the_maintenance_image() 
     assert!(named.status().is_client_error(), "a claim as `maint` is refused: {}", named.status());
     server.abort();
 }
+
+/// #739 (stormbootx#260): a boot claim of a media golden gives the host, in
+/// order, a read-only clone of the medium, a writable clone of each extra and
+/// a target it keeps: made on the first claim, the same on the next, never
+/// released by one; the next claim releases the last claim's clones only.
+#[tokio::test]
+async fn a_media_claim_gives_a_medium_extras_and_a_kept_target() {
+    let dir = TempDir::new().unwrap();
+    let (mut state, v1, v2) = setup(&dir).await;
+    Arc::get_mut(&mut state).unwrap().claim_grace = std::time::Duration::ZERO;
+    let (base, server) = start(state.clone()).await;
+    let client = reqwest::Client::new();
+    sealed(&state, &[v1, v2]).await;
+    client
+        .post(format!("{base}/api/v1/synonyms"))
+        .json(&serde_json::json!({"namespace": "boothost", "name": "default", "volume": v1.to_string()}))
+        .send().await.unwrap();
+    let r = client
+        .post(format!("{base}/api/v1/synonyms"))
+        .json(&serde_json::json!({"namespace": "media", "name": "fedora-netinst", "volume": v2.to_string()}))
+        .send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let claim = |body: serde_json::Value| {
+        client.post(format!("{base}/api/v1/synonyms/boothost/default/claim")).json(&body).send()
+    };
+    let mac = "AC:1F:6B:00:00:1A";
+    let body = serde_json::json!({
+        "mac": mac,
+        "image": "media/fedora-netinst",
+        "extra": [v1.to_string()],
+        "target": {"size": "64M"},
+    });
+
+    // Refused: extra/target without a media image; a medium nobody has.
+    assert_eq!(claim(serde_json::json!({"mac": mac, "target": {"size": "1G"}})).await.unwrap().status(), 400);
+    assert_eq!(claim(serde_json::json!({"mac": mac, "image": "media/nothing"})).await.unwrap().status(), 404);
+
+    let r = claim(body.clone()).await.unwrap();
+    assert_eq!(r.status(), 201);
+    let a: serde_json::Value = r.json().await.unwrap();
+    let ns = a["namespaces"].as_array().unwrap();
+    let roles: Vec<&str> = ns.iter().map(|n| n["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["medium", "extra", "target"], "{a}");
+    assert_eq!(a["intent"], "media");
+    assert_eq!(a["volume"], ns[0]["volume"], "volume is the medium's, as every claim answers");
+    assert_eq!(ns[0]["volume"]["access"], "ro");
+    assert_eq!((ns[1]["volume"]["access"].as_str(), ns[2]["volume"]["access"].as_str()), (Some("rw"), Some("rw")));
+    assert_eq!(ns[2]["volume"]["name"], "mac-ac1f6b00001a-target");
+    assert_eq!(ns[2]["volume"]["made"], true);
+    assert_eq!(ns[2]["volume"]["size_bytes"], 64 << 20);
+    // Each in the host's own subsystem, its own namespace.
+    let nsids: Vec<u64> = ns.iter().filter_map(|n| n["attach"]["nsid"].as_u64()).collect();
+    if nsids.len() == 3 {
+        let mut d = nsids.clone();
+        d.dedup();
+        assert_eq!(d.len(), 3, "{nsids:?}");
+    }
+    let id = |v: &serde_json::Value| stormblock::volume::VolumeId(v["volume"]["id"].as_str().unwrap().parse().unwrap());
+    {
+        let vm = state.volume_manager.lock().await;
+        let medium = vm.get_volume_handle(&id(&ns[0])).unwrap();
+        assert!(!medium.writable(), "the medium is read-only");
+        assert!(vm.get_volume_handle(&id(&ns[1])).unwrap().writable());
+        assert!(vm.get_volume_handle(&id(&ns[2])).unwrap().writable());
+        assert_eq!(vm.parent(&id(&ns[0])), Some(stormblock::volume::VolumeId(v2)));
+    }
+
+    // Again: new medium and extra clones, the same target, the old clones released.
+    let b: serde_json::Value = claim(body.clone()).await.unwrap().json().await.unwrap();
+    let nb = b["namespaces"].as_array().unwrap();
+    assert_eq!(nb[2]["volume"]["id"], ns[2]["volume"]["id"], "the same target: {b}");
+    assert_eq!(nb[2]["volume"]["made"], false);
+    assert_ne!(nb[0]["volume"]["id"], ns[0]["volume"]["id"]);
+    let released: Vec<String> = b["released"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    for old in [&ns[0], &ns[1]] {
+        assert!(released.contains(&old["volume"]["id"].as_str().unwrap().to_string()), "{b}");
+    }
+    assert!(!released.contains(&ns[2]["volume"]["id"].as_str().unwrap().to_string()), "never the target");
+    {
+        let vm = state.volume_manager.lock().await;
+        assert!(vm.get_volume_handle(&id(&ns[2])).is_some(), "the target is kept");
+    }
+    server.abort();
+}

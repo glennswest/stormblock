@@ -5,6 +5,13 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #739 (stormbootx#260, vmcloud-image-operator#68): a boot claim can name a media golden as its image, by synonym key or volume id.
+  - The host's own subsystem gets, in order:
+    - a read-only clone of the medium;
+    - a writable clone of each `extra` golden, such as an answer drive;
+    - a `target` the host keeps. It's made empty on the first claim and attached again by every later one, never released, so the bake's result can be sealed and adopted.
+  - The answer carries `namespaces: [{role: medium|extra|target, volume, attach}]`. `volume` and `attach` stay the medium's.
+  - Test: `integration_synonyms::a_media_claim_gives_a_medium_extras_and_a_kept_target`.
 - **fix:** #767 (pvetest3 14.12, power-cut round 4): a node-data set that doesn't come up says why.
   - The line now says whether stormraid exited (and with what status) or was still running, and after how many seconds. It gives stormraid's log, or says it wrote none, and the members' superblocks (`stormraid status`).
   - pvetest3's WARNING ended at its colon. Its boot then took a network clone; on main, #775's wait serves the set again and stops by name instead.

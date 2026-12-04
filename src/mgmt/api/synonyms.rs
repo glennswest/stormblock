@@ -574,8 +574,23 @@ pub struct ClaimRequest {
     /// A boot claim's image (#497): `maint` answers a clone of
     /// `boothost/maint`'s target for this host (stormbootx's `maint`
     /// command), not its own release. Absent: the host's own image.
+    ///
+    /// Or a media golden (#739, stormbootx#260): a sealed volume by its
+    /// synonym key (`media/windows-server-iso:<ref>`) or id. The host gets a
+    /// read-only clone of it as its first namespace (`medium`), with
+    /// [`ClaimRequest::extra`] and [`ClaimRequest::target`] after it.
     #[serde(default)]
     pub image: Option<String>,
+    /// With a media image (#739): more sealed goldens, each cloned writable
+    /// for this boot (an answer drive), in order after the medium (`extra`).
+    #[serde(default)]
+    pub extra: Vec<String>,
+    /// With a media image (#739): the volume an installer writes onto
+    /// (`target`), last. Made empty on the first claim and the same one on
+    /// every claim after, never released by one: what the boot installed is
+    /// there to seal and adopt when it ends.
+    #[serde(default)]
+    pub target: Option<ClaimTarget>,
     /// The host NQN that will connect to the clone: it is served from that
     /// host's own subsystem, to that host alone (#210). Not read by a boot
     /// claim, which binds the clone to the boot host's own NQNs.
@@ -584,6 +599,28 @@ pub struct ClaimRequest {
     /// Give that host a DH-HMAC-CHAP secret (returned in `attach`).
     #[serde(default)]
     pub dhchap: bool,
+}
+
+/// The target of a media claim (#739).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimTarget {
+    /// Its name. Default `<host>-target`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Its size when it is made (`64G`); ignored when it exists.
+    pub size: String,
+}
+
+/// What a boot claim boots (#497, #739).
+#[derive(Debug, Clone)]
+enum ClaimImage {
+    /// The host's own release.
+    Own,
+    /// The maintenance image.
+    Maint,
+    /// A media golden, extras and a target (#739).
+    Media { image: String, extra: Vec<String>, target: Option<ClaimTarget> },
 }
 
 /// Who a claimed clone is served to (#210).
@@ -907,14 +944,24 @@ async fn claim(state: Arc<AppState>, namespace: &str, name: &str, req: ClaimRequ
         let vm = state.volume_manager.clone();
         let (name, mac, serial) = (name.to_string(), req.mac.clone(), req.serial.clone());
         let maint = match req.image.as_deref().map(str::trim) {
-            None | Some("") => false,
-            Some(i) if i.eq_ignore_ascii_case(MAINT_IMAGE) => true,
+            None | Some("") => ClaimImage::Own,
+            Some(i) if i.eq_ignore_ascii_case(MAINT_IMAGE) => ClaimImage::Maint,
+            // A media golden (#739): a synonym key or a volume id.
+            Some(i) if i.contains('/') || uuid::Uuid::parse_str(i).is_ok() => {
+                ClaimImage::Media { image: i.to_string(), extra: req.extra.clone(), target: req.target.clone() }
+            }
             Some(other) => {
                 return ApiError::bad_request(format!(
-                    "a boot claim's image is \"{MAINT_IMAGE}\" or absent (the host's own), not {other:?}"
+                    "a boot claim's image is \"{MAINT_IMAGE}\", a media golden (`<namespace>/<name>` or a volume id), \
+                     or absent (the host's own), not {other:?}"
                 ))
             }
         };
+        if !matches!(maint, ClaimImage::Media { .. }) && (!req.extra.is_empty() || req.target.is_some()) {
+            return ApiError::bad_request(
+                "`extra` and `target` go with a media image (#739): `\"image\": \"media/<name>:<ref>\"`".to_string(),
+            );
+        }
         let claimed = crate::lockwatch::spawn_owing(
             async move { claim_boothost(state, &name, mac.as_deref(), serial.as_deref(), extra, maint, reached).await },
             move || async move {
@@ -1145,7 +1192,7 @@ async fn claim_boothost(
     mac: Option<&str>,
     serial: Option<&str>,
     (agent, inventory): (Option<serde_json::Value>, Option<serde_json::Value>),
-    maint: bool,
+    maint: ClaimImage,
     reached: Option<String>,
 ) -> Response {
     // Where a claim's time goes (#424), said once per claim.
@@ -1226,7 +1273,22 @@ async fn claim_boothost(
 
     // The maintenance image (#497): a clone of its own, nothing of the host's
     // own boot touched.
-    if maint {
+    if let ClaimImage::Media { image, extra, target } = maint {
+        return claim_media(
+            &state,
+            tag,
+            claimed_as,
+            host.as_ref(),
+            &names,
+            (claim_mac, mac, new_machine),
+            (agent, inventory),
+            timing,
+            reached.as_deref(),
+            (&image, &extra, target.as_ref()),
+        )
+        .await;
+    }
+    if matches!(maint, ClaimImage::Maint) {
         return claim_maint(&state, tag, claimed_as, host.as_ref(), &names, (claim_mac, mac, new_machine), (agent, inventory), timing, reached.as_deref()).await;
     }
 
@@ -1724,6 +1786,276 @@ async fn claim_maint(
         "released": released.iter().map(|v| v.0).collect::<Vec<_>>(),
         "kept": kept.iter().map(|v| v.0).collect::<Vec<_>>(),
         "attach": attach,
+    });
+    timing.done(tag, claimed_as);
+    out["timing"] = timing.json();
+    (StatusCode::CREATED, Json(out)).into_response()
+}
+
+/// A sealed volume a media claim names (#739): a synonym key
+/// (`media/<name>:<ref>`) or an id, sealed and on this node.
+async fn sealed_named(state: &Arc<AppState>, key: &str) -> Result<VolumeId, Response> {
+    let id = match uuid::Uuid::parse_str(key.trim()) {
+        Ok(u) => VolumeId(u),
+        Err(_) => {
+            let (ns, name) = synonym::split(key.trim());
+            let target = state.synonyms.read().await.get(&ns, &name).map(|s| s.target.clone());
+            match target {
+                None => return Err(ApiError::not_found(format!("no {} on this node", synonym::key(&ns, &name)))),
+                Some(t) => match t.volume_id() {
+                    Some(v) => v,
+                    None => {
+                        return Err(ApiError::conflict(format!(
+                            "{} names storage on another node ({}): import it here first",
+                            synonym::key(&ns, &name),
+                            t.as_str()
+                        )))
+                    }
+                },
+            }
+        }
+    };
+    let vm = state.volume_manager.lock().await;
+    if vm.get_volume_handle(&id).is_none() || !vm.is_sealed(&id) {
+        return Err(ApiError::conflict(format!("{key} is volume {id}, which is not a sealed volume on this node")));
+    }
+    Ok(id)
+}
+
+/// The volume names a media claim of `host` makes (#739): its medium and
+/// its extras, released when a later claim of the host makes new ones.
+fn media_clone_names(host: &str, extras: usize) -> Vec<String> {
+    std::iter::once(format!("media-{host}")).chain((0..extras).map(|i| format!("media-{host}-extra{i}"))).collect()
+}
+
+/// A boot claim of a media golden (#739, stormbootx#260; owner: "Iso can be a
+/// golden … letting our infra boot it"). The host's own subsystem gets, in
+/// order:
+///
+/// 1. `medium`: a clone of the golden, read-only (an install medium);
+/// 2. `extra`: a writable clone of each golden in `extra` (an answer drive);
+/// 3. `target`: the volume the installer writes, made empty on the first
+///    claim and kept: every later claim attaches the same one, and none
+///    releases it, so it is there to seal and adopt when the bake ends.
+///
+/// The answer's `namespaces` lists them in that order, each with its own
+/// `attach`; `volume` and `attach` are the medium's, as every claim answers.
+/// The clones of an earlier media claim of this host are released as
+/// superseded, by the same guards as a host's own clones.
+#[allow(clippy::too_many_arguments)]
+async fn claim_media(
+    state: &Arc<AppState>,
+    tag: &str,
+    claimed_as: &str,
+    host: Option<&Host>,
+    names: &[String],
+    (claim_mac, mac, new_machine): (Option<String>, Option<String>, bool),
+    (agent, inventory): (Option<serde_json::Value>, Option<serde_json::Value>),
+    mut timing: ClaimTiming,
+    reached: Option<&str>,
+    (image_key, extra_keys, target): (&str, &[String], Option<&ClaimTarget>),
+) -> Response {
+    if extra_keys.len() > 8 {
+        return ApiError::bad_request(format!("{} extra volumes: at most 8", extra_keys.len()));
+    }
+    let image = match sealed_named(state, image_key).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut extras = Vec::with_capacity(extra_keys.len());
+    for k in extra_keys {
+        match sealed_named(state, k).await {
+            Ok(v) => extras.push(v),
+            Err(r) => return r,
+        }
+    }
+    // The target, made or found before anything is cloned: a target that
+    // cannot be had is refused with nothing left behind.
+    let target_name = target.map(|t| t.name.clone().unwrap_or_else(|| format!("{tag}-target")));
+    let mut target_made = false;
+    let target_id: Option<VolumeId> = match (target, target_name.as_deref()) {
+        (Some(t), Some(name)) => {
+            if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+                return ApiError::bad_request(format!("target name {name:?}: 1 to 64 of [A-Za-z0-9._-]"));
+            }
+            let existing = {
+                let vm = state.volume_manager.lock().await;
+                let found = vm.list_volumes().await.into_iter().find(|(_, n, _, _)| n == name).map(|(id, ..)| id);
+                found.map(|id| (id, vm.is_sealed(&id)))
+            };
+            match existing {
+                Some((_, true)) => {
+                    return ApiError::conflict(format!(
+                        "target {name} is sealed (a finished bake): name a new target"
+                    ))
+                }
+                Some((id, false)) => Some(id),
+                None => {
+                    let size = match crate::mgmt::config::parse_size(&t.size) {
+                        Ok(n) if n > 0 => n,
+                        Ok(_) => return ApiError::bad_request("target size must be more than 0".to_string()),
+                        Err(e) => return ApiError::bad_request(format!("target size {:?}: {e}", t.size)),
+                    };
+                    let made = state
+                        .volume_manager
+                        .lock()
+                        .await
+                        .create_volume_with(name, size, crate::volume::CreateOptions::default())
+                        .await;
+                    match made {
+                        Ok(id) => {
+                            target_made = true;
+                            Some(id)
+                        }
+                        Err(e) => return ApiError::conflict(format!("target {name}: {e}")),
+                    }
+                }
+            }
+        }
+        _ => None,
+    };
+    timing.step("target");
+
+    // The medium and the extras, each a clone of its own.
+    let new_names = media_clone_names(tag, extras.len());
+    let before: Vec<String> = names.iter().flat_map(|n| media_clone_names(n, 8)).collect();
+    let predecessors: Vec<VolumeId> = state
+        .volume_manager
+        .lock()
+        .await
+        .list_volumes()
+        .await
+        .into_iter()
+        .filter(|(_, name, _, _)| before.contains(name))
+        .map(|(id, ..)| id)
+        .collect();
+    let sources: Vec<VolumeId> = std::iter::once(image).chain(extras.iter().copied()).collect();
+    let mut clones: Vec<crate::fs::template::CloneResult> = Vec::with_capacity(sources.len());
+    for (src, name) in sources.iter().zip(&new_names) {
+        match crate::fs::template::clone_volume(&state.volume_manager, *src, &crate::fs::template::CloneSpec::new(name)).await {
+            Ok(c) => clones.push(c),
+            Err(e) => return super::fstemplates::err(e),
+        }
+    }
+    timing.step("media clones");
+    // The medium is read-only: an install medium is read, never written.
+    if let Some(h) = state.volume_manager.lock().await.get_volume_handle(&clones[0].volume_id) {
+        h.set_access(crate::volume::metadata::Access::ReadOnly);
+    }
+    let owner = crate::mgmt::creators::of(state, &crate::mgmt::creators::host(tag));
+    if let Some(owner) = owner {
+        let mut cr = state.creators.lock().unwrap_or_else(|e| e.into_inner());
+        for v in clones.iter().map(|c| c.volume_id).chain(target_id.filter(|_| target_made)) {
+            cr.set(crate::mgmt::creators::volume(&v.0), owner.clone());
+        }
+    }
+    let fresh: Vec<VolumeId> = clones.iter().map(|c| c.volume_id).collect();
+    let (mut released, mut kept) = (Vec::new(), Vec::new());
+    for old in predecessors.into_iter().filter(|o| !fresh.contains(o) && Some(*o) != target_id) {
+        if release_superseded_clone(state, old, &sources).await {
+            released.push(old);
+        } else {
+            kept.push(old);
+        }
+    }
+    timing.step("released");
+    for v in &fresh {
+        note_claim(*v);
+    }
+
+    // Each in the host's own subsystem, in order.
+    let mut bind_aliases: Vec<String> = host.map(|h| h.aliases.clone()).unwrap_or_default();
+    if claimed_as != tag {
+        bind_aliases.push(claimed_as.to_string());
+    }
+    let mut namespaces = Vec::new();
+    let mut medium_attach = serde_json::Value::Null;
+    let mut host_nqns: Vec<String> = Vec::new();
+    let listed: Vec<(&'static str, VolumeId, String, u64, bool)> = {
+        let vm = state.volume_manager.lock().await;
+        let size = |v: &VolumeId| vm.get_volume_handle(v).map(|h| h.capacity_bytes()).unwrap_or(0);
+        clones
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (if i == 0 { "medium" } else { "extra" }, c.volume_id, new_names[i].clone(), c.size_bytes, i == 0))
+            .chain(target_id.map(|t| ("target", t, target_name.clone().unwrap_or_default(), size(&t), false)))
+            .collect()
+    };
+    for (role, id, name, size_bytes, read_only) in listed {
+        let attach = attach_info(state, id, AttachFor::Boothost { name: tag, aliases: bind_aliases.clone() }).await;
+        if role == "medium" {
+            medium_attach = attach.clone();
+            host_nqns = attach
+                .get("host_nqns")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+        }
+        let mut v = json!({
+            "role": role,
+            "volume": {
+                "id": id.0,
+                "name": name,
+                "size_bytes": size_bytes,
+                "access": if read_only { "ro" } else { "rw" },
+            },
+            "attach": attach,
+        });
+        if role == "target" {
+            v["volume"]["made"] = json!(target_made);
+            v["volume"]["kept"] = json!(true);
+        }
+        namespaces.push(v);
+    }
+    timing.step("attach");
+    let medium = &clones[0];
+    state.synonyms.write().await.note_claim(
+        tag,
+        synonym::ClaimRecord {
+            clone: medium.volume_id,
+            clone_name: new_names[0].clone(),
+            claimed_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            claimed_as: claimed_as.to_string(),
+            host_nqns,
+            host_golden: image,
+            golden: image,
+            assignment_version: 0,
+            agent,
+            inventory,
+            mac: claim_mac,
+        },
+    );
+    let host_secret = state.synonyms.write().await.mint_host_secret(tag);
+    tracing::info!(
+        host = tag,
+        medium = %medium.volume_id,
+        extras = clones.len() - 1,
+        target = ?target_id,
+        "media golden {image_key} claimed (#739)"
+    );
+    let mut out = json!({
+        "intent": "media",
+        "image": image_key,
+        "host_secret": host_secret,
+        "management_url": state.management_url(reached),
+        "forge_trust": crate::mgmt::forge_trust::claim_answer(state),
+        "host": {
+            "name": tag,
+            "claimed_as": claimed_as,
+            "aliases": host.map(|h| h.aliases.clone()).unwrap_or_default(),
+            "provisional": synonym::is_provisional(tag),
+            "mac": mac,
+            "new": new_machine,
+        },
+        "claimed_from": { "synonym": image_key, "volume": image.0 },
+        "volume": namespaces[0]["volume"].clone(),
+        "attach": medium_attach,
+        "namespaces": namespaces,
+        "released": released.iter().map(|v| v.0).collect::<Vec<_>>(),
+        "kept": kept.iter().map(|v| v.0).collect::<Vec<_>>(),
     });
     timing.done(tag, claimed_as);
     out["timing"] = timing.json();
