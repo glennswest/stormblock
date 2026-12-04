@@ -20,7 +20,9 @@
 #      are allowed in Cargo.toml's [lints.clippy], each with its reason.
 #   2. every initramfs shell test, under sh and busybox sh where it is there.
 #   3. the whole suite with cargo-nextest (installed when the build VM has
-#      none, stormcentral#534).
+#      none, stormcentral#534), every workspace crate's own tests with it
+#      (#725: stormblock-nvmeof, pallet-format, screen-spec); the runtime
+#      tests are stage 4's, the benches have none.
 #   4. the runtime tests against this commit's binary (ci-runtime-tests.sh).
 # Stops at the first stage that fails.
 set -eu
@@ -71,7 +73,7 @@ done
 
 echo "== check: cargo nextest"
 command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --quiet
-cargo nextest run --locked --no-fail-fast
+cargo nextest run --workspace --exclude stormblock-runtime-tests --exclude stormblock-benches --locked --no-fail-fast
 
 echo "== check: runtime tests"
 sh ci-runtime-tests.sh
