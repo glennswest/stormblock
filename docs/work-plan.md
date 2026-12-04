@@ -280,6 +280,15 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 - **#269: closed on today's syslog.** Four flow-overs on stormblock1 and pvetest2 (2026-12-03/04): no lock wait over 38 ms, no stall or unanswered-ublk line, no control-plane stall. stormblock1's moved 3031 extents at 57 MB/s.
 - **#793 filed:** pvetest3's test workload with no flow-over: the volume manager waited 1–4.5 s on fsck, clone and list.
 
+- **#766: the audit written** (`docs/stormkernel-abi.md`). It lists the Linux interfaces the binary uses, in three groups:
+  - required for boot-local and serving: O_DIRECT, io_uring ops, the ublk commands and flags, `USER_RECOVERY` for the hand-over across switch_root, mlockall, oom, nofile;
+  - only for remote slabs: TCP for its own NVMe/TCP initiator, netlink uevents;
+  - only for install and maintenance: SG_IO, mpt3ctl, the screen.
+
+  The acceptance boot waits on stormkernel#456 (bpf#11, net#59/#66).
+- **Gate failures #751, #765, #774, #779, #785, #790:** all stormupdate#87, not the image. They close when a release carries golden-stormupdate-3860a52594e1.
+- **#700:** fixed in v24.42.0; it waits on forge1's next install (forge1 is off, stormcentral#2047).
+
 Check: one check.sh for the batch (#791's edea44a2 plus #624). The test round waits on pvetest1/3 (stormcentral#2066).
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
