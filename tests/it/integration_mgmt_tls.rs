@@ -668,7 +668,10 @@ async fn every_tls_file_is_taken_up_as_it_appears_and_a_missing_crl_fails_closed
     });
     appear(&pki, &live, "forge-ca.crt");
     eventually("forge's CA is seen", || async {
-        let (_, m) = missing_of(anon.get(format!("{https}/api/v1/health")).send().await.unwrap()).await;
+        // A changed trust file ends kept connections after their request:
+        // one met at that moment is "not yet", never a failure.
+        let Ok(r) = anon.get(format!("{https}/api/v1/health")).send().await else { return false };
+        let (_, m) = missing_of(r).await;
         m == ["tls_admin_crl"]
     })
     .await;
@@ -702,7 +705,10 @@ async fn every_tls_file_is_taken_up_as_it_appears_and_a_missing_crl_fails_closed
     std::fs::remove_file(live.join("server.crt")).unwrap();
     std::fs::remove_file(live.join("server.key")).unwrap();
     eventually("the files going is seen", || async {
-        let (s, m) = missing_of(anon.get(format!("{https}/api/v1/health")).send().await.unwrap()).await;
+        // The CRL going ends kept connections after their request (#379):
+        // a request that meets that is "not yet".
+        let Ok(r) = anon.get(format!("{https}/api/v1/health")).send().await else { return false };
+        let (s, m) = missing_of(r).await;
         s == "https" && m == ["tls_cert", "tls_key", "tls_admin_crl"]
     })
     .await;
