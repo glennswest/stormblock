@@ -1486,9 +1486,29 @@ storage_serve() {
         sleep 1; _ss_w=$((_ss_w + 1))
     done
     if [ ! -b "$_ss_dev/ublkb$_ss_id" ]; then
-        echo "WARNING: the node-data set did not come up as $_ss_dev/ublkb$_ss_id:"
-        sed 's/^/  /' "$_ss_log"
-        kill "$STORAGE_SERVE_PID" 2>/dev/null
+        # Why, always (#767: pvetest3 14.12's line ended at its colon, and the
+        # boot went on without a word of stormraid's): whether it exited and
+        # with what, how long it was waited for, its log or that it wrote
+        # none, and what the members' superblocks say.
+        _ss_rc=""
+        if kill -0 "$STORAGE_SERVE_PID" 2>/dev/null; then
+            _ss_why="stormraid still running after ${_ss_w} s and no device yet"
+            kill "$STORAGE_SERVE_PID" 2>/dev/null
+        else
+            # Under /init's `set -e`: a failed wait is the answer, not an exit.
+            _ss_rc=0; wait "$STORAGE_SERVE_PID" 2>/dev/null || _ss_rc=$?
+            _ss_why="stormraid exited (status $_ss_rc) after ${_ss_w} s"
+        fi
+        echo "WARNING: the node-data set did not come up as $_ss_dev/ublkb$_ss_id: $_ss_why"
+        if [ -s "$_ss_log" ]; then
+            sed 's/^/  /' "$_ss_log"
+        else
+            echo "  stormraid wrote nothing to $_ss_log"
+        fi
+        if [ -s "${_ss_log%/*}/stormraid-status.txt" ]; then
+            echo "  the members' superblocks (stormraid status):"
+            sed 's/^/    /' "${_ss_log%/*}/stormraid-status.txt"
+        fi
         STORAGE_SERVE_PID=""
         return 0
     fi

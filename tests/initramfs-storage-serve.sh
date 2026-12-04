@@ -53,6 +53,7 @@ shift
 for a in "$@"; do printf '%s\n' "$a"; done > "$W/serve.args"
 cat "$W/serve.say" 2>/dev/null
 [ -e "$W/serve.dead" ] && { echo "stormraid: /dev/sdb3 belongs to another set"; exit 1; }
+[ -e "$W/serve.silent" ] && exit 3
 touch "$W/dev/ublkb$2"
 sleep 30
 EOF
@@ -290,8 +291,21 @@ run
 check "nothing served" "" "$(val SERVED)"
 has "said" "$WORK/out" "did not come up"
 has "the reason" "$WORK/out" "belongs to another set"
+has "the exit said" "$WORK/out" "stormraid exited (status 1)"
 check "reported not served" "None not-served" "$(lay 'str(L["set"]["device"]) + " " + L["set"]["state"]')"
 hasnt "no exit" "$WORK/out" "^EXIT"
+
+echo "a set whose stormraid exits saying nothing (#767): why, and the superblocks, under set -e"
+reset
+member sda sda3 stormblock-raid STORMRD1
+touch "$WORK/serve.silent"
+run "set -e"
+check "nothing served" "" "$(val SERVED)"
+has "the exit said" "$WORK/out" "did not come up as .*: stormraid exited (status 3) after"
+has "no log said" "$WORK/out" "stormraid wrote nothing to"
+has "the superblocks shown" "$WORK/out" "the members' superblocks (stormraid status):"
+has "a member's line" "$WORK/out" "set 1111 drive 2222 generation 3"
+hasnt "/init not ended by the wait" "$WORK/out" "^EXIT"
 
 echo "no stormraid in the initramfs: said, nothing served"
 reset

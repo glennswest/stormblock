@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #767 (pvetest3 14.12, power-cut round 4): a node-data set that doesn't come up says why.
+  - The line now says whether stormraid exited (and with what status) or was still running, and after how many seconds. It gives stormraid's log, or says it wrote none, and the members' superblocks (`stormraid status`).
+  - pvetest3's WARNING ended at its colon. Its boot then took a network clone; on main, #775's wait serves the set again and stops by name instead.
+  - The wait is guarded under /init's `set -e`.
+  - Test: `tests/initramfs-storage-serve.sh` (a stormraid that exits saying nothing).
 - **deps:** the git pins moved to their fix commits (#707, #706, #703, #702):
   - stormdist 4af57481: the GRUB core prefix for a BIOS ISO, stormdist#18; 0.6.0 → 0.7.0;
   - stormcast 4244a3f1: a test-only fix, stormcast#17;
