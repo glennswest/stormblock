@@ -2057,6 +2057,58 @@ impl Action {
     }
 }
 
+/// A raw command's answer (#612).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct RawReply {
+    pub status: u8,
+    pub said: String,
+    /// The sense and the data, hex.
+    pub sense: String,
+    pub data: String,
+    pub len: usize,
+}
+
+/// Opcodes a raw pass-through may send (#612): each only reads from the
+/// drive. TEST UNIT READY, REQUEST SENSE, INQUIRY, MODE SENSE (6/10),
+/// RECEIVE DIAGNOSTIC RESULTS (an enclosure's SES pages), READ CAPACITY
+/// (10/16), READ DEFECT DATA (10/12), LOG SENSE, REPORT LUNS, REPORT
+/// SUPPORTED OPERATION CODES and the other MAINTENANCE IN reports.
+pub fn raw_allowed(cdb: &[u8]) -> Result<(), String> {
+    let op = *cdb.first().ok_or("an empty CDB")?;
+    let len_ok = match op {
+        0x00 | 0x03 | 0x12 | 0x1A | 0x1C => cdb.len() == 6,
+        0x25 | 0x37 | 0x4D | 0x5A => cdb.len() == 10,
+        0xA0 | 0xA3 | 0xB7 => cdb.len() == 12,
+        // SERVICE ACTION IN (16): READ CAPACITY (16) only.
+        0x9E => cdb.len() == 16 && cdb[1] & 0x1F == 0x10,
+        _ => return Err(format!("opcode 0x{op:02x} is not one that only reads; a raw command may send 00 03 12 1a 1c 25 37 4d 5a 9e/10 a0 a3 b7")),
+    };
+    if !len_ok {
+        return Err(format!("opcode 0x{op:02x}: a CDB of {} bytes is not its length", cdb.len()));
+    }
+    Ok(())
+}
+
+/// Send one allowed read-only command (#612), `alloc` bytes in at most.
+pub fn raw(t: &dyn Transport, cdb: &[u8], alloc: usize) -> Result<RawReply, String> {
+    raw_allowed(cdb)?;
+    let alloc = alloc.min(64 << 10);
+    let mut buf = vec![0u8; alloc];
+    let dir = if alloc == 0 { Dir::None } else { Dir::In };
+    let r = t.run(cdb, dir, &mut buf, 60).map_err(|e| e.to_string())?;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    Ok(RawReply { status: r.status, said: r.said(), sense: hex(&r.sense), data: hex(&buf[..r.len.min(alloc)]), len: r.len.min(alloc) })
+}
+
+/// A CDB written as hex, spaces allowed.
+pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
+    let h: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if h.len() % 2 != 0 || h.is_empty() {
+        return Err(format!("{s:?}: hex, two digits a byte"));
+    }
+    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| format!("{s:?}: hex, two digits a byte"))).collect()
+}
+
 fn must(r: std::io::Result<Reply>, what: &str) -> Result<(), String> {
     match r {
         Ok(r) if r.good() => Ok(()),
@@ -2449,6 +2501,22 @@ mod tests {
         let v = mode_select_list(&l, 4096);
         assert_eq!((v[4], v[7], v.len()), (1, 16, 24));
         assert_eq!(&v[20..24], &4096u32.to_be_bytes());
+    }
+
+    #[test]
+    fn a_raw_command_only_reads() {
+        assert!(raw_allowed(&parse_hex("12 01 80 00 fc 00").unwrap()).is_ok());
+        assert!(raw_allowed(&parse_hex("1c 01 02 ff ff 00").unwrap()).is_ok(), "an enclosure's SES page 2");
+        assert!(raw_allowed(&parse_hex("9e 10 00 00 00 00 00 00 00 00 00 00 00 20 00 00").unwrap()).is_ok());
+        assert!(raw_allowed(&parse_hex("9e 11 00 00 00 00 00 00 00 00 00 00 00 20 00 00").unwrap()).is_err(), "other SERVICE ACTION IN");
+        assert!(raw_allowed(&parse_hex("2a 00 00 00 00 00 00 00 01 00").unwrap()).is_err(), "WRITE (10)");
+        assert!(raw_allowed(&parse_hex("04 00 00 00 00 00").unwrap()).is_err(), "FORMAT UNIT");
+        assert!(raw_allowed(&parse_hex("48 82 00 00 00 00 00 00 00 00").unwrap()).is_err(), "SANITIZE");
+        assert!(raw_allowed(&parse_hex("12 00 00 00 24").unwrap()).is_err(), "a short CDB");
+        assert!(parse_hex("1").is_err() && parse_hex("zz").is_err());
+        let r = raw(&Fake, &parse_hex("12 00 00 00 24 00").unwrap(), 36).unwrap();
+        assert_eq!((r.status, r.len), (0, 36));
+        assert!(r.data.starts_with("00000000") && r.data.contains(&"HGST".bytes().map(|b| format!("{b:02x}")).collect::<String>()));
     }
 
     #[test]

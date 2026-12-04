@@ -571,6 +571,35 @@ async fn nvme_details(axum::extract::Path(name): axum::extract::Path<String>) ->
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RawScsiRequest {
+    /// The CDB, hex.
+    cdb: String,
+    /// Bytes to take in (at most 64 KiB).
+    #[serde(default)]
+    alloc: usize,
+}
+
+/// `POST /api/v1/storage/hba/{sas}/scsi {cdb, alloc}` (#612; admin only):
+/// one SCSI command that only reads, raw, for a diagnostic the console
+/// asks for. Anything else is refused before it is sent.
+async fn hba_scsi(axum::extract::Path(sas): axum::extract::Path<String>, Json(req): Json<RawScsiRequest>) -> Response {
+    let a = match hba_addr(&sas) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let cdb = match crate::drive::scsi::parse_hex(&req.cdb).and_then(|c| crate::drive::scsi::raw_allowed(&c).map(|_| c)) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    };
+    tracing::info!(drive = %format!("0x{a:016x}"), cdb = %req.cdb, "a raw SCSI command (#612)");
+    match tokio::task::spawn_blocking(move || super::hba::raw(a, cdb, req.alloc)).await {
+        Ok(Ok(r)) => Json(r).into_response(),
+        Ok(Err(e)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 /// `GET /api/v1/storage/enclosures/slots` (#612): every enclosure slot the
 /// kernel's `ses` driver lists, with its status, LEDs and the drive in it.
 async fn enclosure_slots() -> Response {
@@ -998,6 +1027,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/storage/hba/{sas}/details", axum::routing::get(hba_details))
         .route("/api/v1/storage/nvme/{name}/details", axum::routing::get(nvme_details))
         .route("/api/v1/storage/enclosures/slots", axum::routing::get(enclosure_slots))
+        .route("/api/v1/storage/hba/{sas}/scsi", axum::routing::post(hba_scsi))
         .route("/api/v1/storage/enclosures/{id}/slots/{component}/locate", axum::routing::post(enclosure_locate))
         .route("/api/v1/storage/hba/{sas}/action", axum::routing::post(hba_action).with_state(state.clone()))
         .route("/api/v1/storage/hba/{sas}/format", axum::routing::post(hba_format).with_state(state.clone()))

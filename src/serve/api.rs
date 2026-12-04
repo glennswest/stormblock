@@ -508,6 +508,11 @@ fn is_destructive_274(method: &Method, path: &str) -> bool {
     if *method == Method::POST && seg.len() == 7 && seg[3] == "storage" && seg[4] == "hba" && seg[6] == "action" {
         return true;
     }
+    // A raw SCSI command (#612): read-only by its allowlist, still the
+    // admin's.
+    if *method == Method::POST && seg.len() == 7 && seg[3] == "storage" && seg[4] == "hba" && seg[6] == "scsi" {
+        return true;
+    }
     // The write-test matrix (#627): it overwrites two blocks of the drive.
     if *method == Method::POST && seg.len() == 7 && seg[3] == "storage" && seg[4] == "hba" && seg[6] == "write-test" {
         return true;
@@ -2011,6 +2016,7 @@ mod tests {
         assert_eq!(classify(&Method::POST, "/api/v1/storage/hba/0x5000cca26801b649/action", None), Class::Destructive);
         assert_eq!(classify(&Method::GET, "/api/v1/storage/hba/0x5000cca26801b649/details", None), Class::Ordinary);
         assert_eq!(classify(&Method::GET, "/api/v1/storage/nvme/nvme0n1/details", None), Class::Ordinary);
+        assert_eq!(classify(&Method::POST, "/api/v1/storage/hba/0x5000cca26801b649/scsi", None), Class::Destructive);
         assert_eq!(classify(&Method::POST, "/api/v1/storage/enclosures/0x500a098012345678/slots/Slot%2001/locate", None), Class::Ordinary);
         assert_eq!(classify(&Method::POST, "/api/v1/storage/hba/0x5000cca26a819e69/write-test", None), Class::Destructive);
         assert_eq!(classify(&Method::GET, "/api/v1/storage/hba/0x5000cca26a819e69/write-test", None), Class::Ordinary);

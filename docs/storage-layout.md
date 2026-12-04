@@ -599,6 +599,13 @@ ready (#611)`). The API:
   crypto erase by a new media key) with IMMED. Like a format, a sanitize
   needs `confirm` = the SAS address and is refused on a drive in use. Its
   progress is the details' `progress_pct`.
+- `POST /api/v1/storage/hba/{sas}/scsi {"cdb": "12 01 80 00 fc 00", "alloc": 252}`
+  (admin token, #612): one raw SCSI command for a diagnostic. It answers
+  `status`, `said`, and `sense` and `data` as hex. Only commands that read
+  are sent: TEST UNIT READY, REQUEST SENSE, INQUIRY, MODE SENSE, RECEIVE
+  DIAGNOSTIC RESULTS (an enclosure's SES pages), READ CAPACITY 10/16, READ
+  DEFECT DATA, LOG SENSE, REPORT LUNS and the MAINTENANCE IN reports. Any
+  other is refused before it is sent. Data in is at most 64 KiB.
 - `POST /api/v1/storage/hba/{sas}/write-test` (admin token, #627) with
   `confirm` = the SAS address: the write-test matrix at the format the drive
   has. One block at LBA 0 and one at the last LBA are written with

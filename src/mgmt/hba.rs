@@ -597,6 +597,18 @@ pub fn act(sas: u64, a: crate::drive::scsi::Action) -> Result<String, String> {
     r
 }
 
+/// A read-only raw SCSI command to a card's drive (#612).
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub fn raw(sas: u64, cdb: Vec<u8>, alloc: usize) -> Result<crate::drive::scsi::RawReply, String> {
+    crate::drive::scsi::raw_allowed(&cdb)?;
+    crate::drive::mpt::with_drive(std::path::Path::new("/dev"), std::path::Path::new("/sys"), sas, |t| crate::drive::scsi::raw(t, &cdb, alloc))?
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub fn raw(_sas: u64, _cdb: Vec<u8>, _alloc: usize) -> Result<crate::drive::scsi::RawReply, String> {
+    Err("no mpt card here".into())
+}
+
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 pub fn act(_sas: u64, _a: crate::drive::scsi::Action) -> Result<String, String> {
     Err("no mpt card here".into())
