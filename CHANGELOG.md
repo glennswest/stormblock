@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #610: a volume deleted while the system legs' pass runs is dropped from it at debug, never a `WARNING: … 0 extent(s) not mirrored (volume … has been deleted)`. Test: `pair::tests::a_volume_deleted_during_the_pass_is_no_problem`.
 - **fix:** #608: the system legs' check compares only the goldens it mirrors. A sealed volume of the data half (a pvc blank, sparse ext4) or of a parity scheme was never given a second leg there, so every extent it maps was reported `one leg only` (pvetest3 12.86: 20 lines after an install whose legs were whole). Test: `pair::tests::a_sealed_data_volume_is_not_a_system_leg_problem`.
 - **feat:** #673: a content read cache below the clones. One RAM copy of a golden serves every clone's reads.
   - Kept by slab, slot and 64 KiB chunk, for reads of a sealed volume or of an extent shared with another volume. A slot is forgotten when the slab gives it out again and around its volume's in-place write; a generation per slot keeps a read in flight from caching stale bytes.

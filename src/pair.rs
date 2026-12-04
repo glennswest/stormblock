@@ -171,6 +171,12 @@ async fn mirror_up_unlocked(vm: &TrackedMutex<VolumeManager>, role: Option<SlabR
             continue;
         }
         let mut r = h.resync_with(&ResyncOptions::default()).await;
+        // A volume deleted while the pass ran (#610: two minutes after the
+        // list was taken) had nothing left to mirror: not a fault.
+        if r.legs_added + r.legs_rebuilt == 0 && h.refused().is_some_and(|w| w.contains("has been deleted")) {
+            tracing::debug!("legs: {} was deleted during the pass", id.0);
+            continue;
+        }
         report.volumes += 1;
         report.legs_added += r.legs_added + r.legs_rebuilt;
         report.bytes_copied += r.bytes_copied;
@@ -448,6 +454,27 @@ mod tests {
         assert!(r.is_whole(), "{:?}", r.problems);
         assert!(!r.problems.iter().any(|p| p.contains("one leg only")), "{:?}", r.problems);
         assert_eq!(r.sealed_checked, 1, "the system golden is compared, the data blank is not: {r:?}");
+    }
+
+    /// #610: a volume deleted while the pass runs is not a problem of it.
+    #[tokio::test]
+    async fn a_volume_deleted_during_the_pass_is_no_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = 64 * 1024;
+        let mut mgr = VolumeManager::new(slot);
+        for n in ["a", "b"] {
+            let p = dir.path().join(format!("leg-{n}.raw")).display().to_string();
+            let dev = crate::drive::filedev::FileDevice::open_with_capacity(&p, 16 * 1024 * 1024).await.unwrap();
+            mgr.add_slab(Slab::format(Arc::new(dev), slot, StorageTier::Hot).await.unwrap()).await;
+        }
+        let gone = mgr.create_volume_with("gone", 4 * slot, crate::volume::CreateOptions::default()).await.unwrap();
+        mgr.get_volume(&gone).unwrap().write(0, &vec![0x33u8; slot as usize]).await.unwrap();
+        // As the delete does to a handle the pass already holds.
+        mgr.get_volume_handle(&gone).unwrap().refuse(format!("volume {} has been deleted", gone.0));
+        let vm = TrackedMutex::new(mgr);
+        let r = legs_up_unlocked(&vm, 2).await;
+        assert!(!r.problems.iter().any(|p| p.contains("has been deleted")), "{:?}", r.problems);
+        assert_eq!(r.volumes, 0, "{r:?}");
     }
 
     /// Three System slabs and a sealed golden of 16 extents, each extent's
