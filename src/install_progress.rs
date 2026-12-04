@@ -593,7 +593,7 @@ pub fn node_health_blocking() -> Value {
     let _ = sock.take(1 << 20).read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
     let Some((head, body)) = text.split_once("\r\n\r\n") else { return Value::Null };
-    if !head.lines().next().is_some_and(|l| l.split_whitespace().nth(1) == Some("200")) {
+    if head.lines().next().is_none_or(|l| l.split_whitespace().nth(1) != Some("200")) {
         return Value::Null;
     }
     serde_json::from_str::<Value>(body).map(|a| health_of(&a)).unwrap_or(Value::Null)
