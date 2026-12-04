@@ -62,6 +62,10 @@ pub struct Pass {
     pub bytes: u64,
     pub secs: f64,
     pub mb_s: Option<f64>,
+    /// The sg pass read the chunk in commands of this many bytes (#746): the
+    /// queue's transfer limit, or what SG_IO took after refusing more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -188,22 +192,78 @@ impl Aligned {
     }
 }
 
+/// Below this, an EINVAL from SG_IO is not a length the path refuses.
+pub const SG_MIN_COMMAND: u64 = 64 << 10;
+
 /// READ(16) with RDPROTECT 0 through a transport.
+///
+/// A read longer than the path takes is split (#746): QEMU's virtio-scsi
+/// sda refused 1 MiB and 4 MiB in SG_IO itself (EINVAL, no sense) while the
+/// block device read them, the kernel splitting there what sg does not.
+/// `max_bytes` is the queue's limit when it is known; an EINVAL on a longer
+/// command halves it, down to [`SG_MIN_COMMAND`], and the size that worked
+/// is kept in `command_bytes`.
 pub struct SgReader<'a> {
     pub t: &'a dyn Transport,
     pub block_size: u32,
+    /// The longest command to send; 0: no limit known.
+    pub max_bytes: u64,
+    /// The longest command sent when it was shorter than a read asked.
+    pub command_bytes: Option<u64>,
+}
+
+impl<'a> SgReader<'a> {
+    pub fn new(t: &'a dyn Transport, block_size: u32, max_bytes: u64) -> SgReader<'a> {
+        SgReader { t, block_size, max_bytes, command_bytes: None }
+    }
 }
 
 impl Reader for SgReader<'_> {
     fn read_at(&mut self, buf: &mut [u8], off: u64) -> Result<(), String> {
         let bs = self.block_size.max(1) as u64;
-        let cdb = scsi::cdb::read16(off / bs, (buf.len() as u64 / bs) as u32);
-        match self.t.run(&cdb, scsi::Dir::In, buf, 60) {
-            Ok(r) if r.good() => Ok(()),
-            Ok(r) => Err(format!("READ(16): {}", r.said())),
-            Err(e) => Err(format!("READ(16): {e}")),
+        let mut done = 0usize;
+        while done < buf.len() {
+            let want = (buf.len() - done) as u64;
+            let len = if self.max_bytes >= bs { want.min(self.max_bytes / bs * bs) } else { want };
+            let piece = &mut buf[done..done + len as usize];
+            let cdb = scsi::cdb::read16((off + done as u64) / bs, (len / bs) as u32);
+            match self.t.run(&cdb, scsi::Dir::In, piece, 60) {
+                Ok(r) if r.good() => {}
+                Ok(r) => return Err(format!("READ(16): {}", r.said())),
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) && len > SG_MIN_COMMAND.max(bs) => {
+                    // SG_IO refused the length, not the drive: try half.
+                    self.max_bytes = (len / 2 / bs * bs).max(SG_MIN_COMMAND.max(bs));
+                    continue;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    return Err(format!(
+                        "READ(16) of {len} bytes: {e}: SG_IO refuses it on this path{}",
+                        if self.max_bytes > 0 { format!(" (limit {} bytes)", self.max_bytes) } else { String::new() }
+                    ))
+                }
+                Err(e) => return Err(format!("READ(16): {e}")),
+            }
+            if len < want || self.command_bytes.is_some() {
+                self.command_bytes = Some(self.command_bytes.unwrap_or(0).max(len));
+            }
+            done += len as usize;
         }
+        Ok(())
     }
+}
+
+/// The longest transfer the block queue behind `block` takes, bytes: the
+/// smaller of `max_sectors_kb` and `max_hw_sectors_kb` (#746). 0: unknown.
+pub fn queue_limit(block: Option<&std::path::Path>) -> u64 {
+    let Some(name) = block.and_then(|b| b.file_name()).map(|n| n.to_string_lossy().into_owned()) else { return 0 };
+    let q = std::path::Path::new("/sys/block").join(&name).join("queue");
+    ["max_sectors_kb", "max_hw_sectors_kb"]
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(q.join(f)).ok()?.trim().parse::<u64>().ok())
+        .filter(|k| *k > 0)
+        .min()
+        .map(|k| k << 10)
+        .unwrap_or(0)
 }
 
 /// The kernel's block device, O_DIRECT.
@@ -252,6 +312,7 @@ pub fn seq_pass(r: &mut dyn Reader, path: &str, off: u64, bytes: u64, chunk: u64
         bytes: done,
         secs,
         mb_s: (done > 0 && secs > 0.0).then(|| done as f64 / secs / 1e6),
+        command_bytes: None,
         error,
     }
 }
@@ -491,6 +552,7 @@ pub fn run(t: &dyn Transport, block: Option<&std::path::Path>, o: &Opts) -> Read
     rt.offset_bytes = ((capb / 100 * o.offset_pct.min(90) as u64).min(room) / mib) * mib;
     #[cfg(target_os = "linux")]
     let mut blk = block.map(BlockReader::open);
+    let mut limit = queue_limit(block);
     for chunk in CHUNKS {
         #[cfg(target_os = "linux")]
         match blk.as_mut() {
@@ -498,15 +560,21 @@ pub fn run(t: &dyn Transport, block: Option<&std::path::Path>, o: &Opts) -> Read
             Some(Err(x)) => e.push(format!("{}: O_DIRECT open: {x}", rt.block.as_deref().unwrap_or("?"))),
             None => {}
         }
-        let mut sg = SgReader { t, block_size: bs as u32 };
-        rt.passes.push(seq_pass(&mut sg, "sg", rt.offset_bytes, o.bytes, chunk, o.max_pass_secs));
+        let mut sg = SgReader::new(t, bs as u32, limit);
+        let mut pass = seq_pass(&mut sg, "sg", rt.offset_bytes, o.bytes, chunk, o.max_pass_secs);
+        pass.command_bytes = sg.command_bytes;
+        // What SG_IO refused at its smallest is the path's, not the drive's.
+        if sg.max_bytes > 0 && sg.max_bytes < limit.max(chunk) {
+            limit = sg.max_bytes;
+        }
+        rt.passes.push(pass);
     }
     #[cfg(target_os = "linux")]
     if let Some(Ok(b)) = blk.as_mut() {
         rt.random.push(random_pass(b, "block", capb.saturating_sub(8 * mib), 4096u64.max(bs), o.random_secs));
     }
     if rt.random.is_empty() {
-        let mut sg = SgReader { t, block_size: bs as u32 };
+        let mut sg = SgReader::new(t, bs as u32, limit);
         rt.random.push(random_pass(&mut sg, "sg", capb.saturating_sub(8 * mib), 4096u64.max(bs), o.random_secs));
     }
     rt.best_mb_s = rt.passes.iter().filter_map(|p| p.mb_s).reduce(f64::max);
@@ -568,6 +636,15 @@ pub fn lines(r: &ReadTest) -> Vec<String> {
     for path in ["block", "sg"] {
         if r.passes.iter().any(|x| x.path == path) {
             let how = if path == "block" { "the block device, O_DIRECT (the kernel's DIF path)" } else { "sg READ(16) RDPROTECT 0 (the drive checks its own PI)" };
+            let split = r
+                .passes
+                .iter()
+                .filter(|x| x.path == path)
+                .filter_map(|x| x.command_bytes)
+                .min()
+                .map(|b| format!(", in {} KiB commands (the path's transfer limit)", b >> 10))
+                .unwrap_or_default();
+            let how = format!("{how}{split}");
             v.push(format!("{who}: sequential at {} GiB: 1 MiB {}, 4 MiB {} through {how}", r.offset_bytes >> 30, rate(p(path, 1 << 20)), rate(p(path, 4 << 20))));
         }
     }
@@ -598,6 +675,67 @@ pub fn lines(r: &ReadTest) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path that refuses SG_IO longer than `limit` with EINVAL (#746:
+    /// QEMU's virtio-scsi sda), and fills what it reads with the LBA.
+    struct Limited {
+        limit: usize,
+        cmds: std::cell::RefCell<Vec<usize>>,
+    }
+    impl Transport for Limited {
+        fn run(&self, cdb: &[u8], _: scsi::Dir, data: &mut [u8], _: u32) -> std::io::Result<scsi::Reply> {
+            if data.len() > self.limit {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            self.cmds.borrow_mut().push(data.len());
+            let lba = u64::from_be_bytes(cdb[2..10].try_into().unwrap());
+            for (i, b) in data.chunks_mut(512).enumerate() {
+                b[..8].copy_from_slice(&(lba + i as u64).to_le_bytes());
+            }
+            Ok(scsi::Reply { status: 0, sense: vec![], len: data.len(), transport: None })
+        }
+        fn name(&self) -> String {
+            "sg9".into()
+        }
+    }
+
+    #[test]
+    fn an_sg_read_longer_than_the_path_takes_is_split_and_said() {
+        let t = Limited { limit: 256 << 10, cmds: Default::default() };
+        // No limit known: the EINVAL halves the command until it is taken.
+        let mut sg = SgReader::new(&t, 512, 0);
+        let mut a = Aligned::new(4 << 20);
+        sg.read_at(a.buf(), 1 << 20).unwrap();
+        assert_eq!(sg.command_bytes, Some(256 << 10));
+        assert!(t.cmds.borrow().iter().all(|n| *n == 256 << 10));
+        assert_eq!(t.cmds.borrow().len(), 16);
+        // Every block where it belongs.
+        let b = a.buf();
+        for (i, blk) in b.chunks(512).enumerate() {
+            assert_eq!(u64::from_le_bytes(blk[..8].try_into().unwrap()), 2048 + i as u64);
+        }
+        // A limit known up front: no refusal at all.
+        let t2 = Limited { limit: 128 << 10, cmds: Default::default() };
+        let mut sg = SgReader::new(&t2, 4096, 128 << 10);
+        sg.read_at(Aligned::new(1 << 20).buf(), 0).unwrap();
+        assert_eq!(t2.cmds.borrow().len(), 8);
+        // A chunk within the limit: one command, nothing said.
+        let mut sg = SgReader::new(&t2, 512, 128 << 10);
+        sg.read_at(Aligned::new(64 << 10).buf(), 0).unwrap();
+        assert_eq!(sg.command_bytes, None);
+        // A path that refuses even the smallest: said with the length.
+        let t3 = Limited { limit: 4096, cmds: Default::default() };
+        let e = SgReader::new(&t3, 512, 0).read_at(Aligned::new(1 << 20).buf(), 0).unwrap_err();
+        assert!(e.contains("READ(16) of 65536 bytes") && e.contains("SG_IO refuses"), "{e}");
+        // The pass and its line.
+        let mut sg = SgReader::new(&t, 512, 0);
+        let mut p = seq_pass(&mut sg, "sg", 0, 8 << 20, 1 << 20, 60);
+        p.command_bytes = sg.command_bytes;
+        assert!(p.error.is_none() && p.mb_s.is_some());
+        let r = ReadTest { passes: vec![p], class: "?rpm 0TB".into(), level: "unknown".into(), ..Default::default() };
+        let l = lines(&r);
+        assert!(l[0].contains("through sg READ(16) RDPROTECT 0 (the drive checks its own PI), in 256 KiB commands"), "{}", l[0]);
+    }
 
     /// A drive in memory: reads cost nothing, a read past the end fails.
     struct Mem(u64, u64);

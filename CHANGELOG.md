@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #746: the read test's sg leg on QEMU's sda.
+  - On 14.03 pvetest3, SG_IO itself refused 1 MiB and 4 MiB reads with EINVAL and no sense data, and the leg reported them as `failed`.
+  - The leg now splits a read to the queue's transfer limit: the smaller of `max_sectors_kb` and `max_hw_sectors_kb`. If that's not known, it halves the command on an EINVAL, down to 64 KiB.
+  - The line says `in N KiB commands (the path's transfer limit)`. A path that refuses even 64 KiB says the length and that SG_IO refuses it.
+  - Test: `drive::read_test::tests::an_sg_read_longer_than_the_path_takes_is_split_and_said`.
 - **fix:** #769: a GPT read gives its real fault.
   - A file is tried as 512-byte LBAs first. A 4K table that failed to read answered the 512 attempt's "no usable GPT", which hid what was wrong with it. Now, if a size found a header's signature, that size's error is the answer (a CRC, a geometry, a short read).
   - `image inspect` on a file with no table says where it looked: LBA 1 and the last LBA, in 512 and 4096. It gives the file's size, whether that's a whole number of 4K LBAs, and whether the file is a qcow2, VMDK, OVA or VHD rather than a raw disk.

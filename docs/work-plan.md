@@ -299,7 +299,9 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
   - The fix: the error of a size whose signature was found wins, and inspect explains a file with no table (sizes tried, size, the file's format).
   - StormKernel's image (6cb65d2559) can't be re-read from here. Its next inspect will name the real fault, if any.
 
-Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769). The test round waits on pvetest1/3 (stormcentral#2066).
+- **#746:** sg reads split to the queue's limit, or halved on EINVAL, and the line says so.
+
+Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746). The test round waits on pvetest1/3 (stormcentral#2066).
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 
