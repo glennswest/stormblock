@@ -337,6 +337,33 @@ Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746
 - Held: #703 (fio.ext4.rs#31). #697 is answered with a census method for stormcos_qa.
 - Lesson: a root `[patch]` does not reach a consumer that builds this crate as a dependency (stormblock-test). A pin that needs one ships only once the other crate moves.
 
+## Batch 2026-12-04 (later): #599, #673, #608, #610, #596, #657, #644, #651, #632, #724, #582, #579, #665
+
+Done (code, tests, docs and changelog):
+- **#599:** a hot-plugged candidate is joined to the node's layout (`POST /api/v1/storage/candidates/{name}/join`, `GET /api/v1/storage/joins`, `[storage] hotplug`/`join_left_out`). Steps: check, format, find, lay, spare, leg.
+  - Proof needed: a join on a test machine. stormraid#123 asks stormraid to confirm that a partition host spare takes a missing member.
+- **#673:** the content read cache (`volume::read_cache`), holding goldens' and shared extents. Hit ratio is in health and `/metrics`.
+  - Proof needed: server8/forge1 hit ratio.
+- **#579:** a miss reads ahead to its slot's end. Proof needed: stormvm's boot run on the Dell (grub's 5.35 s).
+- **#608, #610:** the legs pass compares only the goldens it mirrors; a volume deleted during the pass is no warning.
+- **#596:** a path per node address; `[storage] path_bind = "address"`. Proof needed: forge1's two addresses (flowsdn#408).
+- **#657:** `POST /api/v1/arrays/{id}/members/{slot}/readd` re-adds a returning member from the bitmap while the set runs. A kept on-disk bitmap is now loaded at assembly.
+  - Proof needed: stormstorage#113's power-off test calling readd.
+- **#644:** `storm_drive_link_max_rate_mbps`, `storm_drive_link_policy_rate_mbps`; a NaN gauge is withdrawn. Proof needed: forge1's `/metrics` (bay 3 pinned).
+- **#651:** `owner.container`, carried in the format-2 header's extension (`C`); the bincode owner is unchanged.
+- **#632:** the install record's `health` and the boot screen read stormipmi's strip on the node. Proof needed: forge1's next install page.
+- **#724:** docs (storminstall#53 filed). Closed.
+- **#582:** a slow slab sync says where its time went. Next: the X9's line decides FUA entry writes.
+- **#665:** a golden whose first blocks lack its recorded filesystem is marked and refused to clones (`broken_goldens` in health). Re-fetching it is not done yet.
+
+Closed as already fixed: #604 (#605), #613 (#628), #615 (verified on 12.96), #594 (#663).
+
+Not done:
+- #645: the memory edit was refused here, and it is "propose only": the owner's.
+- #741: gated on every node running step 1.
+
+Check: 9b6b98b4 failed one test, the read cache's budget rounding (1788/1789), fixed in 26c57def. The stale re-runs were cancelled. One check for the batch at the head is pending.
+
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 
 C2NR0Q2 (stormcos#1711 step 3): the word was put in forge's boothost install-config and the node got a BMC reboot. It booted its own disk, so forge's claim was never staged. The node's own install-config needs a shell. Nothing said whether boot-local saw a word.
