@@ -91,6 +91,15 @@ pub fn ublk_status(stuck: &[crate::drive::ublk::Stuck]) -> Option<&'static str> 
     stuck.iter().any(|s| s.secs >= UBLK_HUNG_AFTER.as_secs_f64()).then_some("degraded")
 }
 
+/// Health's word for the engine's own drives (#762): `degraded` once a
+/// drive has left a request unanswered for [`UBLK_HUNG_AFTER`]. forge1 14.11:
+/// the node-data set (`/dev/ublkb65535`, stormraid's) stopped answering in
+/// the install's handover, and the engine said so only as lock dumps while
+/// every call waited 30 s for 13 minutes.
+pub fn drive_status(waits: &[crate::drive::direct::DriveWait]) -> Option<&'static str> {
+    waits.iter().any(|w| w.oldest_secs >= UBLK_HUNG_AFTER.as_secs_f64()).then_some("degraded")
+}
+
 /// How many requests are hung, and the oldest's age in seconds (#764).
 pub fn ublk_hung(stuck: &[crate::drive::ublk::Stuck]) -> Option<serde_json::Value> {
     let hung: Vec<&crate::drive::ublk::Stuck> = stuck.iter().filter(|s| s.secs >= UBLK_HUNG_AFTER.as_secs_f64()).collect();
@@ -222,6 +231,13 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         /// while there is one. Left out when there is none.
         #[serde(skip_serializing_if = "Option::is_none")]
         ublk_hung: Option<serde_json::Value>,
+        /// The engine's own drives with a request unanswered for 30 s or
+        /// more (#762): `device`, `unanswered`, `oldest_secs`, the oldest
+        /// first. A drive is a slab's device, the node-data set's ublk device
+        /// included. `status` is `degraded` while one is past
+        /// [`UBLK_HUNG_AFTER`]. Left out when there is none.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        drives_unanswered: Vec<crate::drive::direct::DriveWait>,
         /// The live list of revoked client certificates (#773): `listed`,
         /// `known` (read within 90 s: a credential certificate is refused
         /// while it is not), `error`.
@@ -339,11 +355,13 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
     let mounts_failed = boot_mounts.as_ref().is_some_and(|m| !m.failed.is_empty());
     let ublk_stuck = crate::drive::ublk::stuck(UBLK_STUCK_AFTER);
     let hung_status = ublk_status(&ublk_stuck);
+    let drives_unanswered = crate::drive::direct::waiting(UBLK_STUCK_AFTER);
+    let drive_hung = drive_status(&drives_unanswered);
     Json(Health {
         status: if mounts_failed {
             "failed"
         } else {
-            lost_status.or(hung_status).unwrap_or(if durability.is_some() { "degraded" } else { "ok" })
+            lost_status.or(hung_status).or(drive_hung).unwrap_or(if durability.is_some() { "degraded" } else { "ok" })
         },
         durability,
         digests,
@@ -367,6 +385,7 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         formats: super::format_job::summary(),
         metadata,
         ublk_hung: ublk_hung(&ublk_stuck),
+        drives_unanswered,
         revoked_clients: {
             let (listed, known, error) = state.revoked_clients.status(std::time::Instant::now());
             serde_json::json!({"listed": listed, "known": known, "error": error})
@@ -1177,5 +1196,18 @@ mod ublk_hung_tests {
         assert_eq!(h["requests"], 3);
         assert_eq!(h["oldest_seconds"], 1470.0);
         assert_eq!(h["devices"], serde_json::json!(["/dev/ublkb24", "/dev/ublkb94"]));
+    }
+
+    /// #762: a drive of the engine's own that leaves a request unanswered
+    /// for 120 s (forge1's node-data set in an install's handover) degrades
+    /// health, and health names it; a slow one alone changes nothing.
+    #[test]
+    fn a_drive_that_stops_answering_degrades_health() {
+        let w = |d: &str, secs: f64| crate::drive::direct::DriveWait { device: d.into(), unanswered: 3, oldest_secs: secs };
+        assert_eq!(drive_status(&[]), None);
+        assert_eq!(drive_status(&[w("/dev/sda", 45.0)]), None, "slow is not hung");
+        assert_eq!(drive_status(&[w("/dev/sda", 45.0), w("/dev/ublkb65535", 121.0)]), Some("degraded"));
+        let v = serde_json::to_value(w("/dev/ublkb65535", 130.0)).unwrap();
+        assert_eq!(v, serde_json::json!({"device": "/dev/ublkb65535", "unanswered": 3, "oldest_secs": 130.0}));
     }
 }

@@ -5,6 +5,12 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #762: a drive of the engine's own that stops answering is said and degrades health.
+  - Health's `drives_unanswered` names each drive with a request unanswered for 30 s or more (`device`, `unanswered`, `oldest_secs`). `status` is `degraded` once one passes 120 s.
+  - The watchdog logs `drive: HUNG: … answer nothing for 120s or more: /dev/ublkb65535 N unanswered, the oldest Ns (served by process P)`.
+  - `/metrics` gets `storm_drive_requests_unanswered` and `storm_drive_oldest_unanswered_seconds`.
+  - The case: forge1 14.11's install (forge1-1795794890). The node-data set (stormraid's ublk device) stopped answering in the handover, and every call waited 30 s for 13 minutes. Health stayed `ok`, and the engine said it only in lock dumps. The lock part is #761's fix (76f3c51e); the set's hang is stormraid#122.
+  - Test: `mgmt::api::ublk_hung_tests::a_drive_that_stops_answering_degrades_health`.
 - **fix:** #624: the install-config reader takes quoted scalars as YAML does.
   - In single quotes, `''` is one apostrophe. Before, it ended the value: forge1 12.87's `storage.wipe.why` note read as "unexpected ''s formats completed…", and the install refused every drive and went FATAL diskless.
   - In double quotes, the backslash escapes are read, and `\"` no longer ends the value, so a `#` inside is no comment.

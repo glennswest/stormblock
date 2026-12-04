@@ -98,7 +98,7 @@ impl Waiting {
 }
 
 /// A drive whose ring has a request unanswered for `after` or more.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DriveWait {
     pub device: String,
     pub unanswered: usize,

@@ -538,6 +538,21 @@ pub fn threads_view(stacks: bool) -> String {
 /// The threads in uninterruptible sleep (`D`) and their kernel stacks (#752):
 /// what an I/O under a stuck lock waits on in the kernel. At most `max`
 /// threads, 16 lines of stack each; empty when none is in `D`.
+/// Who serves a drive that is a ublk device (#762): ` (served by process
+/// N)`, or nothing. The node-data set's is stormraid's.
+pub fn served_by(device: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(id) = device.strip_prefix("/dev/ublkb").and_then(|n| n.parse::<u32>().ok()) {
+        return match crate::drive::ublk::server_pid(id) {
+            Ok(Some(pid)) if pid > 0 => format!(" (served by process {pid})"),
+            Ok(Some(_)) => " (no process serves it)".into(),
+            _ => String::new(),
+        };
+    }
+    let _ = device;
+    String::new()
+}
+
 pub fn blocked_threads(max: usize) -> String {
     let Ok(dir) = std::fs::read_dir("/proc/self/task") else { return String::new() };
     let read = |tid: &str, f: &str| std::fs::read_to_string(format!("/proc/self/task/{tid}/{f}")).unwrap_or_default();
@@ -655,6 +670,7 @@ pub fn start(_state: Arc<AppState>) {
     let spawned = std::thread::Builder::new().name("api-watchdog".into()).spawn(move || {
         let mut starved_since: Option<Instant> = None;
         let mut last_ublk: Option<Instant> = None;
+        let mut last_drive: Option<Instant> = None;
         let mut said_stuck: std::collections::HashSet<u64> = Default::default();
         loop {
             std::thread::sleep(Duration::from_secs(2));
@@ -712,6 +728,28 @@ pub fn start(_state: Arc<AppState>) {
                 } else {
                     tracing::warn!("{line}");
                 }
+            }
+            // A drive of the engine's own that stopped answering (#762): the
+            // node-data set's ublk device in an install's handover on forge1
+            // 14.11. Said as an ERROR once past the hung bound, with who
+            // serves it when it is a ublk device, and health is degraded.
+            let drives = crate::drive::direct::waiting(crate::mgmt::api::UBLK_STUCK_AFTER);
+            metrics::gauge!("storm_drive_requests_unanswered").set(drives.iter().map(|d| d.unanswered).sum::<usize>() as f64);
+            metrics::gauge!("storm_drive_oldest_unanswered_seconds").set(drives.first().map(|d| d.oldest_secs).unwrap_or(0.0));
+            let drives_hung: Vec<&crate::drive::direct::DriveWait> =
+                drives.iter().filter(|d| d.oldest_secs >= crate::mgmt::api::UBLK_HUNG_AFTER.as_secs_f64()).collect();
+            if !drives_hung.is_empty() && last_drive.map(|t| t.elapsed() >= REPORT_AGAIN).unwrap_or(true) {
+                last_drive = Some(Instant::now());
+                let list: Vec<String> = drives_hung
+                    .iter()
+                    .map(|d| format!("{} {} unanswered, the oldest {:.0}s{}", d.device, d.unanswered, d.oldest_secs, served_by(&d.device)))
+                    .collect();
+                tracing::error!(
+                    "drive: HUNG: {} of this engine's drive(s) answer nothing for {}s or more: {}; health is degraded (#762)",
+                    drives_hung.len(),
+                    crate::mgmt::api::UBLK_HUNG_AFTER.as_secs(),
+                    list.join("; ")
+                );
             }
             let beat_age = since_start_ms().saturating_sub(HEARTBEAT.load(Ordering::Relaxed));
             let starved = beat_age > 5_000;

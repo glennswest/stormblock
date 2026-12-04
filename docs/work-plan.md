@@ -289,7 +289,9 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 - **Gate failures #751, #765, #774, #779, #785, #790:** all stormupdate#87, not the image. They close when a release carries golden-stormupdate-3860a52594e1.
 - **#700:** fixed in v24.42.0; it waits on forge1's next install (forge1 is off, stormcentral#2047).
 
-Check: one check.sh for the batch (#791's edea44a2 plus #624). The test round waits on pvetest1/3 (stormcentral#2066).
+- **#762: the cause is read from stormcentral's saved console** (`/var/lib/stormcentral/bootlog/forge1-1795794890`). At 16:00:25, 20 s after the adopt, `DELETE 520f05d9` held the extent map, the registry and the manager for over 60 s. The engine's io-wq thread was in D in `blkdev_fsync` on the node-data set, `/dev/ublkb65535`, and stormraid's handover of the set had stuck (stormraid#122). That is the same event as #761, whose fix (76f3c51e) runs a delete's table writes with no lock held. New here: health's `drives_unanswered`, `degraded` past 120 s, and a `drive: HUNG` ERROR naming who serves the drive. A handover whose backing set stops answering is now said within 2 minutes, not left as a hang.
+
+Check: one check.sh for the batch (#791's edea44a2, #624, #762). The test round waits on pvetest1/3 (stormcentral#2066).
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 

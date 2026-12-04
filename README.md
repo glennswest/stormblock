@@ -833,6 +833,13 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   `degraded`. The watchdog's line is then an ERROR with the kernel's
   blocked threads. `/metrics` has `storm_ublk_requests_unanswered`,
   `storm_ublk_requests_hung` and `storm_ublk_oldest_unanswered_seconds`.
+  And `"drives_unanswered"` (#762): the other direction, the engine's own
+  drives (a slab's device, the node-data set's ublk device included) with a
+  request unanswered for 30 s or more, oldest first: `device`, `unanswered`,
+  `oldest_secs`. Past 120 s `status` is `degraded`, and the watchdog logs
+  `drive: HUNG: …`, naming the process that serves a ublk drive. `/metrics`
+  has `storm_drive_requests_unanswered` and
+  `storm_drive_oldest_unanswered_seconds`.
   And `"ublk_lost"` (#299): every ublk device this engine served that
   another process stopped or deleted (any process with CAP_SYS_ADMIN and
   `/dev/ublk-control` can; a privileged test pod did it to pvetest1's root),
