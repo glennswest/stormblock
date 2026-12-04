@@ -37,8 +37,11 @@ on :9090, so the two never disagree. It redraws every second.
 - **Steps:** inventory, formats, layout, data set, system legs, hand-over,
   laid, own disk, as pills: done (blue, with when), running (amber, with how
   long so far), pending. An ordinary boot shows only the steps it has.
-- **Health:** inlet, exhaust, fans, power from the record's `health`
-  (stormipmi#111); until then they read `—`.
+- **Health (#632):** inlet, exhaust, hottest CPU, fans (min–max RPM) and
+  power from stormipmi's strip on the node (`127.0.0.1:9097`, asked every
+  10 s). A reading at or past its upper critical is red, and so is the first
+  alert. With no IPMI device, stormipmi's error is shown; with nothing
+  answering, `SENSORS NOT READ`.
 - **The end:** a failed install turns the frames red and replaces steps and
   health with a red panel quoting the FATAL/STOP words. A finished one (laid,
   then booted) shows a blue panel with the node's name, address and the
@@ -135,5 +138,3 @@ read back must show the READY panel.
 ## Not yet
 - A GPU driver that replaces simpledrm after switch_root (mgag200 on an
   iDRAC) takes the display from it.
-- The stormbootx panel's look (its own issue), and the health values
-  (stormipmi#111).

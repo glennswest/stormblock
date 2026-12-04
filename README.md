@@ -1181,9 +1181,10 @@ holds is `409`, never handed back.
 refused, and logged with its node. `/metrics` counts them:
 `storm_backup_credential_requests_total{node, result="allowed|refused"}`.
 
-stormcentral (test machines) and storminstall (sites) put the minted bearer
-into install-config `backupStores`, and the kubelet presents it to the store
-(stormcos INSTALL-CONFIG.md).
+stormcentral puts the minted bearer into a test machine's install-config
+`backupStores`, and the kubelet presents it to the store (stormcos
+INSTALL-CONFIG.md). storminstall does not write one yet, so a site it
+installs gets no store credential (storminstall#53).
 
 ## stormdist: goldens out on an ISO, and back in (#442)
 
