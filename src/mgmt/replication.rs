@@ -239,7 +239,10 @@ fn save(state: &AppState) {
     let body = with(state, |m| serde_json::to_vec_pretty(m).unwrap_or_default());
     let p = std::path::Path::new(&d).join(FILE);
     let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &p)).is_err() {
+    // Off the runtime's worker (#776, #764): on a node this file is on a
+    // volume this engine serves, and it was written after every volume.
+    let wrote = crate::mgmt::kubeauth::off_worker(|| std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &p)));
+    if wrote.is_err() {
         tracing::warn!("replication: {} not written", p.display());
     }
 }
@@ -613,7 +616,76 @@ pub struct Copied {
     pub shared: u64,
     /// The copy's content as read back here, and whether it is the peer's.
     pub sha: Sha,
+    /// Where its time went (#776).
+    pub times: Times,
 }
+
+/// Where one copy's time went, in seconds (#776): what forge1's 13-day copy
+/// could not say. `read` and `write` are wall time spent waiting on the peer's
+/// next range and on writing it here; reads run ahead of the writes, so the
+/// two add up to the copy's wall time, not more.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Times {
+    /// The peer's extent list (`GET …/legs`).
+    pub legs: f64,
+    /// The volume made here (and its record written, no lock held).
+    pub create: f64,
+    /// Connected and attached over NVMe/TCP (an export on the peer).
+    pub attach: f64,
+    pub read: f64,
+    pub write: f64,
+    /// Zeroed extents, the flush and the namespace's settle.
+    pub flush: f64,
+    /// Read back here for its sha256 (#656).
+    pub readback: f64,
+    /// Sealed (its slots checked, its record written).
+    pub seal: f64,
+    /// The peer's export let go.
+    pub release: f64,
+}
+
+impl Times {
+    pub fn total(&self) -> f64 {
+        self.legs + self.create + self.attach + self.read + self.write + self.flush + self.readback + self.seal + self.release
+    }
+
+    /// Each step, named: the per-volume line, the pass's sums and `/metrics`.
+    pub fn steps(&self) -> [(&'static str, f64); 9] {
+        [
+            ("legs", self.legs),
+            ("create", self.create),
+            ("attach", self.attach),
+            ("read", self.read),
+            ("write", self.write),
+            ("flush", self.flush),
+            ("readback", self.readback),
+            ("seal", self.seal),
+            ("release", self.release),
+        ]
+    }
+
+    fn add(&mut self, o: &Times) {
+        self.legs += o.legs;
+        self.create += o.create;
+        self.attach += o.attach;
+        self.read += o.read;
+        self.write += o.write;
+        self.flush += o.flush;
+        self.readback += o.readback;
+        self.seal += o.seal;
+        self.release += o.release;
+    }
+
+    /// `create 0.1s, attach 0.4s, …`, the steps that took time.
+    pub fn line(&self) -> String {
+        self.steps().iter().filter(|(_, t)| *t >= 0.05).map(|(n, t)| format!("{n} {t:.1}s")).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// Ranges read ahead of the one being written (#776). The copy read a range,
+/// wrote it, then read the next: each range paid the network's round trip
+/// and the write in turn. 4 × 8 MiB in memory at most.
+const READ_AHEAD: usize = 4;
 
 /// The copy's sha256 (`sb-seal-1`) read back here, beside the peer's (#656;
 /// owner, 2026-11-18: "each has a sha, we can verify by sha"). `verified`
@@ -649,13 +721,17 @@ pub async fn copy_one(
     hooks: &Hooks<'_>,
 ) -> Result<Copied, String> {
     let peer_id: uuid::Uuid = v.id.parse().map_err(|_| format!("{base} names volume {:?}, not a uuid", v.id))?;
+    let mut times = Times::default();
+    let t = std::time::Instant::now();
     let mine = legs(c, base, &v.id).await?;
+    times.legs = t.elapsed().as_secs_f64();
     let (copy, zero) = plan(&mine, parent_here.as_ref().map(|p| &p.1));
     let shared = (mine.at.len() as u64).saturating_sub(copy.len() as u64);
     let to_read: u64 = ranges(&copy, mine.extent_bytes, v.size, MAX_RANGE).iter().map(|(a, b)| b - a).sum();
     (hooks.planned)(to_read, copy.len() as u64, shared, zero.len() as u64);
     // Connected before anything is made here: a peer that will not serve it
     // leaves nothing behind.
+    let t = std::time::Instant::now();
     let (src, att) = if copy.is_empty() {
         (None, None)
     } else {
@@ -664,13 +740,16 @@ pub async fn copy_one(
             .map_err(|e| format!("attaching it over NVMe/TCP: {}", e.message))?;
         (Some(d), Some(a))
     };
-    let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &mine, &copy, &zero, pace, hooks).await;
+    times.attach = t.elapsed().as_secs_f64();
+    let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &mine, &copy, &zero, pace, hooks, &mut times).await;
     drop(src);
+    let t = std::time::Instant::now();
     if let Some(a) = att {
         crate::mgmt::peers::release(state, &a.peer, a.volume, &a.host_nqn, &a.holder).await;
     }
+    times.release = t.elapsed().as_secs_f64();
     let (id, bytes, sha) = r?;
-    Ok(Copied { id, bytes, extents: mine, copied: copy.len() as u64, zeroed: zero.len() as u64, shared, sha })
+    Ok(Copied { id, bytes, extents: mine, copied: copy.len() as u64, zeroed: zero.len() as u64, shared, sha, times })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,12 +763,17 @@ async fn copy_into(
     zero: &[u64],
     pace: &mut Pace,
     hooks: &Hooks<'_>,
+    times: &mut Times,
 ) -> Result<(VolumeId, u64, Sha), String> {
+    use futures::stream::StreamExt;
+    let t = std::time::Instant::now();
+    // Made under the manager's lock, its record written with none held
+    // (#776): forge1's lock was held 1-2 s a volume here, 53 s once.
     let id = {
         let mut vm = state.volume_manager.lock().await;
         match parent_here {
             Some(p) => {
-                let id = vm.create_snapshot(p, &v.name).await.map_err(|e| format!("a clone of its parent here: {e}"))?;
+                let id = vm.create_snapshot_deferred(p, &v.name).await.map_err(|e| format!("a clone of its parent here: {e}"))?;
                 if let Some(h) = vm.get_volume_handle(&id) {
                     if v.size > h.capacity_bytes() {
                         vm.resize_volume(id, v.size).await.map_err(|e| format!("grown to {}: {e}", v.size))?;
@@ -699,15 +783,21 @@ async fn copy_into(
             }
             None => {
                 let role = v.role.as_deref().and_then(crate::drive::slab::SlabRole::parse);
-                let made = vm.create_volume_with(&v.name, v.size, crate::volume::CreateOptions::default().in_role_opt(role)).await;
+                let made = vm.create_volume_with_deferred(&v.name, v.size, crate::volume::CreateOptions::default().in_role_opt(role)).await;
                 let id = match made {
                     Ok(id) => id,
                     // No slab of that role here: wherever the node has room.
-                    Err(_) if role.is_some() => vm.create_volume_with(&v.name, v.size, crate::volume::CreateOptions::default()).await.map_err(|e| e.to_string())?,
+                    Err(_) if role.is_some() => vm
+                        .create_volume_with_deferred(&v.name, v.size, crate::volume::CreateOptions::default())
+                        .await
+                        .map_err(|e| e.to_string())?,
                     Err(e) => return Err(e.to_string()),
                 };
                 if v.lba != 4096 {
-                    let _ = vm.set_lba(id, v.lba).await;
+                    // On the handle: `set_lba` would persist under the lock.
+                    if let Some(h) = vm.get_volume_handle(&id) {
+                        let _ = h.set_lba(v.lba);
+                    }
                 }
                 id
             }
@@ -719,6 +809,10 @@ async fn copy_into(
         let _ = state.volume_manager.lock().await.delete_volume(id).await;
         Err::<(VolumeId, u64, Sha), String>(e)
     };
+    if let Err(e) = crate::volume::VolumeManager::persist_detached_checked(&state.volume_manager).await {
+        return fail(format!("its record: {e}")).await;
+    }
+    times.create = t.elapsed().as_secs_f64();
     let dev = match state.volume_manager.lock().await.get_volume(&id) {
         Some(d) => d,
         None => return fail("the new volume is gone".into()).await,
@@ -728,22 +822,36 @@ async fn copy_into(
     if !rs.is_empty() && src.is_none() {
         return fail("nothing to read it from".into()).await;
     }
-    let mut buf = Vec::new();
-    for (a, b) in rs {
-        let Some(src) = src else { break };
-        buf.resize((b - a) as usize, 0);
-        match src.read(a, &mut buf).await {
-            Ok(n) if n as u64 == b - a => {}
-            Ok(n) => return fail(format!("reading bytes {a}-{} over NVMe/TCP: {n} came", b - 1)).await,
-            Err(e) => return fail(format!("reading bytes {a}-{} over NVMe/TCP: {e}", b - 1)).await,
+    if let Some(src) = src {
+        // Up to READ_AHEAD ranges in flight from the peer while the one
+        // before is written here, in order (#776).
+        let mut reads = futures::stream::iter(rs)
+            .map(|(a, b)| async move {
+                let mut buf = vec![0u8; (b - a) as usize];
+                let r = src.read(a, &mut buf).await;
+                (a, b, buf, r)
+            })
+            .buffered(READ_AHEAD);
+        loop {
+            let t = std::time::Instant::now();
+            let Some((a, b, buf, r)) = reads.next().await else { break };
+            times.read += t.elapsed().as_secs_f64();
+            match r {
+                Ok(n) if n as u64 == b - a => {}
+                Ok(n) => return fail(format!("reading bytes {a}-{} over NVMe/TCP: {n} came", b - 1)).await,
+                Err(e) => return fail(format!("reading bytes {a}-{} over NVMe/TCP: {e}", b - 1)).await,
+            }
+            let t = std::time::Instant::now();
+            if let Err(e) = dev.write(a, &buf).await {
+                return fail(format!("writing {} bytes at {a}: {e}", buf.len())).await;
+            }
+            times.write += t.elapsed().as_secs_f64();
+            bytes += buf.len() as u64;
+            (hooks.moved)(buf.len() as u64);
+            pace.took(buf.len() as u64).await;
         }
-        if let Err(e) = dev.write(a, &buf).await {
-            return fail(format!("writing {} bytes at {a}: {e}", buf.len())).await;
-        }
-        bytes += buf.len() as u64;
-        (hooks.moved)(buf.len() as u64);
-        pace.took(buf.len() as u64).await;
     }
+    let t = std::time::Instant::now();
     for (a, b) in ranges(zero, mine.extent_bytes, v.size, MAX_RANGE) {
         if let Err(e) = dev.write_zeroes(a, b - a).await {
             return fail(format!("zeroing {} bytes at {a}: {e}", b - a)).await;
@@ -756,13 +864,16 @@ async fn copy_into(
         // `settle` has deleted it already.
         return Err(format!("namespace {}: {}", v.namespace, r.message));
     }
+    times.flush = t.elapsed().as_secs_f64();
     // Read back and hashed before the seal (#656): only the peer's sha is
     // the peer's volume. Wherever the extents landed, `sb-seal-1` hashes the
     // content, so the two compare.
+    let t = std::time::Instant::now();
     let read = match crate::volume::digest::compute(&state.volume_manager, id).await {
         Ok(r) => r,
         Err(e) => return fail(format!("reading the copy back for its sha256: {e}")).await,
     };
+    times.readback = t.elapsed().as_secs_f64();
     let here = crate::volume::metadata::SealDigest {
         verdict: crate::volume::metadata::Verdict::Intact,
         checked_at: now(),
@@ -778,24 +889,36 @@ async fn copy_into(
             .await;
         }
     }
-    let mut vm = state.volume_manager.lock().await;
-    if v.owner.is_some() {
-        let _ = vm.set_owner(id, v.owner.clone()).await;
-    }
-    if v.kind == "blank" {
-        vm.mark_template(id);
-    }
+    let t = std::time::Instant::now();
+    // The golden's slots checked with no lock held (#418), as the API's
+    // seal does: under the lock it was part of forge1's 1-2 s holds (#776).
     if v.sealed {
-        // The digest it was read back with, checked now: the digester need
-        // not read it again.
-        vm.set_seal_digest(id, Some(here));
-        if let Err(e) = vm.seal_volume(id, v.fs.clone()).await {
-            drop(vm);
-            return fail(format!("seal: {e}")).await;
+        if let Err(why) = crate::volume::VolumeManager::check_golden_slots_unlocked(&state.volume_manager, id).await {
+            return fail(format!("seal: {why}")).await;
         }
-    } else {
-        vm.persist().await;
     }
+    {
+        let mut vm = state.volume_manager.lock().await;
+        if v.owner.is_some() {
+            let _ = vm.set_owner(id, v.owner.clone()).await;
+        }
+        if v.kind == "blank" {
+            vm.mark_template(id);
+        }
+        if v.sealed {
+            // The digest it was read back with, checked now: the digester need
+            // not read it again.
+            vm.set_seal_digest(id, Some(here));
+            if let Err(e) = vm.seal_volume_checked(id, v.fs.clone()).await {
+                drop(vm);
+                return fail(format!("seal: {e}")).await;
+            }
+        }
+    }
+    if !v.sealed {
+        crate::volume::VolumeManager::persist_detached(&state.volume_manager).await;
+    }
+    times.seal = t.elapsed().as_secs_f64();
     Ok((id, bytes, sha))
 }
 
@@ -839,6 +962,10 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     // Each peer volume's extents, kept for its clones.
     let mut extents: HashMap<String, Extents> = HashMap::new();
     let mut index = local_index(state).await;
+    // Every copy's step times, summed for the pass (#776).
+    let mut sums = Times::default();
+    let mut copied_n = 0u64;
+    let mut last_said = std::time::Instant::now();
     for v in &chosen {
         if !current(state, name, generation) {
             return Ok(());
@@ -904,7 +1031,20 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                     let (planned, made) = (|_: u64, _: u64, _: u64, _: u64| {}, |_: VolumeId| {});
                     let hooks = Hooks { planned: &planned, made: &made, moved: &moved };
                     match copy_one(state, &c, &base, v, parent_here, &mut pace, &hooks).await {
-                        Ok(Copied { id, extents: mine, .. }) => {
+                        Ok(Copied { id, extents: mine, bytes, times, .. }) => {
+                            // Each copy's time by step (#776).
+                            let total = times.total().max(0.001);
+                            tracing::info!(
+                                "replication {name}: {reference}: {} in {total:.1}s ({:.1} MB/s): {} (#776)",
+                                crate::mgmt::config::human_size(bytes),
+                                bytes as f64 / total / 1e6,
+                                times.line()
+                            );
+                            for (step, t) in times.steps() {
+                                metrics::histogram!("storm_replication_step_seconds", "replication" => name.to_string(), "step" => step).record(t);
+                            }
+                            sums.add(&times);
+                            copied_n += 1;
                             extents.insert(v.id.clone(), mine);
                             index.insert((v.namespace.clone(), v.name.clone()), (id, v.sealed, v.size));
                             set_status(state, name, generation, |_, m| {
@@ -936,6 +1076,27 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
         if let Err(e) = &outcome {
             tracing::warn!("replication {name}: {reference}: {e} (#656)");
         }
+        // Where the pass stands, a line a minute (#776): volumes an hour,
+        // MB/s, when it ends, and which step the time goes to.
+        if last_said.elapsed() >= std::time::Duration::from_secs(60) {
+            last_said = std::time::Instant::now();
+            let (done, failed, total) = with(state, |m| {
+                m.get(name).map(|r| (r.status.items.done, r.status.items.failed, r.status.items.total)).unwrap_or_default()
+            });
+            let per_hour = (done + failed) as f64 / el * 3600.0;
+            let left = total.saturating_sub(done + failed);
+            let eta_h = if per_hour > 0.0 { left as f64 / per_hour } else { f64::INFINITY };
+            let mut by: Vec<(&str, f64)> = sums.steps().to_vec();
+            by.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let all = sums.total().max(0.001);
+            tracing::info!(
+                "replication {name}: {} of {total} ({failed} failed) in {:.0} min: {per_hour:.0} volume(s)/h, {:.1} MB/s, about {eta_h:.1} h left by volumes; {copied_n} copied, their time: {} (#776)",
+                done + failed,
+                el / 60.0,
+                db as f64 / el / 1e6,
+                by.iter().take(4).map(|(n, t)| format!("{n} {:.0}%", t / all * 100.0)).collect::<Vec<_>>().join(", ")
+            );
+        }
         // Kept as it goes: a restart does not copy again what arrived.
         save(state);
     }
@@ -961,7 +1122,13 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     });
     save(state);
     let (done, total, failed) = with(state, |m| m.get(name).map(|r| (r.status.items.done, r.status.items.total, r.status.items.failed)).unwrap_or_default());
-    tracing::info!("replication {name}: a pass ended: {done} of {total} here, {failed} failed (#656)");
+    let el = started.elapsed().as_secs_f64().max(0.001);
+    tracing::info!(
+        "replication {name}: a pass ended: {done} of {total} here, {failed} failed, in {:.1} h; {copied_n} copied, {:.1} MB/s; their time: {} (#656, #776)",
+        el / 3600.0,
+        done_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / el / 1e6,
+        sums.line()
+    );
     Ok(())
 }
 
@@ -1119,5 +1286,26 @@ mod tests {
         let after = &rest[i + r#""items":{"total":"#.len()..];
         let n: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
         after[n.len()..].starts_with(&format!(r#","done":{n}"#))
+    }
+}
+
+#[cfg(test)]
+mod times_tests {
+    use super::Times;
+
+    /// #776: a copy's steps add up, the line names the ones that took time,
+    /// and a pass's sums add each copy's.
+    #[test]
+    fn a_copys_steps_add_up_and_are_named() {
+        let t = Times { legs: 0.02, create: 0.4, attach: 1.5, read: 3.0, write: 2.0, flush: 0.1, readback: 4.0, seal: 0.9, release: 0.6, };
+        assert!((t.total() - 12.52).abs() < 1e-9);
+        assert_eq!(t.line(), "create 0.4s, attach 1.5s, read 3.0s, write 2.0s, flush 0.1s, readback 4.0s, seal 0.9s, release 0.6s");
+        let mut sum = Times::default();
+        sum.add(&t);
+        sum.add(&t);
+        assert!((sum.total() - 25.04).abs() < 1e-9);
+        assert_eq!(sum.steps().len(), 9);
+        let json = serde_json::to_value(&t).unwrap();
+        assert_eq!(json["readback"], 4.0, "on the pull job as `times`");
     }
 }

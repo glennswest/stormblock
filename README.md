@@ -923,10 +923,13 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   names every zoned or drive-managed SMR disk the engine opened (#282).
 - Every API request ends with one line (#365): `api: <method> <path>
   <status> <ms>ms lock-wait <ms>ms caller <admin|node|client-cert|bearer|
-  anonymous|open> peer <addr> req <id>`, INFO (WARN at 5xx or from 1 s, so
+  anonymous|open> peer <addr> agent <User-Agent> req <id>`, INFO (WARN at 5xx or from 1 s, so
   a slow answer's steps reach the console and syslog; health probes,
   `/metrics` and `/debug` at DEBUG). A request whose caller
   went away first is said too (`abandoned by its caller after Ns`).
+  `agent` is the client's own name (`-` when it sends none). It is followed
+  by ` cond` when the request was conditional (`If-None-Match`, `?since=`),
+  so a poller that could take a 304 and does not is named (#776).
   A clone, a delete and the volume and slab listings also say where the time went
   (#521): `steps check=0ms preread=0ms snapshot=0ms stamp=26ms readback=8ms persist=169ms`.
   Each step is the time since the one before. A request that owes a metadata
@@ -1000,7 +1003,7 @@ deleting an unsealed volume. Each destructive call is in `<data_dir>/audit.log`.
 | boot overrides (#354) | not a route of its own: a machine's boot override is stormipmi's (stormipmi#70), and forge reads it at every boot claim and `GET …/boothost/<tag>/intent` when `[management] boot_override_url` (`$STORMBLOCK_BOOT_OVERRIDE_URL`) names stormipmi. Acted on when `actor` is `forge`:<br>• `hold`: the claim is refused (423) and nothing is reported.<br>• `install` with `release`: `boothost/<tag>` is pointed at that published release and the intent set to `install`; reported `ok` when the disk is laid (#220), or `failed` when the forge has no such release.<br>• `local`: intent and claim say `local`, and the initramfs boots the disk.<br>• `recovery`: the claim says `recovery`, and the initramfs boots the claimed image and touches no local drive.<br>`local` and `recovery` are reported when the initramfs's own claim (agent `stormblock-initramfs`) is served. Results go to stormipmi's `…/override/result` with `boot_override_token_file`. The host record shows the applied override (`boot_override`). `boot-claim` writes `/run/stormblock/override` |
 | `/api/v1/forge/trust` | forge's trust for the nodes that boot from it (#381, stormcos#486). `PUT {ca, url?, bootstrap_token, apiserver_ca?}` (admin; forge's stormcert) keeps forge's CA (PEM), its apiserver URL (default `https://<advertised>:6443`), a bootstrap token that may only create `storm.io/forge-node` CSRs, and the CA forge's apiserver's serving certificate chains to when that is not the forge CA (#540), in `forge-trust.json` (0600). Every boot claim then answers `forge_trust`, and `boot-claim` writes `/run/stormblock/forge/` (`ca.crt` 0644, `url` 0644, `bootstrap.token` 0600, `apiserver-ca.crt` 0644 when there is one and removed when there is none, `from` = `claim <forge>`). `apiserver-ca.crt` only verifies that apiserver; it is kept apart because `ca.crt` also seeds a client trust root on every node. A node with forge mode on writes its own (`url` `https://127.0.0.1:6443`, `from` = `self`) when its trust is set and at every start, never over what a claim wrote. Reviewed as `settrust` on `forge` for a Kubernetes bearer (#555; `DELETE` stays `destroy`). `GET` never shows the token; `DELETE` (admin) forgets it. No forge and no claim: the directory is absent |
 | `/api/v1/boothost` | boot hosts by DNS name: list (`?unnamed=1`: booted the default, not named yet, #200), find by name or alias, `PUT {aliases}`, `POST …/rename` (#199); `PUT/DELETE …/tpm` (admin) and `GET …/attestation` (#216); `DELETE /{name}`: the host record and its `boothost/` and `hostgolden/` synonyms (#416; its creator or the admin, #422) |
-| `/api/v1/fstemplates`, `/moves`, `/synonyms`, `/releases` | templates and blanks (`{id}/clone`, `{id}/claim`), offline moves, names and boot claims, published releases (`index.html`, `manifest`, `notes`, `changes`) |
+| `/api/v1/fstemplates`, `/moves`, `/synonyms`, `/releases` | templates and blanks (the list carries an `ETag` and answers `If-None-Match` with `304` while nothing changed, #776; `{id}/clone`, `{id}/claim`), offline moves, names and boot claims, published releases (`index.html`, `manifest`, `notes`, `changes`) |
 | `/api/v1/pallets`, `/images` | pallets on drives (reads also on the disks the slabs came from, e.g. a netbooted node's claimed clone, #314), image build/convert/inspect (build and convert destructive, #393: the output is a file inside the images directory, `[images] dir`, by default `<data_dir>/images`, or a ublk device this engine created by an attach, raw only and not mounted; anything else `400`) |
 | `/api/v1/exports`, `/luns`, `/sessions`, `/discovery`, `/cluster` | engine exports, iSCSI LUNs and sessions, discovery (`/discovery/cluster`, `…/join`, `…/leave`), cluster (`nodes`, `nodes/{id}`, `status`, `heartbeat`) |
 | `/raft/{vote,append,snapshot}` | openraft RPCs between cluster peers (feature `cluster`) |
@@ -1267,8 +1270,15 @@ How a pull runs:
 2. The peer serves the volume read-only to this node's host NQN. This is
    #328's attach: its per-host subsystem, with the DH-HMAC-CHAP secret it
    hands out.
-3. The engine's own initiator reads only the extents that need to move.
+3. The engine's own initiator reads only the extents that need to move. It
+   keeps up to 4 ranges of up to 8 MiB in flight ahead of the one being
+   written, and writes them in order (#776).
 4. The peer's namespace is let go of when the copy ends, however it ends.
+
+The volume is made under the volume manager's lock, and its record is
+written with no lock held (#776). The seal checks the golden's slots with no
+lock held too. Before #776, forge1's lock was held 1-2 s for each copied
+volume, once 53 s, and every API request waited behind it.
 
 What the copy is:
 - **Thin.** Only mapped extents are read, and holes stay holes.
@@ -1284,6 +1294,22 @@ The job says what moved: `virtual_bytes`, `peer_allocated_bytes`,
 `bytes_total`/`bytes_done` (read over NVMe/TCP), `extents_copied`,
 `extents_shared` (with the parent's copy), `extents_zeroed`, and
 `allocated_bytes` here once done. The engine logs the same line.
+
+**Where the time went** (#776). `times` on the job gives seconds by step:
+- `legs`: the peer's extent list;
+- `create`: the volume made here and recorded;
+- `attach`: connected over NVMe/TCP, an export on the peer;
+- `read`: waiting on the peer's next range;
+- `write`: writing it here;
+- `flush`: the zeroes, the flush and the namespace;
+- `readback`: the copy read back for its sha256;
+- `seal`;
+- `release`: the peer's export let go.
+
+A Replication logs a line for each volume with these steps and its MB/s. Each
+minute it logs where its pass stands: volumes an hour, MB/s, the hours left,
+and which steps the time goes to. At its end it logs the pass's sums.
+`/metrics` has `storm_replication_step_seconds{replication, step}`.
 
 **Verified by sha** (owner, 2026-11-18: "each has a sha, we can verify by
 sha"). A volume's answer carries `seal`, its seal digest (#384): the

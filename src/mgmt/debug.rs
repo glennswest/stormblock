@@ -218,6 +218,20 @@ pub async fn track(State(state): State<Arc<AppState>>, mut req: Request, next: N
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.to_string())
         .unwrap_or_else(|| "-".into());
+    // Who is asking, by the client's own name (#776): forge1 answered
+    // `GET /api/v1/volumes` 16,300 times an hour, ~20 at once every 5 s on
+    // new connections from its own addresses, and nothing named the client.
+    // ` cond` when it asked conditionally (If-None-Match or `since`), which
+    // the volume list answers 304 when nothing changed.
+    let agent: String = req
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.chars().filter(|c| !c.is_control()).take(80).collect())
+        .unwrap_or_else(|| "-".into());
+    let cond = req.headers().contains_key(axum::http::header::IF_NONE_MATCH)
+        || req.uri().query().is_some_and(|q| q.split('&').any(|kv| kv.starts_with("since=")));
+    let agent = if cond { format!("{agent} cond") } else { agent };
     let caller = CallerSlot::default();
     req.extensions_mut().insert(caller.clone());
     let since = Instant::now();
@@ -271,12 +285,12 @@ pub async fn track(State(state): State<Arc<AppState>>, mut req: Request, next: N
     let steps = activity.steps_line();
     match answer_level(&path, status, since.elapsed()) {
         tracing::Level::DEBUG => {
-            tracing::debug!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} req {id}", caller.get())
+            tracing::debug!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get())
         }
         tracing::Level::WARN => {
-            tracing::warn!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} req {id}", caller.get())
+            tracing::warn!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get())
         }
-        _ => tracing::info!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} req {id}", caller.get()),
+        _ => tracing::info!("api: {method} {path} {status} {ms:.0}ms lock-wait {wait:.0}ms{steps} caller {} peer {peer} agent {agent} req {id}", caller.get()),
     }
     resp
 }

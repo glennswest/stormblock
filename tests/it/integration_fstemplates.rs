@@ -121,6 +121,16 @@ async fn create_seals_in_one_call_and_lists() {
         .unwrap();
     assert_eq!(list["count"], 1);
 
+    // The list's ETag (#776): sent back, a 304 with no body while nothing
+    // changed; a stale one, the list again.
+    let r = client.get(format!("{url}/api/v1/fstemplates")).send().await.unwrap();
+    let etag = r.headers().get("etag").expect("an ETag").to_str().unwrap().to_string();
+    let r = client.get(format!("{url}/api/v1/fstemplates")).header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(r.status(), 304);
+    assert!(r.bytes().await.unwrap().is_empty());
+    let r = client.get(format!("{url}/api/v1/fstemplates")).header("if-none-match", "\"stale\"").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+
     // A duplicate name is a conflict, not a second template.
     let dup = client
         .post(format!("{url}/api/v1/fstemplates"))

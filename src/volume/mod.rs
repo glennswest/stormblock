@@ -1815,6 +1815,28 @@ impl VolumeManager {
         &mut self,
         name: &str,
         virtual_size: u64,
+        opts: CreateOptions,
+    ) -> Result<VolumeId, VolumeError> {
+        let id = self.create_volume_with_deferred(name, virtual_size, opts).await?;
+        // A create whose record was not written is not reported made (#366):
+        // the volume is taken back (it holds nothing yet) and the error said.
+        if let Err(e) = self.persist_checked().await {
+            let _ = self.delete_volume(id).await;
+            return Err(persist_failed(id, "create", e));
+        }
+        Ok(id)
+    }
+
+    /// [`create_volume_with`](Self::create_volume_with) without the persist
+    /// (#776): the caller persists with no lock held
+    /// ([`persist_detached_checked`](Self::persist_detached_checked)) and
+    /// deletes the volume if that fails. A persist under the manager's lock
+    /// held forge1's for 1-2 s each replicated volume, 53 s once, and every
+    /// API request waited behind it.
+    pub async fn create_volume_with_deferred(
+        &mut self,
+        name: &str,
+        virtual_size: u64,
         mut opts: CreateOptions,
     ) -> Result<VolumeId, VolumeError> {
         self.refuse_if_undurable().await?;
@@ -1892,12 +1914,6 @@ impl VolumeManager {
         self.origins.insert(id, crate::volume::metadata::Origin::Node);
         if let Some(ns) = opts.namespace.filter(|n| n != metadata::DEFAULT_NAMESPACE) {
             self.namespaces.insert(id, ns);
-        }
-        // A create whose record was not written is not reported made (#366):
-        // the volume is taken back (it holds nothing yet) and the error said.
-        if let Err(e) = self.persist_checked().await {
-            let _ = self.delete_volume(id).await;
-            return Err(persist_failed(id, "create", e));
         }
         Ok(id)
     }

@@ -374,7 +374,16 @@ pub fn settle_in_background(state: &Arc<AppState>) {
     });
 }
 
-async fn list_templates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// The list's ETag (#776): a sha256 of the answer, so a poller that sends it
+/// back as `If-None-Match` gets a 304 with no body while nothing changed.
+/// forge1 answered this list ~680 times an hour from one local client.
+pub(crate) fn list_etag(body: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(serde_json::to_vec(body).unwrap_or_default());
+    format!("\"{}\"", hex::encode(&h[..16]))
+}
+
+async fn list_templates(State(state): State<Arc<AppState>>, headers: axum::http::HeaderMap) -> Response {
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "fstemplates", "method" => "list")
         .increment(1);
     let templates: Vec<template::FsTemplate> = state.fstemplates.lock().await.templates.clone();
@@ -390,7 +399,13 @@ async fn list_templates(State(state): State<Arc<AppState>>) -> impl IntoResponse
         settle_in_background(&state);
     }
     let count = items.len();
-    Json(json!({ "items": items, "count": count }))
+    let body = json!({ "items": items, "count": count });
+    let etag = list_etag(&body);
+    let known = headers.get(axum::http::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::trim);
+    if known == Some(etag.as_str()) {
+        return (axum::http::StatusCode::NOT_MODIFIED, [(axum::http::header::ETAG, etag)]).into_response();
+    }
+    ([(axum::http::header::ETAG, etag)], Json(body)).into_response()
 }
 
 async fn get_template(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {

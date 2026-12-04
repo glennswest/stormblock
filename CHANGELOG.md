@@ -5,6 +5,14 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-03
+- **perf:** #776 (forge → forge1, a copy 13 days and counting).
+  - Each replicated or pulled volume's time is said by step (`legs`, `create`, `attach`, `read`, `write`, `flush`, `readback`, `seal`, `release`): a line per volume with MB/s, a progress line a minute (volumes/h, MB/s, the ETA, where the time goes), the pass's sums, `storm_replication_step_seconds{step}`, and `times` on a pull job.
+  - A copy no longer persists under the volume manager's lock while making its volume, and checks a golden's slots with no lock held. forge1's lock was held 1-2 s each volume, once 53 s, and every API request waited behind it.
+  - The copy reads up to 4 ranges ahead of the one it writes, instead of a read then a write in turn.
+  - The replication record is written off the runtime's workers.
+  - The API line names the client (`agent <User-Agent>`, ` cond` for a conditional request): forge1 answered `GET /api/v1/volumes` 16,300 times an hour from its own addresses, and nothing named who asked.
+  - `GET /api/v1/fstemplates` has an ETag and answers `If-None-Match` with 304.
+  - Tests: `mgmt::replication::times_tests`, `integration_pull::a_golden_of_many_ranges_arrives_in_order_with_reads_ahead`, the pull's `times`, the fstemplates ETag.
 - **fix:** #768 (pvetest3 14.12: after an orderly shutdown, pod-logs and other volumes had invalid ext4 checksums, and etcd could not start).
   - The cause was not the shutdown. At 00:48 a reinstall laid the node on /dev/sda alone, and vda, vdb and vdc were "not taken", so they kept the old layout's system legs and node-data members.
   - The next local boot served the stale set without sda3 (degraded, 126 unrecoverable rows) and named its disks as system legs. boot-local read their records beside sda's ("Volume metadata from slab(s) /dev/sda, /dev/sda, /dev/vda, /dev/vdb, /dev/vdc"). 28815 extents of 543 volumes got an old copy, and reads served from it returned old blocks.

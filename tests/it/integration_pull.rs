@@ -175,6 +175,10 @@ async fn a_golden_and_its_clone_pulled_over_nvme_tcp() {
     assert_eq!(job["peer_sha256"], golden_sha.as_str(), "the peer's seal digest: {job}");
     assert_eq!(job["sha256"], golden_sha.as_str(), "the copy read back here: {job}");
     assert_eq!(job["verified"], true, "{job}");
+    // Where its time went, by step (#776).
+    for step in ["legs", "create", "attach", "read", "write", "flush", "readback", "seal", "release"] {
+        assert!(job["times"][step].as_f64().is_some_and(|t| t >= 0.0), "times.{step}: {job}");
+    }
     let g = by_name(&here, "golden-base-aaaa").await.expect("the golden is here");
     assert_eq!(job["volume"], g.0.to_string());
     assert!(here.volume_manager.lock().await.is_sealed(&g));
@@ -254,4 +258,39 @@ async fn a_pull_cut_short_by_a_restart_leaves_nothing_half_made() {
     assert_eq!(j.state, "failed");
     assert!(j.message.as_deref().unwrap().contains("half-made copy was deleted"), "{j:?}");
     assert!(here.volume_manager.lock().await.get_volume(&half).is_none());
+}
+
+/// #776: the copy reads ahead of its writes (several ranges in flight over
+/// NVMe/TCP). A golden of many separate ranges, each its own bytes, arrives
+/// byte for byte, in order, and verified by the peer's sha256.
+#[tokio::test]
+async fn a_golden_of_many_ranges_arrives_in_order_with_reads_ahead() {
+    let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (peer, here) = (engine(&da, true).await, engine(&db, false).await);
+    let x = DEFAULT_EXTENT_SIZE;
+    // Every other extent of 24 written: 12 ranges, each a different byte.
+    let golden = peer.volume_manager.lock().await.create_volume_any("golden-many-dddd", 24 * x).await.unwrap();
+    for e in (0..24u64).step_by(2) {
+        put(&peer, golden, e * x, 0x40 + e as u8, x as usize).await;
+    }
+    peer.volume_manager.lock().await.seal_volume(golden, None).await.unwrap();
+    assert_eq!(stormblock::volume::digest::digest_sealed(&peer.volume_manager).await, 1);
+    peer.volume_manager.lock().await.publish_catalog();
+    let want = all_of(&peer, golden).await;
+
+    let (purl, ph) = serve(peer.clone()).await;
+    let (hurl, hh) = serve(here.clone()).await;
+    let c = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
+    let pull = format!("{hurl}/api/v1/volumes/pull");
+    let r = c.post(&pull).json(&serde_json::json!({ "from": purl, "volume": golden.0 })).send().await.unwrap();
+    assert_eq!(r.status(), 202, "{}", r.text().await.unwrap());
+    let job: serde_json::Value = r.json().await.unwrap();
+    let job = wait_job(&c, &format!("{pull}/{}", job["id"].as_str().unwrap())).await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["extents_copied"], 12, "{job}");
+    assert_eq!(job["verified"], true, "{job}");
+    let g = by_name(&here, "golden-many-dddd").await.expect("the golden is here");
+    assert!(all_of(&here, g).await == want, "the copy is the peer's, byte for byte");
+    ph.abort();
+    hh.abort();
 }

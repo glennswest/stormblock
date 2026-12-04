@@ -4,6 +4,55 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #776 — forge → forge1 replication speed: measure, then fix the slowest steps (2026-12-03, P1)
+
+**Measured (read-only: stormcentral's syslog and /metrics; forge1 off since 2026-12-03 20:52Z, stormcentral#2047).**
+
+| step | measured | where |
+|---|---|---|
+| end to end | **not measurable from what is kept**: the job logged one line in its run, "4392 volume(s) of 4392 at http://forge.g16.lo:9090 selected, 129.0 GB allocated" (2026-12-02 13:06Z); no per-volume or progress line, and no pass ended | forge1-p2 syslog (kept from 12-02) |
+| volume manager held by the copy | 1-2 s per volume (22 holds of 1 s or more logged on 12-02), **53.2 s** once at replication.rs:689; it stalled `GET /api/v1/blobstore` 12 s and the serve reconciler 20.6 s | forge1 lockwatch |
+| `GET /api/v1/volumes` polling on forge1 | **16,300 an hour** (~270/min), plus 681 fstemplates lists, ~9 ms each, all from forge1's own addresses (.203, .204, 127.0.0.1) with the node token, ~20 at once every 5 s on new connections, none conditional (all 200) | forge1 api lines, 19:00-20:00Z 12-03 |
+| the same on pvetest3 | ~33 an interval of 5 s | pvetest3 api lines |
+| forge's list rate | 37/min volumes, 37/min fstemplates | `stormcentral metrics forge` |
+| seal check speed on forge1's build | not measured: forge1 is off | |
+| NVMe/TCP per client vs raw | not measured: forge1 is off, and the load runs on a pvetest pair | |
+| flush on forge | idle now (0 in 15 min; forge1 off); the issue's 4.28 ms mean, ~39/s | |
+
+**Read from the code.**
+- Per volume, the copy:
+  - gets the peer's extent list;
+  - made the volume and persisted under the lock (`create_volume_with`, `create_snapshot`, `set_lba`);
+  - attaches over NVMe/TCP (an export on forge);
+  - read a range, wrote it, then read the next, one 8 MiB range at a time with no overlap;
+  - zeroes, flushes and settles;
+  - reads the whole copy back for its sha256;
+  - sealed under the lock with the golden slot check inside (`seal_volume`);
+  - lets the export go;
+  - wrote the replication record (pretty JSON of up to 4392 entries) with `std::fs` on a runtime worker.
+- Step 4: a volume flush takes no volume manager lock. It reads the extent map briefly, and the registry is not held across a flush (#269). #364's question is answered no.
+- Step 5: the list's ETag and `?since=` exist (`list_from`). The pollers do not use them, and no client in this repo polls.
+
+**Landed in this change.**
+1. Each copy's time by step (`legs`, `create`, `attach`, `read`, `write`, `flush`, `readback`, `seal`, `release`):
+   - a line per volume with MB/s;
+   - a progress line a minute (volumes/h, MB/s, the ETA, where the time goes);
+   - the pass's sums at its end;
+   - `storm_replication_step_seconds{step}`;
+   - `times` on a pull job.
+   This is steps 1 and 2's instrument once forge1 is back.
+2. No persist under the lock for a copy's create: `create_volume_with_deferred` and `create_snapshot_deferred`, then `persist_detached_checked`. The LBA is set on the handle. The seal's golden slot check runs with no lock (`check_golden_slots_unlocked`, as the API's seal). The seal's own persist stays under the lock (#366).
+3. Reads ahead: up to 4 ranges in flight while the one before is written, in order.
+4. The record write off the worker (`off_worker`).
+5. The API line names the client: `agent <User-Agent>`, and ` cond` for a conditional request. The fstemplates list has an ETag and answers 304.
+
+**Not done here, and why.**
+- Steps 1-3's numbers need forge1 back (or a pvetest pair).
+- Naming the poller needs the next sample with `agent`.
+- Step 6 is the owner's (forge is the default forge). Recommendation: no forge upgrade for the copy's sake. The copy's measured costs are all on the receiver, and forge only serves the listing, the extent lists and the exports. Upgrade forge1 to this build, and forge in its own window.
+
+**Check.** check.sh and a test round on the change.
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**

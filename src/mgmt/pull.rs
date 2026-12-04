@@ -124,6 +124,11 @@ pub struct Job {
     /// deletes the copy and fails the job.
     #[serde(default)]
     pub verified: bool,
+    /// Where the copy's time went, in seconds by step (#776): `legs`,
+    /// `create`, `attach`, `read`, `write`, `flush`, `readback`, `seal`,
+    /// `release`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<super::replication::Times>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub created_at: u64,
@@ -426,6 +431,7 @@ async fn run(
                 j.allocated_bytes = Some(allocated);
                 j.sha256 = Some(done.sha.here.clone());
                 j.verified = done.sha.verified;
+                j.times = Some(done.times.clone());
             });
             finish(state, id, Ok(()));
         }
