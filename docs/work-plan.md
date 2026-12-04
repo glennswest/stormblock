@@ -51,7 +51,7 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 - Naming the poller needs the next sample with `agent`.
 - Step 6 is the owner's (forge is the default forge). Recommendation: no forge upgrade for the copy's sake. The copy's measured costs are all on the receiver, and forge only serves the listing, the extent lists and the exports. Upgrade forge1 to this build, and forge in its own window.
 
-**Check.** check.sh and a test round on the change.
+**Check.** check.sh ALL PASS at 530ccfb4 (1679 tests); test round queued (pvetest2, 36fdf717ed). Commented on #776 with the measurements and step 6's question (2026-12-03). Open: steps 1-3 need forge1 back; the poller is named by the next sample.
 
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
