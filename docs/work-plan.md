@@ -331,7 +331,11 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 - **#728:** the RaidBench scratch controller.
   - Proof needed: a pvetest RaidBench `{set: node-data, mode: write, destroyData: true}` reaches `Succeeded` with no volume left behind. That needs stormcos's RBAC.
 
-Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749, #688, #787, #767, pins, #739, #728, #734, #730, #793, #669, #679, #668, #666, #667, #674). `sc-build 'sh check.sh'` ALL PASS at 8fbf9ef9: 1774/1774 nextest, clippy, initramfs, runtime. Earlier rounds caught a stale Cargo.lock (fixed with one mkfs-ext4), E0597 in kube_raidbench, and #666 keeping a certificate-less connection. Test round: `stormcentral test run stormblock short --commit 8fbf9ef9` (c0d4e28e85 C2NR0Q2, c66ec48d0f pvetest1, ea50281f44 pvetest3).
+Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749, #688, #787, #767, pins, #739, #728, #734, #730, #793, #669, #679, #668, #666, #667, #674). `sc-build 'sh check.sh'` ALL PASS at 8fbf9ef9: 1774/1774 nextest, clippy, initramfs, runtime. Earlier rounds caught a stale Cargo.lock (fixed with one mkfs-ext4), E0597 in kube_raidbench, and #666 keeping a certificate-less connection. The test round at 8fbf9ef9 failed to build the test image: stormblock-test builds this crate as a dependency, where our root `[patch]` of mkfs-ext4 does not apply, so it got two copies (E0277, c66ec48d0f). mkfs-ext4 went back to e009cf40, fio-ext4's revision (1d1ca873; fio.ext4.rs#31 asks it to move). Check ALL PASS at 1d1ca873 (1774/1774); short passed on pvetest1 (e95a2a2971, 3655917390: 5 pass, 0 fail); hardware 208f7662e7 on C2NR0Q2.
+- Closed with proof: #780 #769 #746 #725 #698 #683 #749 #688 #787 #767 #707 #706 #702 #669 #730 #679 #668 #667 #674 #666 #739 #624.
+- Open for field proof (commented): #791, #682, #728, #734, #793.
+- Held: #703 (fio.ext4.rs#31). #697 is answered with a census method for stormcos_qa.
+- Lesson: a root `[patch]` does not reach a consumer that builds this crate as a dependency (stormblock-test). A pin that needs one ships only once the other crate moves.
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 
