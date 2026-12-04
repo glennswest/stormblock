@@ -66,6 +66,99 @@ pub const STAGED: [&str; 2] = ["/run/stormblock/install-config.yaml", "/run/stor
 pub const NODE_STATE_VOLUME: &str = "stormcos-state";
 pub const NODE_CONFIG: &str = "/config/install-config.yaml";
 
+/// A word asked through the engine's API (#791): `PUT /api/v1/erase-word`
+/// keeps it in the engine's state, captured to `stormblock-state`, for the
+/// next boot from the node's own disk. It is the route onto a running node
+/// with no shell, because a node rebooted onto its own disk stages no forge
+/// claim.
+pub const PENDING: &str = "erase-word.json";
+/// What the last boot that looked did with the word, a word or none (#791).
+pub const LAST: &str = "erase-word-last.json";
+/// The pending word's source, as records name it.
+pub const PENDING_SOURCE: &str = "stormblock-state:erase-word.json";
+
+/// The word asked through the API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Pending {
+    pub volume: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appliance: Option<String>,
+    /// `pending`; `cancelled` (`DELETE`); `ran` (a boot took it: the
+    /// record says how).
+    pub state: String,
+    pub asked_at: u64,
+    pub asked_by: String,
+}
+
+impl Pending {
+    pub fn pending(&self) -> bool {
+        self.state == "pending"
+    }
+    pub fn word(&self) -> Word {
+        Word { volume: self.volume.clone(), id: Some(self.id.clone()), appliance: self.appliance.clone() }
+    }
+}
+
+/// The API's word kept (#791): written into the engine's data directory,
+/// then the directory captured to `stormblock-state` at once, so the next
+/// boot finds it whatever happens to the running engine after the answer.
+pub async fn keep(dir: &std::path::Path, store: &crate::state::StateStore, p: &Pending) -> Result<(), String> {
+    let tmp = dir.join(format!(".{PENDING}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join(PENDING)).map_err(|e| e.to_string())?;
+    store
+        .capture_from(dir)
+        .await
+        .map_err(|e| format!("capturing it to {}: {e}", crate::release_erase::STATE_VOLUME))?;
+    Ok(())
+}
+
+/// What a boot did, said whether or not there was a word.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Last {
+    /// Seconds since the epoch.
+    pub at: u64,
+    /// `none`, `refused`, `already`, `done`, `absent`, or `failed` (a step
+    /// after the record said `running`; the next boot finishes it).
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Where the boot looked, in order.
+    pub read: Vec<String>,
+}
+
+/// The word's own rules, the same at the API and at boot: `stormcert-data`
+/// alone, and an id (at most 64 of `A-Za-z0-9._-`) so it runs once. The id
+/// on success.
+pub fn check(w: &Word) -> Result<String, String> {
+    if w.volume != VOLUME {
+        return Err(format!("it names {}, and the word erases {VOLUME} alone", w.volume));
+    }
+    let Some(id) = w.id.clone() else {
+        return Err("it has no id, so it could not be run only once".into());
+    };
+    if id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return Err(format!("its id '{id}' is not at most 64 of A-Za-z0-9._-"));
+    }
+    if let Some(a) = w.appliance.as_deref().filter(|a| *a != APPLIANCE_ALLOWED) {
+        return Err(format!("appliance is '{a}'; the owner's word is '{APPLIANCE_ALLOWED}'"));
+    }
+    Ok(id)
+}
+
+/// The appliance refusal, in one wording.
+pub fn appliance_refusal() -> String {
+    format!(
+        "this node is an appliance (it serves other machines' boot claims) and the word has no \
+         'appliance: {APPLIANCE_ALLOWED}', the owner's word; erasing {VOLUME} here loses its CA"
+    )
+}
+
 /// The word as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {
@@ -106,9 +199,13 @@ pub fn parse(doc: &str) -> Result<Option<Word>, String> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Outcome {
     pub volume: String,
-    /// `running` (saved before the delete), `done`, or `absent` (no such
-    /// volume when the word came).
+    /// `running` (saved before the delete), `done`, `absent` (no such
+    /// volume when the word came), or `refused` (#791: not run, `why`; a
+    /// corrected word under the same id still runs).
     pub state: String,
+    /// Why it was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     /// Where the word was read.
     pub source: String,
     /// The golden it is laid from (its id).
@@ -138,24 +235,47 @@ pub fn serves_boot_claims(synonyms_json: Option<&[u8]>) -> bool {
 }
 
 /// The word this boot carries, and where it was read: the staged
-/// install-configs first, then the node's own in `stormcos-state`.
-async fn find(m: &crate::volume::VolumeManager, staged: &[&str]) -> Option<(String, Result<Option<Word>, String>)> {
+/// install-configs first, then a word asked through the API (#791), then the
+/// node's own install-config in `stormcos-state`. Also every place looked.
+async fn find(
+    m: &crate::volume::VolumeManager,
+    staged: &[&str],
+    store: Option<&crate::state::StateStore>,
+) -> (Vec<String>, Option<(String, Result<Option<Word>, String>)>) {
+    let mut read = Vec::new();
     for p in staged {
+        read.push(p.to_string());
         if let Ok(doc) = std::fs::read_to_string(p) {
             let w = parse(&doc);
             if !matches!(w, Ok(None)) {
-                return Some((p.to_string(), w));
+                return (read, Some((p.to_string(), w)));
             }
         }
     }
-    let id = m.find_volume(NODE_STATE_VOLUME).await?;
-    let dev = m.get_volume(&id)?;
-    if !matches!(crate::fs::files::exists(&dev, NODE_CONFIG).await, Ok(true)) {
-        return None;
+    if let Some(store) = store {
+        read.push(PENDING_SOURCE.into());
+        if let Some(b) = store.get(PENDING).await {
+            match serde_json::from_slice::<Pending>(&b) {
+                Ok(p) if p.pending() => return (read, Some((PENDING_SOURCE.into(), Ok(Some(p.word()))))),
+                Ok(_) => {}
+                Err(e) => return (read, Some((PENDING_SOURCE.into(), Err(format!("{PENDING}: {e}"))))),
+            }
+        }
     }
-    let doc = String::from_utf8(crate::fs::files::read_file(&dev, NODE_CONFIG).await.ok()?).ok()?;
+    let node = format!("{NODE_STATE_VOLUME}:{NODE_CONFIG}");
+    read.push(node.clone());
+    let Some(id) = m.find_volume(NODE_STATE_VOLUME).await else { return (read, None) };
+    let Some(dev) = m.get_volume(&id) else { return (read, None) };
+    if !matches!(crate::fs::files::exists(&dev, NODE_CONFIG).await, Ok(true)) {
+        return (read, None);
+    }
+    let doc = match crate::fs::files::read_file(&dev, NODE_CONFIG).await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => return (read, Some((node, Err(format!("not read: {e}"))))),
+    };
     let w = parse(&doc);
-    (!matches!(w, Ok(None))).then(|| (format!("{NODE_STATE_VOLUME}:{NODE_CONFIG}"), w))
+    let found = (!matches!(w, Ok(None))).then_some((node, w));
+    (read, found)
 }
 
 /// What a boot did with the word.
@@ -171,13 +291,81 @@ pub enum Ran {
     Done(Outcome),
 }
 
-/// Run the word, if this boot carries one, on a manager nothing serves yet.
+/// Run the word, if this boot carries one, on a manager nothing serves yet,
+/// and say what came of it, a word or none: on the console (`ERASE:`), in the
+/// log, and in `stormblock-state` (`erase-word-last.json`, and refusals by id
+/// in `erase-words.json`), which `GET /api/v1/erase-word` reads (#791).
 /// An error is a step that did not go as planned after the record said
 /// `running`: the boot stops, and the next one finishes it.
 pub async fn run(mgr: crate::volume::VolumeManager, staged: &[&str]) -> anyhow::Result<(crate::volume::VolumeManager, Ran)> {
-    let Some((source, word)) = find(&mgr, staged).await else { return Ok((mgr, Ran::None)) };
+    let store = state_store(&mgr).await;
+    let (read, found) = find(&mgr, staged, store.as_ref()).await;
+    let source = found.as_ref().map(|(s, _)| s.clone());
+    let word = found.as_ref().and_then(|(_, w)| w.as_ref().ok().cloned().flatten());
+    let id = word.as_ref().and_then(|w| w.id.clone());
+    let volume = word.map(|w| w.volume).unwrap_or_else(|| VOLUME.into());
+    let res = run_word(mgr, store.as_ref(), found).await;
+    let (outcome, why) = match &res {
+        Ok((_, Ran::None)) => ("none", None),
+        Ok((_, Ran::Refused(w))) => ("refused", Some(w.clone())),
+        Ok((_, Ran::AlreadyDone)) => ("already", None),
+        Ok((_, Ran::Done(o))) if o.state == "absent" => ("absent", None),
+        Ok((_, Ran::Done(_))) => ("done", None),
+        Err(e) => ("failed", Some(e.to_string())),
+    };
+    if outcome == "none" {
+        println!("ERASE: no erase word this boot (read: {}) (#791)", read.join(", "));
+        tracing::info!("erase word: none this boot (read: {})", read.join(", "));
+    }
+    if let Some(store) = store.as_ref() {
+        let last = Last { at: now(), outcome: outcome.into(), id: id.clone(), source: source.clone(), why: why.clone(), read };
+        if let Err(e) = store.put(LAST, serde_json::to_vec_pretty(&last).unwrap_or_default()).await {
+            println!("ERASE: {LAST} not written: {e} (#791)");
+        }
+        // A refusal by id, unless that id already ran.
+        if let (Some(id), "refused") = (id.as_ref(), outcome) {
+            let mut record: Record =
+                store.get(RECORD).await.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            if !record.get(id).is_some_and(|o| matches!(o.state.as_str(), "done" | "absent" | "running")) {
+                record.insert(
+                    id.clone(),
+                    Outcome {
+                        volume: volume.clone(),
+                        state: "refused".into(),
+                        why: why.clone(),
+                        source: source.clone().unwrap_or_default(),
+                        from: None,
+                        slots: 0,
+                        bytes: 0,
+                        at: now(),
+                    },
+                );
+                if let Err(e) = save(store, &record).await {
+                    println!("ERASE: {e} (#791)");
+                }
+            }
+        }
+        // The API's word, taken: the record says how.
+        if source.as_deref() == Some(PENDING_SOURCE) && matches!(outcome, "done" | "absent" | "already") {
+            if let Some(mut p) = store.get(PENDING).await.and_then(|b| serde_json::from_slice::<Pending>(&b).ok()) {
+                p.state = "ran".into();
+                if let Err(e) = store.put(PENDING, serde_json::to_vec_pretty(&p).unwrap_or_default()).await {
+                    println!("ERASE: {PENDING} not marked ran: {e}; its id keeps it from running again (#791)");
+                }
+            }
+        }
+    }
+    res
+}
+
+async fn run_word(
+    mgr: crate::volume::VolumeManager,
+    store: Option<&crate::state::StateStore>,
+    found: Option<(String, Result<Option<Word>, String>)>,
+) -> anyhow::Result<(crate::volume::VolumeManager, Ran)> {
+    let Some((source, word)) = found else { return Ok((mgr, Ran::None)) };
     let refuse = |mgr, why: String| {
-        println!("ERASE: the install-config's erase word ({source}) is not run: {why}; nothing erased (#788)");
+        println!("ERASE: the erase word ({source}) is not run: {why}; nothing erased (#788)");
         tracing::warn!("erase word ({source}) not run: {why} (#788)");
         Ok((mgr, Ran::Refused(why)))
     };
@@ -186,37 +374,31 @@ pub async fn run(mgr: crate::volume::VolumeManager, staged: &[&str]) -> anyhow::
         Ok(None) => return Ok((mgr, Ran::None)),
         Err(e) => return refuse(mgr, format!("it does not read: {e}")),
     };
-    if w.volume != VOLUME {
-        return refuse(mgr, format!("it names {}, and the word erases {VOLUME} alone", w.volume));
-    }
-    let Some(id) = w.id.clone() else {
-        return refuse(mgr, "it has no id, so it could not be run only once".into());
+    let id = match check(&w) {
+        Ok(id) => id,
+        Err(why) => return refuse(mgr, why),
     };
-    let Some(store) = state_store(&mgr).await else {
+    let Some(store) = store else {
         return refuse(mgr, "this node has no stormblock-state to record it in".into());
     };
     let mut record: Record =
         store.get(RECORD).await.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let prior = record.get(&id).cloned();
-    if let Some(o) = prior.as_ref().filter(|o| o.state != "running") {
+    if let Some(o) = prior.as_ref().filter(|o| matches!(o.state.as_str(), "done" | "absent")) {
         println!("ERASE: word {id} ({}) was run at {} ({}): not again (#788)", o.volume, o.at, o.state);
         return Ok((mgr, Ran::AlreadyDone));
     }
+    // A run cut part-way is finished whatever the guards say now.
+    let prior = prior.filter(|o| o.state == "running");
     if prior.is_none()
         && serves_boot_claims(store.get("synonyms.json").await.as_deref())
         && w.appliance.as_deref() != Some(APPLIANCE_ALLOWED)
     {
-        return refuse(
-            mgr,
-            format!(
-                "this node is an appliance (it serves other machines' boot claims) and the word has no \
-                 'appliance: {APPLIANCE_ALLOWED}', the owner's word; erasing {VOLUME} here loses its CA"
-            ),
-        );
+        return refuse(mgr, appliance_refusal());
     }
 
     let vm = Arc::new(crate::fs::template::VmLock::new(mgr));
-    let ran = lay_again(&vm, &store, &mut record, &id, &source, prior).await;
+    let ran = lay_again(&vm, store, &mut record, &id, &source, prior).await;
     let mgr = Arc::try_unwrap(vm)
         .ok()
         .and_then(crate::lockwatch::TrackedMutex::into_inner)
@@ -262,6 +444,7 @@ async fn lay_again(
         state: "running".into(),
         source: source.into(),
         from: from.clone(),
+        why: None,
         slots: prior.as_ref().map(|o| o.slots).unwrap_or(0),
         bytes: prior.as_ref().map(|o| o.bytes).unwrap_or(0),
         at: now(),

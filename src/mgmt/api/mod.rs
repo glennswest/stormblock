@@ -16,6 +16,7 @@ pub mod rebuilds;
 pub mod scrub;
 pub mod erasures;
 pub mod release_erase;
+pub mod erase_word;
 pub mod usage;
 #[cfg(feature = "stormfs-data")]
 pub mod stormfs;
@@ -876,6 +877,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .nest("/api/v1/erasures", erasures::router(state.clone()))
         .nest("/api/v1/rollback", crate::mgmt::rollback::router(state.clone()))
         .nest("/api/v1/release", release_erase::router(state.clone()))
+        .nest("/api/v1/erase-word", erase_word::router(state.clone()))
         .nest("/api/v1/synonyms", synonyms::router(state.clone()))
         .nest("/api/v1/boothost", boothost::router(state.clone()))
         .nest("/api/v1/system", system::router(state.clone()))

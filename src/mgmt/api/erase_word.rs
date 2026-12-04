@@ -1,0 +1,147 @@
+//! `/api/v1/erase-word` (#791): the erase word (#788) delivered to a running
+//! node with no shell, and what boot-local did with it, readable from
+//! outside.
+//!
+//! A node rebooted onto its own disk stages no forge claim, and its own
+//! install-config sits on a filesystem the node has mounted, which the engine
+//! does not write under it. So the word asked here is kept in the engine's
+//! state, captured to `stormblock-state` before the answer, as a release
+//! ticket is (#291). `boot-local` reads it at the next boot from the node's
+//! own disk, after the staged install-configs and before the node's own
+//! install-config, and runs it on the same path and the same terms.
+//!
+//! - `PUT {volume: "stormcert-data", id, appliance?: "allowed"}`
+//!   (destructive): 202, the word kept for the next boot. 400 for a word the
+//!   boot would refuse (another volume, no id, an id not of `A-Za-z0-9._-`);
+//!   409 `appliance` on a node with boothost records and no `appliance:
+//!   allowed`, `already_run` for an id recorded `done`, `not_a_node` with no
+//!   state volume.
+//! - `GET`: the word waiting (`pending`), each id's outcome
+//!   (`erase-words.json`: running, done, absent, refused and why), and what
+//!   the last boot did, a word or none (`erase-word-last.json`: the outcome,
+//!   the source, why, every place it looked).
+//! - `DELETE` (destructive): the waiting word cancelled.
+
+use std::sync::Arc;
+
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::erase_word::{self as ew, Last, Pending, Record, Word};
+use crate::mgmt::auth::Caller;
+use crate::mgmt::AppState;
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new().route("/", get(status).put(ask).delete(cancel)).with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskRequest {
+    pub volume: String,
+    pub id: String,
+    #[serde(default)]
+    pub appliance: Option<String>,
+}
+
+fn answer(code: StatusCode, c: &str, message: String) -> Response {
+    (code, Json(json!({"code": c, "message": message}))).into_response()
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(state: &AppState, name: &str) -> Option<T> {
+    let dir = state.config.management.data_dir.as_deref()?;
+    serde_json::from_slice(&std::fs::read(std::path::Path::new(dir).join(name)).ok()?).ok()
+}
+
+async fn write_pending(state: &AppState, p: &Pending) -> Result<(), String> {
+    let dir = state.config.management.data_dir.as_deref().ok_or("no data directory")?;
+    let store = state.state_store.get().ok_or("no state volume")?;
+    ew::keep(std::path::Path::new(dir), store, p).await
+}
+
+async fn appliance(state: &AppState) -> bool {
+    !state.synonyms.read().await.hosts().is_empty()
+}
+
+async fn status(State(state): State<Arc<AppState>>) -> Response {
+    let word: Option<Pending> = read_json(&state, ew::PENDING);
+    let record: Record = read_json(&state, ew::RECORD).unwrap_or_default();
+    let last: Option<Last> = read_json(&state, ew::LAST);
+    Json(json!({
+        "pending": word.as_ref().is_some_and(Pending::pending),
+        "word": word,
+        "record": record,
+        "last": last,
+        "runs_here": state.state_store.get().is_some(),
+        "appliance": appliance(&state).await,
+    }))
+    .into_response()
+}
+
+async fn ask(
+    State(state): State<Arc<AppState>>,
+    caller: Option<Extension<Caller>>,
+    Json(req): Json<AskRequest>,
+) -> Response {
+    let w = Word { volume: req.volume, id: Some(req.id), appliance: req.appliance };
+    let id = match ew::check(&w) {
+        Ok(id) => id,
+        Err(why) => return answer(StatusCode::BAD_REQUEST, "invalid", format!("the boot would refuse this word: {why}")),
+    };
+    if state.state_store.get().is_none() {
+        return answer(
+            StatusCode::CONFLICT,
+            "not_a_node",
+            format!(
+                "the word runs at the next boot of a stormcos node from its own disk; this engine has no {} volume",
+                crate::release_erase::STATE_VOLUME
+            ),
+        );
+    }
+    let record: Record = read_json(&state, ew::RECORD).unwrap_or_default();
+    if let Some(o) = record.get(&id).filter(|o| matches!(o.state.as_str(), "done" | "absent")) {
+        return answer(
+            StatusCode::CONFLICT,
+            "already_run",
+            format!("word {id} was run at {} ({}); a word runs once: ask with a new id", o.at, o.state),
+        );
+    }
+    if appliance(&state).await && w.appliance.as_deref() != Some(ew::APPLIANCE_ALLOWED) {
+        return answer(StatusCode::CONFLICT, "appliance", ew::appliance_refusal());
+    }
+    let replaced = read_json::<Pending>(&state, ew::PENDING).filter(|p| p.pending() && p.id != id).map(|p| p.id);
+    let p = Pending {
+        volume: w.volume,
+        id: id.clone(),
+        appliance: w.appliance,
+        state: "pending".into(),
+        asked_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        asked_by: caller.map(|Extension(c)| c.0).unwrap_or_else(|| "admin".into()),
+    };
+    if let Err(e) = write_pending(&state, &p).await {
+        return answer(StatusCode::INTERNAL_SERVER_ERROR, "word", e);
+    }
+    println!("ERASE: word {id} ({}) kept by {}: runs at the next boot from this node's disk (#791)", p.volume, p.asked_by);
+    tracing::warn!("erase word {id} ({}) asked by {}: runs at the next boot (#791)", p.volume, p.asked_by);
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"word": p, "replaced": replaced, "runs": "at the next boot from this node's disk"})),
+    )
+        .into_response()
+}
+
+async fn cancel(State(state): State<Arc<AppState>>) -> Response {
+    let Some(mut p) = read_json::<Pending>(&state, ew::PENDING).filter(Pending::pending) else {
+        return answer(StatusCode::NOT_FOUND, "no_word", "no erase word is waiting".into());
+    };
+    p.state = "cancelled".into();
+    match write_pending(&state, &p).await {
+        Ok(()) => Json(json!({"word": p})).into_response(),
+        Err(e) => answer(StatusCode::INTERNAL_SERVER_ERROR, "word", e),
+    }
+}

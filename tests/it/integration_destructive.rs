@@ -1237,6 +1237,95 @@ async fn a_release_erase_is_planned_recorded_for_the_next_boot_and_refused_where
     assert_eq!(call(&n, M::DELETE, "/release", Some(ADMIN), None).await, 404);
 }
 
+/// #791: the erase word delivered to a running node through the API: the
+/// admin's, checked by the boot's own rules, refused on an appliance without
+/// the owner's word, kept in the state volume before the answer, cancelled
+/// by DELETE; GET shows the word, each id's outcome and the last boot.
+#[tokio::test]
+async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
+    use reqwest::Method as M;
+    let n = node(false, None).await;
+    let put = |tok: &'static str, body: Value| {
+        let base = n.base.clone();
+        async move {
+            let r = reqwest::Client::new().put(format!("{base}/erase-word")).bearer_auth(tok).json(&body).send().await.unwrap();
+            let code = r.status().as_u16();
+            (code, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let get = || {
+        let base = n.base.clone();
+        async move {
+            reqwest::Client::new().get(format!("{base}/erase-word")).bearer_auth(ADMIN).send().await.unwrap().json::<Value>().await.unwrap()
+        }
+    };
+    let word = json!({"volume": "stormcert-data", "id": "c2nr0q2-1711-3"});
+
+    // Destructive: never the node token.
+    assert_eq!(call(&n, M::PUT, "/erase-word", Some(NODE), Some(word.clone())).await, 401);
+    // An engine with no state volume runs no boot word.
+    let (code, body) = put(ADMIN, word.clone()).await;
+    assert_eq!((code, body["code"].as_str()), (409, Some("not_a_node")), "{body}");
+    let state_dir = TempDir::new().unwrap();
+    let _ = n.state.state_store.set(Arc::new(stormblock::state::StateStore::in_dir(state_dir.path())));
+
+    // What the boot would refuse is refused here.
+    for bad in [
+        json!({"volume": "fastetcd-data", "id": "a"}),
+        json!({"volume": "stormcert-data", "id": ""}),
+        json!({"volume": "stormcert-data", "id": "a b"}),
+        json!({"volume": "stormcert-data", "id": "a", "appliance": "yes"}),
+    ] {
+        let (code, body) = put(ADMIN, bad.clone()).await;
+        assert_eq!((code, body["code"].as_str()), (400, Some("invalid")), "{bad}: {body}");
+    }
+    let (code, _) = put(ADMIN, json!({"volume": "stormcert-data", "id": "a", "force": true})).await;
+    assert!(code == 400 || code == 422, "an unknown field: {code}");
+
+    // An appliance: only with the owner's word.
+    n.state.synonyms.write().await.set_aliases("server7", &[]).unwrap();
+    let (code, body) = put(ADMIN, word.clone()).await;
+    assert_eq!((code, body["code"].as_str()), (409, Some("appliance")), "{body}");
+    assert_eq!(get().await["appliance"], true);
+    let mut allowed = word.clone();
+    allowed["appliance"] = json!("allowed");
+    let (code, body) = put(ADMIN, allowed).await;
+    assert_eq!(code, 202, "{body}");
+    assert_eq!(body["word"]["appliance"], "allowed");
+    n.state.synonyms.write().await.remove_host("server7").unwrap();
+
+    // Kept: in the data directory and captured to the state volume.
+    let (code, body) = put(ADMIN, word.clone()).await;
+    assert_eq!(code, 202, "{body}");
+    assert_eq!(body["word"]["state"], "pending");
+    assert_eq!(body["word"]["id"], "c2nr0q2-1711-3");
+    let kept: Value = serde_json::from_slice(&std::fs::read(state_dir.path().join("erase-word.json")).unwrap()).unwrap();
+    assert_eq!((kept["id"].as_str(), kept["state"].as_str()), (Some("c2nr0q2-1711-3"), Some("pending")));
+    let g = get().await;
+    assert_eq!(g["pending"], true, "{g}");
+    assert_eq!(g["runs_here"], true);
+    assert!(g["last"].is_null(), "no boot has looked yet: {g}");
+
+    // Cancelled: written, not removed.
+    assert_eq!(call(&n, M::DELETE, "/erase-word", Some(NODE), None).await, 401);
+    assert_eq!(call(&n, M::DELETE, "/erase-word", Some(ADMIN), None).await, 200);
+    let kept: Value = serde_json::from_slice(&std::fs::read(state_dir.path().join("erase-word.json")).unwrap()).unwrap();
+    assert_eq!(kept["state"], "cancelled");
+    assert_eq!(get().await["pending"], false);
+    assert_eq!(call(&n, M::DELETE, "/erase-word", Some(ADMIN), None).await, 404);
+
+    // An id a boot recorded done is not asked again.
+    let data_dir = n.state.config.management.data_dir.clone().unwrap();
+    std::fs::write(
+        std::path::Path::new(&data_dir).join("erase-words.json"),
+        serde_json::to_vec(&json!({"c2nr0q2-1711-3": {"volume": "stormcert-data", "state": "done", "source": "x", "at": 1}})).unwrap(),
+    )
+    .unwrap();
+    let (code, body) = put(ADMIN, word.clone()).await;
+    assert_eq!((code, body["code"].as_str()), (409, Some("already_run")), "{body}");
+    assert_eq!(get().await["record"]["c2nr0q2-1711-3"]["state"], "done");
+}
+
 /// #709 (finding d893aaefa0ff): a Volume patched on the engine's kube
 /// surface is the admin's, as the REST `…/seal` and PATCH are. The node token
 /// can neither open a golden again (`sealed: false`), nor seal a live volume,

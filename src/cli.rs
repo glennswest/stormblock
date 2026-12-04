@@ -18965,6 +18965,109 @@ mod release_erase_tests {
         assert_eq!(file(&mgr, "stormcert-data", "/ca/ca.key").await, None);
     }
 
+    /// #791: the word delivered to a running node with no shell, through
+    /// the API's path (`erase_word::keep`: the engine's data directory
+    /// captured to `stormblock-state`), then reboots from the node's own
+    /// disk: erased once; the next boot does nothing; every boot says what it
+    /// did, a word or none, in `erase-word-last.json`.
+    #[tokio::test]
+    async fn an_erase_word_kept_through_the_api_runs_once_across_reboots() {
+        use crate::erase_word::{keep, run, Last, Pending, Ran, LAST, PENDING, RECORD};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.slab").display().to_string();
+        let engine_dir = dir.path().join("engine");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        let old_cert;
+        {
+            let dev = Arc::new(FileDevice::open_with_capacity(&path, 512 * 1024 * 1024).await.unwrap()) as Arc<dyn BlockDevice>;
+            let slab = Slab::format_with(
+                dev,
+                SlabFormat::new(SLOT, StorageTier::Hot).with_role(SlabRole::Data).with_metadata(8 * 1024 * 1024),
+            )
+            .await
+            .unwrap();
+            let sid = slab.slab_id();
+            let mut mgr = VolumeManager::new(SLOT);
+            mgr.add_slab(slab).await;
+            mgr.keep_metadata_in_first(&[sid]);
+            let g_state = golden(&mut mgr, "stormcos-state.golden", &[("/config/stormcos.toml", "[node]\n")], Origin::Release).await;
+            let g_engine = golden(&mut mgr, "stormblock-state.golden", &[("/engine/.keep", "")], Origin::Release).await;
+            let g_cert = golden(&mut mgr, "golden-stormcert-data", &[], Origin::Release).await;
+            // The node's own install-config has no word: the API is the route.
+            clone_of(&mut mgr, g_state, "stormcos-state", Origin::Release, &[("/config/install-config.yaml", "sshKey: x\n")]).await;
+            let engine = clone_of(&mut mgr, g_engine, "stormblock-state", Origin::Release, &[]).await;
+            old_cert = clone_of(&mut mgr, g_cert, "stormcert-data", Origin::Release, &[("/ca/ca.key", "the node CA's key")]).await;
+            mgr.persist().await;
+
+            // A boot with no word says so.
+            let (m, ran) = run(mgr, &[]).await.unwrap();
+            assert_eq!(ran, Ran::None);
+            mgr = m;
+            let store = crate::state::StateStore::open_volume(mgr.get_volume(&engine).unwrap()).await;
+            let last: Last = serde_json::from_slice(&store.get(LAST).await.unwrap()).unwrap();
+            assert_eq!(last.outcome, "none");
+            assert_eq!(last.read, ["stormblock-state:erase-word.json", "stormcos-state:/config/install-config.yaml"]);
+
+            // The running engine is asked (PUT /api/v1/erase-word).
+            let p = Pending {
+                volume: "stormcert-data".into(),
+                id: "c2nr0q2-1711-3".into(),
+                appliance: None,
+                state: "pending".into(),
+                asked_at: 1,
+                asked_by: "admin".into(),
+            };
+            keep(&engine_dir, &store, &p).await.unwrap();
+            mgr.persist().await;
+        }
+
+        // Reboot: the word runs.
+        let paths = vec![path.clone()];
+        let (mgr, _) = open_slabs_resuming(&paths, None, true).await.unwrap();
+        assert!(file(&mgr, "stormcert-data", "/ca/ca.key").await.is_some());
+        let (mgr, ran) = run(mgr, &[]).await.unwrap();
+        let Ran::Done(o) = &ran else { panic!("{ran:?}") };
+        assert_eq!((o.state.as_str(), o.source.as_str()), ("done", "stormblock-state:erase-word.json"));
+        assert!(mgr.get_volume_handle(&old_cert).is_none(), "the old one deleted");
+        assert_eq!(file(&mgr, "stormcert-data", "/ca/ca.key").await, None, "empty: the CA is gone");
+        let new = mgr.find_volume("stormcert-data").await.unwrap();
+        let store = crate::state::StateStore::open_volume(mgr.get_volume(&mgr.find_volume("stormblock-state").await.unwrap()).unwrap()).await;
+        let last: Last = serde_json::from_slice(&store.get(LAST).await.unwrap()).unwrap();
+        assert_eq!((last.outcome.as_str(), last.id.as_deref()), ("done", Some("c2nr0q2-1711-3")));
+        let p: Pending = serde_json::from_slice(&store.get(PENDING).await.unwrap()).unwrap();
+        assert_eq!(p.state, "ran", "the API's word taken");
+
+        // Reboot again: nothing.
+        drop(mgr);
+        let (mgr, _) = open_slabs_resuming(&paths, None, true).await.unwrap();
+        let (mgr, ran) = run(mgr, &[]).await.unwrap();
+        assert_eq!(ran, Ran::None, "the API's word is taken, the install-config has none");
+        assert_eq!(mgr.find_volume("stormcert-data").await, Some(new), "not erased again");
+        let store = crate::state::StateStore::open_volume(mgr.get_volume(&mgr.find_volume("stormblock-state").await.unwrap()).unwrap()).await;
+        let rec: crate::erase_word::Record = serde_json::from_slice(&store.get(RECORD).await.unwrap()).unwrap();
+        assert_eq!(rec["c2nr0q2-1711-3"].state, "done");
+
+        // The same word put back pending (an engine restored from an older
+        // capture): its id keeps it from running again.
+        let mut again = p.clone();
+        again.state = "pending".into();
+        store.put(PENDING, serde_json::to_vec(&again).unwrap()).await.unwrap();
+        let (mgr, ran) = run(mgr, &[]).await.unwrap();
+        assert_eq!(ran, Ran::AlreadyDone);
+        assert_eq!(mgr.find_volume("stormcert-data").await, Some(new));
+
+        // A refused word is recorded by id with why, and readable.
+        let bad = dir.path().join("install-config.yaml");
+        std::fs::write(&bad, "erase:\n  volume: fastetcd-data\n  id: wrong-1\n").unwrap();
+        let (_mgr, ran) = run(mgr, &[bad.to_str().unwrap()]).await.unwrap();
+        assert!(matches!(ran, Ran::Refused(_)));
+        let rec: crate::erase_word::Record = serde_json::from_slice(&store.get(RECORD).await.unwrap()).unwrap();
+        assert_eq!(rec["wrong-1"].state, "refused");
+        assert!(rec["wrong-1"].why.as_deref().is_some_and(|w| w.contains("stormcert-data alone")));
+        let last: Last = serde_json::from_slice(&store.get(LAST).await.unwrap()).unwrap();
+        assert_eq!(last.outcome, "refused");
+    }
+
     #[tokio::test]
     async fn a_release_keeps_the_releases_goldens_and_the_record_and_lays_the_rest_fresh() {
         let dir = tempfile::tempdir().unwrap();

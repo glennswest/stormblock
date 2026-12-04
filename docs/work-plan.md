@@ -264,6 +264,18 @@ stormboot-serve's `Intent`. Laid → `local`.
 check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 (38, outside check.sh, #725) passed.
 
+## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
+
+C2NR0Q2 (stormcos#1711 step 3): the word was put in forge's boothost install-config and the node got a BMC reboot. It booted its own disk, so forge's claim was never staged. The node's own install-config needs a shell. Nothing said whether boot-local saw a word.
+
+Done:
+- `PUT /api/v1/erase-word` keeps the word as `erase-word.json` in the data dir, captured to `stormblock-state` before the 202, as a release ticket is. The engine does not write the node's own install-config: it sits on an ext4 the node has mounted.
+- boot-local's sources: staged, then the API's word, then `stormcos-state:/config/install-config.yaml`. The API's word is marked `ran` once a boot takes it.
+- The rules are shared (`erase_word::check`) by the API and the boot. The API also refuses an appliance, an id already done, or an engine with no state.
+- Every boot says what it did, even with no word: `ERASE:` on the console, `erase-word-last.json` (where it looked), and `refused` with why in `erase-words.json`. `GET` reads them.
+
+Check: check.sh and a test round. Then stormcos#1711 runs step 3 with the PUT.
+
 ## #788 — the install-config's erase word: stormcert-data laid again empty (2026-12-04, P0)
 
 Owner: "Just to erase stormcert data", by an install-config word for both triggers (live and a stormbootx maintenance boot), consumed once.

@@ -212,9 +212,35 @@ erase:
   boot's install-config (`/run/stormblock/install-config.yaml`, the media's,
   or `install-config.forge.yaml`, forge's).
 
-`boot-local` reads the staged copies first, then the node's own, which it
-reads straight off `stormcos-state` before anything is mounted. Never
-`--force`, never a kernel argument.
+- **Through the engine's API, with no shell (#791):** `PUT
+  /api/v1/erase-word {volume: "stormcert-data", id, appliance?}` (the admin
+  token, or a certificate a review allows), then reboot. A node rebooted onto
+  its own disk stages no forge claim, and the node's own install-config sits
+  on a filesystem the node has mounted, so this is the route onto a running
+  node. The engine keeps the word in its state, captured to
+  `stormblock-state` before the 202, as a release ticket is.
+  - 400: the boot would refuse the word (another volume, no id, an id not of
+    `A-Za-z0-9._-`, `appliance` other than `allowed`).
+  - 409 `appliance`: the node has boothost records and the word has no
+    `appliance: allowed`.
+  - 409 `already_run`: the id was recorded `done`.
+  - 409 `not_a_node`: there is no state volume.
+  - `DELETE` cancels the waiting word.
+
+`boot-local` reads the staged copies first, then the API's word, then the
+node's own install-config, which it reads straight off `stormcos-state`
+before anything is mounted. Never `--force`, never a kernel argument.
+
+**What happened, from outside (#791).** Every boot from the node's own disk
+says what it did with the word, even when there was none. The console and
+the log say `ERASE: no erase word this boot (read: …)`, or the refusal and
+why, or `ERASE: done`. It is also recorded in `stormblock-state`, where
+`GET /api/v1/erase-word` reads it:
+- `last`: the last boot's outcome (`none`, `refused`, `already`, `done`,
+  `absent`, `failed`), the id and source, why, and every place it looked;
+- `record`: each id's outcome, `refused` and why included;
+- `word`: the word waiting from the API, `pending` until a boot takes it
+  (`ran`).
 
 **When:** on a boot from the node's own disk, right after a release ticket,
 before anything is resolved, exported or mounted.
@@ -229,13 +255,14 @@ empty. The console says `ERASE: done: stormcert-data laid again empty from
 carries the same to syslog.
 
 **Once.** Each id's outcome is kept in `stormblock-state`
-(`erase-words.json`: `done`, or `absent` when there was no such volume).
+(`erase-words.json`: `done`, `absent` when there was no such volume, or
+`refused` and why).
 `running` is written with the golden before the delete, so a boot cut
 part-way lays the volume on the next one, and never leaves it missing. A
 step that fails after that stops the boot; the next boot finishes it.
 
-**Refused** (said on the console; nothing erased and nothing recorded, so a
-corrected word under the same id runs):
+**Refused** (said on the console and recorded `refused` with why, nothing
+erased; a corrected word under the same id still runs):
 - any volume but `stormcert-data`;
 - a word with no `id`;
 - an **appliance** without `appliance: allowed`. An appliance is a node whose

@@ -4,6 +4,13 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-04
+- **feat:** #791 (stormcos#1711): the erase word reaches a running node with no shell, and what boot-local did with it can be read from outside.
+  - `PUT /api/v1/erase-word {volume, id, appliance?}` (destructive) keeps the word in the engine's state, captured to `stormblock-state` before the 202. `boot-local` reads it after the staged install-configs and before the node's own. A node rebooted onto its own disk stages no forge claim, which is why C2NR0Q2's word never ran. `DELETE` cancels.
+  - The API checks a word by the boot's rules (400), and refuses an appliance without `appliance: allowed`, an id already run, or an engine with no state volume (409).
+  - Every boot from the node's own disk says what it did, even with no word: `ERASE: no erase word this boot (read: …)`, and `erase-word-last.json` (outcome, id, source, why, where it looked). Refusals are recorded by id with why. `GET /api/v1/erase-word` reads all of it.
+  - Tests: `cli::release_erase_tests::an_erase_word_kept_through_the_api_runs_once_across_reboots`, `integration_destructive::an_erase_word_is_kept_for_the_next_boot_by_the_api`.
+
 ### 2026-12-03
 - **feat:** #788 (stormcos#1711): the install-config's `erase:` word lays `stormcert-data` again empty, once.
   - Both triggers, one path: the word in the running node's install-config (`/state/config/install-config.yaml`, read off `stormcos-state`) and then a reboot, or in a stormbootx maintenance boot's or forge claim's install-config.
