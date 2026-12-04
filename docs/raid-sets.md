@@ -233,3 +233,19 @@ re-added again, since its bitmap was never cleared. A set restarted while a
 member is out, or mid-re-add, takes the bitmap on disk back into memory, so
 a page write never clears what the member missed.
 
+## Recovery progress (#588)
+
+Each array's `status` (`GET /api/v1/arrays`, `…/{id}`) carries:
+- `margin`: members the set can still lose, which is `tolerated` less those
+  failed or rebuilding.
+- `redundancy_restored`: `true` once nothing is failed or rebuilding.
+- `rebuild` (the running or the last one): `done_bytes`, `total_bytes`,
+  `percent`, `rate_bytes_per_sec`, `eta_seconds` (while it runs),
+  `started_at`, `finished_at` (unix seconds), and `write_errors` (writes
+  onto a rebuilt drive that failed, each one failing that member).
+- `scrub`: the same rate, ETA and times, with `mismatches` and `repaired`.
+
+A member's view has `readd` and `resync_bytes` (#657). A rebuild's position
+is kept in the superblocks and resumed after a restart; its counters start
+again with the new run.
+

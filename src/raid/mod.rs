@@ -305,6 +305,12 @@ pub struct ArrayStatus {
     pub failed: usize,
     pub rebuilding: usize,
     pub tolerated: usize,
+    /// Members the set can still lose without losing data (#588): the
+    /// level's `tolerated` less those failed or rebuilding.
+    pub margin: usize,
+    /// Whether the set is back to its full redundancy (#588): nothing
+    /// failed, nothing rebuilding, the data whole.
+    pub redundancy_restored: bool,
     /// Bitmap chunks with writes that may be half done.
     pub dirty_chunks: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -896,6 +902,8 @@ impl RaidArray {
             failed,
             rebuilding,
             tolerated,
+            margin: tolerated.saturating_sub(failed + rebuilding),
+            redundancy_restored: state == "clean",
             dirty_chunks: self.bitmap.dirty_count(),
             rebuild: self.rebuild_progress.lock().unwrap().as_ref().map(|p| p.status()),
             scrub: self.scrub_progress.lock().unwrap().as_ref().map(|p| p.status()),
@@ -2358,6 +2366,9 @@ impl RaidArray {
         }
         for (t, d, bytes) in writes {
             if let Err(e) = d.write(DATA_OFFSET + moff, &bytes).await {
+                if let Some(p) = self.rebuild_progress.lock().unwrap().as_ref() {
+                    p.note_write_error();
+                }
                 self.fail_member(t, &format!("rebuild write at {moff}: {e}"));
                 continue;
             }

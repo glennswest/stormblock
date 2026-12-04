@@ -6,7 +6,17 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Seconds left at `rate` for what is left of `total` (#588); none when the
+/// run is not going or has no rate yet.
+fn eta(done: u64, total: u64, rate: u64, running: bool) -> Option<u64> {
+    (running && rate > 0).then(|| total.saturating_sub(done) / rate)
+}
 
 use serde::Serialize;
 
@@ -22,6 +32,16 @@ pub struct RebuildStatus {
     pub running: bool,
     /// Bytes a second since it started.
     pub rate_bytes_per_sec: u64,
+    /// Seconds left at that rate, while it runs (#588).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    /// When it started and ended (unix seconds, #588).
+    pub started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    /// Writes onto a rebuilt drive that failed during the run, each failing
+    /// that member (#588).
+    pub write_errors: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -37,6 +57,9 @@ pub struct RebuildProgress {
     finished: AtomicBool,
     error: Mutex<Option<String>>,
     started: Instant,
+    started_at: u64,
+    finished_at: AtomicU64,
+    write_errors: AtomicU64,
 }
 
 impl RebuildProgress {
@@ -50,7 +73,15 @@ impl RebuildProgress {
             finished: AtomicBool::new(false),
             error: Mutex::new(None),
             started: Instant::now(),
+            started_at: unix_now(),
+            finished_at: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
         })
+    }
+
+    /// A write onto a rebuilt drive failed (#588).
+    pub fn note_write_error(&self) {
+        self.write_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_done(&self, bytes: u64) {
@@ -78,6 +109,7 @@ impl RebuildProgress {
 
     pub fn finish(&self, error: Option<String>) {
         *self.error.lock().unwrap() = error;
+        self.finished_at.store(unix_now(), Ordering::SeqCst);
         self.finished.store(true, Ordering::SeqCst);
     }
 
@@ -91,13 +123,19 @@ impl RebuildProgress {
 
     pub fn status(&self) -> RebuildStatus {
         let secs = self.started.elapsed().as_secs_f64().max(0.001);
+        let rate = ((self.done() - self.start.min(self.done())) as f64 / secs) as u64;
+        let running = !self.is_finished();
         RebuildStatus {
             slots: self.slots.clone(),
             done_bytes: self.done(),
             total_bytes: self.total_bytes,
             percent: (self.percent() * 10.0).round() / 10.0,
-            running: !self.is_finished(),
-            rate_bytes_per_sec: ((self.done() - self.start.min(self.done())) as f64 / secs) as u64,
+            running,
+            rate_bytes_per_sec: rate,
+            eta_seconds: eta(self.done(), self.total_bytes, rate, running),
+            started_at: self.started_at,
+            finished_at: Some(self.finished_at.load(Ordering::SeqCst)).filter(|t| *t > 0),
+            write_errors: self.write_errors.load(Ordering::Relaxed),
             error: self.error(),
         }
     }
@@ -114,6 +152,14 @@ pub struct ScrubStatus {
     /// Stripes (or mirror units) whose members disagreed.
     pub mismatches: u64,
     pub repaired: u64,
+    /// Bytes a second since it started, and seconds left at that rate
+    /// while it runs (#588).
+    pub rate_bytes_per_sec: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    pub started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -131,6 +177,9 @@ pub struct ScrubProgress {
     cancelled: AtomicBool,
     finished: AtomicBool,
     error: Mutex<Option<String>>,
+    started: Instant,
+    started_at: u64,
+    finished_at: AtomicU64,
 }
 
 impl ScrubProgress {
@@ -144,6 +193,9 @@ impl ScrubProgress {
             cancelled: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             error: Mutex::new(None),
+            started: Instant::now(),
+            started_at: unix_now(),
+            finished_at: AtomicU64::new(0),
         })
     }
 
@@ -180,6 +232,7 @@ impl ScrubProgress {
 
     pub fn finish(&self, error: Option<String>) {
         *self.error.lock().unwrap() = error;
+        self.finished_at.store(unix_now(), Ordering::SeqCst);
         self.finished.store(true, Ordering::SeqCst);
     }
 
@@ -188,11 +241,17 @@ impl ScrubProgress {
     }
 
     pub fn status(&self) -> ScrubStatus {
+        let rate = (self.done() as f64 / self.started.elapsed().as_secs_f64().max(0.001)) as u64;
+        let running = !self.is_finished();
         ScrubStatus {
+            rate_bytes_per_sec: rate,
+            eta_seconds: eta(self.done(), self.total_bytes, rate, running),
+            started_at: self.started_at,
+            finished_at: Some(self.finished_at.load(Ordering::SeqCst)).filter(|t| *t > 0),
             done_bytes: self.done(),
             total_bytes: self.total_bytes,
             percent: (self.percent() * 10.0).round() / 10.0,
-            running: !self.is_finished(),
+            running,
             repair: self.repair,
             mismatches: self.found(),
             repaired: self.repaired(),
@@ -253,5 +312,27 @@ mod tests {
         assert!((s.percent - 25.0).abs() < 0.01);
         p.cancel();
         assert!(p.is_cancelled());
+    }
+
+    /// #588: a run says its rate, time left, when it started and ended, and
+    /// the write errors it met.
+    #[test]
+    fn a_run_says_its_eta_times_and_errors() {
+        assert_eq!(eta(25, 100, 5, true), Some(15));
+        assert_eq!(eta(25, 100, 0, true), None, "no rate yet");
+        assert_eq!(eta(25, 100, 5, false), None, "not running");
+        let p = RebuildProgress::new(vec![1], 1000, 0);
+        p.note_write_error();
+        let s = p.status();
+        assert!(s.running && s.started_at > 0 && s.finished_at.is_none());
+        assert_eq!(s.write_errors, 1);
+        p.finish(None);
+        let s = p.status();
+        assert!(!s.running && s.finished_at.is_some() && s.eta_seconds.is_none());
+        let sc = ScrubProgress::new(1000, false);
+        sc.advance_bytes(500);
+        assert!(sc.status().started_at > 0);
+        sc.finish(None);
+        assert!(sc.status().finished_at.is_some());
     }
 }

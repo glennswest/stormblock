@@ -802,12 +802,17 @@ async fn a_missing_member_is_re_added_while_the_set_runs() {
         let back: Arc<dyn BlockDevice> = mems[0].clone();
 
         // Gone and back with nothing written meanwhile: nothing is copied.
+        let full = a.status().tolerated;
         assert!(a.fail_member_missing(0, "test: cable pulled"), "{level}");
         assert!(a.keeps_bitmap(), "{level}");
+        let st = a.status();
+        assert_eq!((st.margin, st.redundancy_restored), (full - 1, false), "{level} (#588)");
         a.readd(0, back.clone()).await.unwrap();
         wait_replaced(&a).await;
         let v = &a.members_view()[0];
         assert_eq!((v.state, v.resync_bytes), (RaidMemberState::Active, 0), "{level}: nothing marked, nothing copied");
+        let st = a.status();
+        assert_eq!((st.margin, st.redundancy_restored), (full, true), "{level}: redundancy back (#588)");
 
         // Gone, written meanwhile and during the copy: what is marked is copied.
         assert!(a.fail_member_missing(0, "test: cable pulled again"), "{level}");
