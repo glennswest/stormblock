@@ -333,7 +333,7 @@ Fix:
 5. `direct::waiting`: each drive's unanswered requests, counted on the
    callers' side, named on `lock: STUCK` and `ublk: HUNG`.
 
-Check: check.sh ALL PASS at 407f8adb (1682 tests; the lost-wake test served at 0.207 s on a 200 ms backstop, a real ring). Test round next.
+Check: check.sh ALL PASS at 407f8adb (1682 tests; the lost-wake test served at 0.207 s on a 200 ms backstop, a real ring). Test rounds passed: pvetest1 b9b143b682 and pvetest2 7c03133f2d (5 passed, 0 failed each). Closed 2026-12-03; a recurrence reopens it, and its STUCK/HUNG line now names the drive.
 
 ## #757 — boot-helper rows demanded into the node registry every 10 s (2026-11-26, P1) — NOT IN THIS REPO
 
