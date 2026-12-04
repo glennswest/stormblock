@@ -185,8 +185,6 @@ flashrom -p internal -w coreboot.rom
 reboot
 ```
 
-Or via BMC if the board supports IPMI firmware update.
-
 ### Phase 5: Multi-host fleet
 
 Each server gets its own coreboot ROM with its specific iSCSI target config baked in (or reads from NVRAM). The `install-fedora-iscsi.sh` script is extended to also build the coreboot ROM.

@@ -4,6 +4,10 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 
 
+## #770 — a claim with no run in docs/history/linuxboot-iscsi-spec.md (2026-12-03)
+
+The line "Or via BMC if the board supports IPMI firmware update" (line 188, Phase 4 of a superseded design) is removed: no BMC flash was built or run. A doc change only. check.sh is run on the commit; the issue closes by the nightly sweep, or by hand once it passes.
+
 ## #776 — forge → forge1 replication speed: measure, then fix the slowest steps (2026-12-03, P1)
 
 **Measured (read-only: stormcentral's syslog and /metrics; forge1 off since 2026-12-03 20:52Z, stormcentral#2047).**
