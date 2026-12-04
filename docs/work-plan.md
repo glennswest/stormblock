@@ -316,7 +316,7 @@ Fix:
 5. `direct::waiting`: each drive's unanswered requests, counted on the
    callers' side, named on `lock: STUCK` and `ublk: HUNG`.
 
-Check: check.sh, and a test round.
+Check: check.sh ALL PASS at 407f8adb (1682 tests; the lost-wake test served at 0.207 s on a 200 ms backstop, a real ring). Test round next.
 
 ## #757 — boot-helper rows demanded into the node registry every 10 s (2026-11-26, P1) — NOT IN THIS REPO
 
