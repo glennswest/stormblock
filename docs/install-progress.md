@@ -102,8 +102,15 @@ first boot off the disk.
   `formatting (full) 57.6%, about 5h 17m left, 7h 12m so far`, or the card
   path's), moved on by the time since that line was written.
 - `eta_s` / `eta`: the latest drive's, while drives format.
-- `health`: in-band IPMI readings (inlet, exhaust, CPU, fans, watts) land
-  here with stormipmi#111.
+- `health` (#632): stormipmi's in-band strip on this node, asked at
+  `http://127.0.0.1:9097/api/v1/node/health` (open, read-only), at most once
+  every 10 s and given 1.5 s to answer. It carries `strip` (inlet, exhaust,
+  board, hottest CPU and DIMM each with `celsius`, `upperCritical` and
+  `status`; `fanMin`, `fanMax`, `watts`, `alerts`), `readAt`, `source` and
+  `error` (what to load when there is no IPMI device). It is `null` when
+  nothing on the node answers; there is no other source, neither forge nor
+  stormcentral. The page shows the strip above the tabs, each temperature
+  against its upper critical, and an alert in red.
 
 The console's lines stay as they are; the record is for the page (and for
 stormcentral's panel, stormcentral#1433, which reads the node's API). The
