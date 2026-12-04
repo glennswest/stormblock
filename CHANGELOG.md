@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #667: /init's read test runs the CLI at `RUST_LOG=warn`. Its `StormBlock starting` and `Config file not found` INFO lines no longer reach the console as `WARNING: storage:`. The `no SAS address` error was already gone: since #661, a drive with no SAS address is read through its own block device.
 - **fix:** #666: a reload of the TLS files (client CA, CRL, forge trust) no longer ends every open management connection.
   - A TLS connection whose client certificate proves the same under the new files is kept. One whose standing changed (newly trusted, revoked, no longer verified) and every plain one still ends after its request in flight (#483).
   - Both cases are said at debug.

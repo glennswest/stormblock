@@ -2727,7 +2727,7 @@ INV_HBA="${STORM_INV_HBA:-${STORM_STORMBLOCK:-/usr/sbin/stormblock} hba}"
 inv_card() { $INV_HBA "$@" 2>/dev/null || true; }
 inv_card_act() { $INV_HBA act "$@"; } # its exit code and stderr are the format's
 inv_card_linkrate() { $INV_HBA linkrate "$@"; } # the link-rate policy (#642): its line on stdout
-inv_card_readtest() { $INV_HBA read-test "$@"; } # the read test (#652): a line a step, `read-test …`
+inv_card_readtest() { RUST_LOG=warn $INV_HBA read-test "$@"; } # the read test (#652): a line a step, `read-test …`; the CLI's INFO lines (StormBlock starting, no config file) are no storage warnings (#667)
 inv_card_writecliff() { $INV_HBA write-cliff "$@"; } # the write cliff (#661): destructive, before a lay only
 inv_card_ready() { $INV_HBA ready "$@"; } # one round after a format (#620): one line; 0 Linux has it, 2 ready on the card, 3 not ready
 # A drive that answers and has no readable format (#595: forge1's three SAS
