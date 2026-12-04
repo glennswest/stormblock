@@ -264,7 +264,7 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 
 ## #773 — refuse a revoked node-CA client certificate from a live list (2026-12-03)
 
-stormcentral#1996's credentials (`CN=sc-cred-<name>`, `O=stormcentral:credential`) come from the apiserver's CSR API, so the node CA's CRL (#772's `tls_client_crl`) never lists one. Revoking in stormcentral today removes nothing.
+stormcentral#1996's credentials (`CN=sc-cred-<name>`, `O=stormcentral:credential`) come from the apiserver's CSR API. Since #772 they are named clients (scoped, reviewed, refused with no node-CA CRL), but stormcert's CRL (`tls_client_crl`) never lists them: the apiserver's signer issued them, not stormcert. Revoking in stormcentral today removes nothing. The first check.sh (4b97041c) failed only the new test, which had no CRL and no review answer, unlike a stormcos node; fixed.
 
 Done:
 - `mgmt::revoked_clients` reads the ConfigMap `storm-block/stormblock-revoked-clients` (keys: SHA-256 of the DER, hex) through `[management.kubernetes]` every 30 s, 10 s timeout; a 404 is an empty list.

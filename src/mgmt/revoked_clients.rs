@@ -3,8 +3,9 @@
 //!
 //! stormcentral issues a tool a credential through the apiserver's CSR API:
 //! `CN=sc-cred-<name>`, `O=stormcentral:credential`, signed by the node CA.
-//! The apiserver's CA publishes no CRL and a Kubernetes client certificate
-//! cannot be revoked there, so `tls_client_crl` (#772) never lists one. On
+//! It is a named client (#772), but the apiserver's signer issued it, not
+//! stormcert, so stormcert's CRL (`tls_client_crl`) never lists it, and a
+//! Kubernetes client certificate cannot be revoked at the apiserver. On
 //! `forge credential revoke` stormcentral writes the certificate's SHA-256
 //! (of its DER) into a ConfigMap instead:
 //!

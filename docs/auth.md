@@ -675,10 +675,12 @@ the same user:
 ### The live revocation list (#773)
 
 stormcentral's named credentials (stormcentral#1996: `CN=sc-cred-<name>`,
-`O=stormcentral:credential`, issued through the apiserver's CSR API) come
-from the apiserver's CA, which publishes no CRL, so `tls_client_crl` never
-lists one. stormcentral revokes one by writing its SHA-256 (of the DER) into
-a ConfigMap:
+`O=stormcentral:credential`) are named clients here (#772: scoped, reviewed,
+refused with no node-CA CRL). They are issued through the apiserver's CSR
+API (signer `kubernetes.io/kube-apiserver-client`), by the node CA's key but
+not by stormcert, so stormcert's CRL (`tls_client_crl`) never lists one, and
+deleting the CSR revokes nothing. stormcentral revokes one by writing its
+SHA-256 (of the DER) into a ConfigMap:
 
 ```yaml
 apiVersion: v1

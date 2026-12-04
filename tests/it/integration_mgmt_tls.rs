@@ -1462,6 +1462,12 @@ async fn revocation_apiserver(
                 }
             }),
         )
+        // A named client's scope review (#772): allowed, as stormcos's RBAC
+        // would for a credential's scope.
+        .route(
+            "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+            axum::routing::post(|| async { Json(serde_json::json!({"status": {"allowed": true, "reason": "test"}})) }),
+        )
         .with_state((data, down));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -1470,9 +1476,11 @@ async fn revocation_apiserver(
 }
 
 /// #773 (stormcentral#1996): a stormcentral credential (`CN=sc-cred-<name>`,
-/// `O=stormcentral:credential`, from the node CA) reads with the ordinary
-/// tier until its SHA-256 is on the live list; then 401, while another
-/// credential and the node's own certificate stay. Taken off the list, it
+/// `O=stormcentral:credential`, from the node CA; a named client since #772,
+/// so reviewed, and with the node CA's CRL held as on stormcos) reads until
+/// its SHA-256 is on the live list; then 401, while another credential and
+/// the node's own certificate stay. The CRL cannot list it: the apiserver's
+/// signer issued it. Taken off the list, it
 /// reads again. The list unreadable for long: a credential is refused, the
 /// node's own certificates are not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1487,6 +1495,7 @@ async fn a_credential_on_the_live_revocation_list_is_refused() {
     let d = pki.dir.clone();
     leaf_no_san(&d, "node-ca", "cred", "/O=stormcentral:credential/CN=sc-cred-drive-tool");
     leaf_no_san(&d, "node-ca", "cred2", "/O=stormcentral:credential/CN=sc-cred-ktest");
+    node_ca_issuing(&d);
     let der = rustls_pemfile::certs(&mut &pki.read("cred.crt")[..]).next().unwrap().unwrap();
     let sha: String = sha2::Sha256::digest(der.as_ref()).iter().map(|b| format!("{b:02x}")).collect();
 
@@ -1495,6 +1504,7 @@ async fn a_credential_on_the_live_revocation_list_is_refused() {
     let api = revocation_apiserver(data.clone(), down.clone()).await;
     let port = free_port();
     let mut cfg = config(&pki, &format!("127.0.0.1:{port}"));
+    cfg.management.tls_client_crl = Some(d.join("node.crl").display().to_string());
     cfg.management.kubernetes =
         Some(stormblock::mgmt::config::KubeAuthConfig { api_url: api, ..Default::default() });
     cfg.validate().expect("the config validates");
@@ -1516,7 +1526,9 @@ async fn a_credential_on_the_live_revocation_list_is_refused() {
     *data.lock().unwrap() = Some(serde_json::json!({ sha.clone(): "drive-tool, revoked by the owner" }));
     stormblock::mgmt::revoked_clients::refresh_once(&state).await;
     let r = cred.get(format!("{base}/api/v1/volumes")).send().await.unwrap();
-    assert_eq!(r.status(), 401, "a revoked credential: {}", r.text().await.unwrap_or_default());
+    assert_eq!(r.status(), 401);
+    let body = r.text().await.unwrap_or_default();
+    assert!(body.contains("revoked") && body.contains("storm-block/stormblock-revoked-clients"), "{body}");
     assert_eq!(status(&cred2).await, 200, "another credential stays");
     assert_eq!(status(&kubelet).await, 200, "the node's own certificate stays");
     // A bearer beside it is judged by itself.
