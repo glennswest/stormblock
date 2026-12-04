@@ -594,7 +594,10 @@ async fn a_worker_with_no_local_apiserver_reviews_at_the_cluster() {
     let (status, said) = call_text(&worker, M::POST, "/release", Some("alice-k8s"), Some(json!({"erase": "once", "dry_run": true}))).await;
     assert_eq!(status, 503, "as stormcentral#360 saw");
     // 12.69 said only the address: the 503 names the missing record (#557).
-    assert!(said.contains("no cluster record at") && said.contains(rec.to_str().unwrap()), "{said}");
+    assert!(said.contains("cluster record at") && said.contains(rec.to_str().unwrap()), "{said}");
+    // Just started, the connection refused: an own apiserver still coming up
+    // is said first (#749: every SNO reboot).
+    assert!(said.contains("not answering yet") && said.contains("retry"), "{said}");
 
     write(record.clone());
     let released = call(&worker, M::POST, "/release", Some("alice-k8s"), Some(json!({"erase": "once", "dry_run": true}))).await;

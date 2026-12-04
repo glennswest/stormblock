@@ -978,6 +978,11 @@ fn refused(path: &str, code: StatusCode, msg: &str) -> Response {
     } else {
         json!({ "error": msg, "code": code.as_u16() })
     };
+    // A review that could not be had is retried (#749): an own apiserver
+    // still starting answers within seconds.
+    if code == StatusCode::SERVICE_UNAVAILABLE {
+        return (code, [(axum::http::header::RETRY_AFTER, "10")], Json(body)).into_response();
+    }
     (code, Json(body)).into_response()
 }
 

@@ -308,7 +308,10 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 
 - **#698:** fill conditions are off on a read-only or sealed filesystem.
 
-Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698). The test round waits on pvetest1/3 (stormcentral#2066).
+- **#683:** the CRD column is now `Volume`.
+- **#749:** the own apiserver's start is said, with Retry-After.
+
+Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749). The test round waits on pvetest1/3 (stormcentral#2066).
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 

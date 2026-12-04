@@ -80,7 +80,15 @@ pub struct KubeAuth {
     /// review is for one name when the role names resources (#216), and in
     /// one namespace when the volume is in one (#408).
     cache: Mutex<HashMap<(String, String, String, Option<String>, Option<String>), (Instant, Review)>>,
+    /// When the engine's auth came up (#749): an own apiserver that refuses
+    /// connections this soon after is one still starting.
+    born: Instant,
 }
+
+/// After a start, this long an own apiserver that refuses connections is
+/// said to be not up yet (#749: an SNO's rustkube-apiserver came up 12 s
+/// after the engine's first reviews).
+pub const OWN_APISERVER_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// This node's own apiserver as the config names it, and its client once
 /// the CA could be read (#430).
@@ -252,6 +260,25 @@ fn digest(token: &str) -> String {
     d.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
+/// The 503's words when this node's own apiserver could not review a
+/// bearer and no cluster record sends reviews elsewhere (#557, #749).
+pub fn own_unavailable(why: &str, record: &str, since_start: std::time::Duration) -> String {
+    let refused = why.contains("Connect") || why.contains("onnection refused");
+    if refused && since_start < OWN_APISERVER_GRACE {
+        format!(
+            "{why} (this node's own apiserver is not answering yet: the engine started {} s ago, and on a node \
+             that is its own cluster the apiserver comes up after it; retry. On a worker it is the cluster record \
+             at {record} that is missing, which stormcluster writes when the node joins)",
+            since_start.as_secs()
+        )
+    } else {
+        format!(
+            "{why} (asked this node's own apiserver: there is no cluster record at {record}, which stormcluster writes \
+             when the node joins a cluster as a worker)"
+        )
+    }
+}
+
 impl KubeAuth {
     /// From `[management.kubernetes]` and the environment; `None` when no
     /// apiserver is named (Kubernetes bearers are then refused). A CA that
@@ -276,7 +303,7 @@ impl KubeAuth {
         // Tried now, so a CA that is there is read at start as before, and
         // one that is not is said at start (once, as a WARN).
         let _ = own.target();
-        Some(KubeAuth { own, record, followed: Mutex::new(None), cache: Mutex::new(HashMap::new()) })
+        Some(KubeAuth { own, record, followed: Mutex::new(None), cache: Mutex::new(HashMap::new()), born: Instant::now() })
     }
 
     /// Whom a review asks now, as the record says.
@@ -353,13 +380,15 @@ impl KubeAuth {
     /// cluster record was there (#557). On a worker that is the cause (12.69:
     /// the cluster could not issue its tokens, so stormcluster wrote none),
     /// and the 503 says so rather than only naming 127.0.0.1:6443.
+    ///
+    /// Soon after a start, a refused connection is the node's own apiserver
+    /// still coming up (#749: every SNO reboot answered the registry's
+    /// deletes with the worker hint): said first, with a retry.
     fn why_own(&self, target: &Arc<Target>, why: String) -> String {
         match &self.record {
-            Some(path) if self.own.built().is_some_and(|o| Arc::ptr_eq(target, &o)) => format!(
-                "{why} (asked this node's own apiserver: there is no cluster record at {}, which stormcluster writes \
-                 when the node joins a cluster as a worker)",
-                path.display()
-            ),
+            Some(path) if self.own.built().is_some_and(|o| Arc::ptr_eq(target, &o)) => {
+                own_unavailable(&why, &path.display().to_string(), self.born.elapsed())
+            }
             _ => why,
         }
     }
@@ -675,5 +704,25 @@ mod off_worker_tests {
             rx.recv_timeout(std::time::Duration::from_secs(10))
         });
         assert_eq!(got, Ok(7), "the task it waited on ran while it blocked");
+    }
+}
+
+#[cfg(test)]
+mod own_apiserver_tests {
+    use super::*;
+
+    /// #749: an own apiserver that refuses connections soon after a start is
+    /// one still coming up; later, or another fault, the worker hint (#557).
+    #[test]
+    fn an_own_apiserver_still_starting_is_said_so() {
+        use std::time::Duration;
+        let rec = "/etc/stormcert/engine-cluster.json";
+        let refused = "https://127.0.0.1:6443/apis/authentication.k8s.io/v1/tokenreviews: request failed: client error (Connect)";
+        let s = own_unavailable(refused, rec, Duration::from_secs(19));
+        assert!(s.contains("not answering yet") && s.contains("19 s ago") && s.contains("retry") && s.contains(rec), "{s}");
+        let s = own_unavailable(refused, rec, OWN_APISERVER_GRACE);
+        assert!(!s.contains("not answering yet") && s.contains("no cluster record at") && s.contains("as a worker"), "{s}");
+        let s = own_unavailable("answered 500", rec, Duration::from_secs(5));
+        assert!(!s.contains("not answering yet") && s.contains("no cluster record at"), "{s}");
     }
 }
