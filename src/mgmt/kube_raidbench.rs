@@ -166,9 +166,8 @@ async fn scratch_for(state: &Arc<AppState>, bench: &str, set_device: &str, have:
             let slab = {
                 let reg = state.volume_manager.lock().await.registry().clone();
                 let reg = reg.read().await;
-                reg.iter()
-                    .find(|(_, s)| on_device(&s.device().id().path, set_device))
-                    .map(|(id, _)| *id)
+                let found = reg.iter().find(|(_, s)| on_device(&s.device().id().path, set_device)).map(|(id, _)| *id);
+                found
             };
             let slab = slab.ok_or_else(|| format!("no slab of this engine is on {set_device}"))?;
             let name = format!("{PREFIX}{bench}");
