@@ -5,7 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-03
-- **docs:** #770: `docs/history/linuxboot-iscsi-spec.md` no longer says the ROM could be flashed "via BMC if the board supports IPMI firmware update": nothing was built or run for it (the "No stubs" rule).
+- **docs:** #770: `docs/history/linuxboot-iscsi-spec.md` no longer says the ROM could be flashed "via BMC if the board supports IPMI firmware update": nothing was built or run for it (the "No stubs" rule). The "BMC flash | If supported" row of its update table is gone for the same reason.
 - **perf:** #776 (forge → forge1, a copy 13 days and counting).
   - Each replicated or pulled volume's time is said by step (`legs`, `create`, `attach`, `read`, `write`, `flush`, `readback`, `seal`, `release`): a line per volume with MB/s, a progress line a minute (volumes/h, MB/s, the ETA, where the time goes), the pass's sums, `storm_replication_step_seconds{step}`, and `times` on a pull job.
   - A copy no longer persists under the volume manager's lock while making its volume, and checks a golden's slots with no lock held. forge1's lock was held 1-2 s each volume, once 53 s, and every API request waited behind it.

@@ -136,7 +136,6 @@ The existing `/init` script already parses these. No changes needed.
 |--------|------|------|
 | External programmer | First flash (UEFI → coreboot) | Pomona clip + CH341A + `flashrom` |
 | Internal flashrom | Subsequent updates | `flashrom -p internal -w firmware.rom` |
-| BMC flash | If supported | IPMI firmware update channel |
 
 ## Implementation Phases
 
