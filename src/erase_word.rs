@@ -139,7 +139,7 @@ pub fn check(w: &Word) -> Result<String, String> {
     if w.volume != VOLUME {
         return Err(format!("it names {}, and the word erases {VOLUME} alone", w.volume));
     }
-    let Some(id) = w.id.clone() else {
+    let Some(id) = w.id.clone().filter(|i| !i.is_empty()) else {
         return Err("it has no id, so it could not be run only once".into());
     };
     if id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
@@ -511,6 +511,14 @@ mod tests {
         assert!(parse("erase:\n  id: a\n").unwrap_err().contains("no volume"));
         assert!(parse("erase:\n  volume: x\n  force: yes\n").unwrap_err().contains("force"));
         assert!(parse("erase: [stormcert-data]\n").is_err());
+        let w = |id: &str, a: Option<&str>| Word { volume: VOLUME.into(), id: Some(id.into()), appliance: a.map(Into::into) };
+        assert_eq!(check(&w("c2-1711.3_x", None)).unwrap(), "c2-1711.3_x");
+        assert!(check(&w("", None)).unwrap_err().contains("no id"));
+        assert!(check(&w("a b", None)).is_err());
+        assert!(check(&w(&"a".repeat(65), None)).is_err());
+        assert!(check(&w("a", Some("yes"))).is_err());
+        assert!(check(&w("a", Some("allowed"))).is_ok());
+        assert!(check(&Word { volume: "fastetcd-data".into(), id: Some("a".into()), appliance: None }).is_err());
     }
 
     #[test]
