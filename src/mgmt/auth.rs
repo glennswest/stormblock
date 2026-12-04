@@ -460,7 +460,49 @@ pub async fn require_token(
     // A client certificate the node CA verified (#203) is the node token's
     // tier: ordinary verbs, not destructive ones. One forge's CA issued to a
     // listed admin identity (#379) is the admin token's.
-    let cert = req.extensions().get::<super::tls::ClientCert>().cloned();
+    let mut cert = req.extensions().get::<super::tls::ClientCert>().cloned();
+    // The live revocation list (#773): a node-CA certificate it lists is no
+    // credential; a credential certificate, when the list cannot be read,
+    // neither. A named client keeps its certificate on, refused, so its
+    // record notes the use and its answer says why.
+    if let Some(c) = cert.as_mut().filter(|c| c.node || c.named.is_some()) {
+        let strict = super::revoked_clients::strict(c);
+        let refused = match state.revoked_clients.verdict(&c.sha256, strict, std::time::Instant::now()) {
+            super::revoked_clients::Verdict::Clear => None,
+            super::revoked_clients::Verdict::Revoked(note) => {
+                tracing::warn!(
+                    "client certificate {} ({}) is on {}/{}: no credential ({note}) (#773)",
+                    c.fingerprint,
+                    c.kube.as_ref().map(|k| k.username.as_str()).unwrap_or("-"),
+                    super::revoked_clients::NAMESPACE,
+                    super::revoked_clients::NAME
+                );
+                Some("revoked-list")
+            }
+            super::revoked_clients::Verdict::Unknown(why) => {
+                tracing::warn!(
+                    "client certificate {} ({}): whether it is revoked cannot be told ({why}): no credential (#773)",
+                    c.fingerprint,
+                    c.kube.as_ref().map(|k| k.username.as_str()).unwrap_or("-")
+                );
+                Some("list-unknown")
+            }
+        };
+        if let Some(why) = refused {
+            match c.named.as_mut() {
+                Some(n) => n.refused = Some(why),
+                None => cert = None,
+            }
+        }
+    }
+    match &cert {
+        Some(c) => {
+            req.extensions_mut().insert(c.clone());
+        }
+        None => {
+            req.extensions_mut().remove::<super::tls::ClientCert>();
+        }
+    }
     let cert_admin = cert.as_ref().and_then(|c| c.admin.clone());
     let is_admin = (presented.is_some() && presented.as_deref() == auth.admin_token.as_deref()) || cert_admin.is_some();
     let is_node = presented.as_deref() == Some(api_token) || cert.as_ref().is_some_and(|c| c.node);

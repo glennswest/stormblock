@@ -221,6 +221,10 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         /// while there is one. Left out when there is none.
         #[serde(skip_serializing_if = "Option::is_none")]
         ublk_hung: Option<serde_json::Value>,
+        /// The live list of revoked client certificates (#773): `listed`,
+        /// `known` (read within 90 s: a credential certificate is refused
+        /// while it is not), `error`.
+        revoked_clients: serde_json::Value,
         /// ublk devices this engine served that another process stopped or
         /// deleted (#299): `ublk`, `device`, `mount`, `how`, `since`, `boot`.
         /// A boot device lost makes `status` `failed`; another, `degraded`.
@@ -362,6 +366,10 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         formats: super::format_job::summary(),
         metadata,
         ublk_hung: ublk_hung(&ublk_stuck),
+        revoked_clients: {
+            let (listed, known, error) = state.revoked_clients.status(std::time::Instant::now());
+            serde_json::json!({"listed": listed, "known": known, "error": error})
+        },
         ublk_stuck,
         #[cfg(target_os = "linux")]
         ublk_lost: lost_devices.clone(),

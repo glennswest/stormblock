@@ -186,7 +186,7 @@ impl ForgeClients {
             e.last_refused_at = Some(t);
             e.refused += 1;
         }
-        if c.refused == Some("revoked") {
+        if matches!(c.refused, Some("revoked") | Some("revoked-list")) {
             e.revoked_seen_at = Some(t);
         }
         let changed_state = new || decision != "allowed";
@@ -266,6 +266,19 @@ pub async fn serve(state: &Arc<AppState>, c: NamedClient, fingerprint: String, m
         crate::serve::api::note_unauthorized(&format!("{method} {path}"));
         let msg = match why {
             "revoked" => format!("client certificate {} (serial {}) is revoked by the node CA's CRL", c.name, c.serial),
+            "revoked-list" => format!(
+                "client certificate {} (serial {}) is revoked: it is on {}/{} (#773)",
+                c.name,
+                c.serial,
+                super::revoked_clients::NAMESPACE,
+                super::revoked_clients::NAME
+            ),
+            "list-unknown" => format!(
+                "client certificate {}: the revocation list {}/{} cannot be read, so whether it is revoked cannot be told (#773)",
+                c.name,
+                super::revoked_clients::NAMESPACE,
+                super::revoked_clients::NAME
+            ),
             "crl-missing" => format!(
                 "client certificate {}: the node CA's CRL is not there yet, so whether it is revoked cannot be told",
                 c.name

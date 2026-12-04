@@ -1070,6 +1070,20 @@ zero_bytes, ranges, message, next_offset, …}`.
 The engine's own NVMe/TCP target does WRITE ZEROES now (ONCS bit 3). With
 DEAC the range is deallocated first, then zeroed.
 
+### Revoked client certificates: the live list (#773)
+
+A node-CA client certificate whose SHA-256 (of its DER) is a key of the
+ConfigMap `storage-system/stormblock-revoked-clients` is no credential: a
+request with nothing else answers `401`. The engine reads the list through
+`[management.kubernetes]` every 30 s, so stormcentral's `forge credential
+revoke` (which writes the entry, stormcentral#1996) takes effect within a
+minute, on open connections too. A missing ConfigMap is an empty list. While
+the list cannot be read (no good read in 90 s), a stormcentral credential
+(`O=stormcentral:credential`, CN `sc-cred-…`) and a named forge client are
+refused; the node's own certificates are checked against the last list read.
+Health: `revoked_clients: {listed, known, error}`. `docs/auth.md` has the
+details.
+
 ### Named forge client certificates (#772)
 
 A tool on forge (the owner's drive tool, ktest, later the installer) holds a
@@ -1090,7 +1104,7 @@ Anything else is `403` (`… is in none of them`), with no review; a scope the
 review refuses is `403` with the apiserver's reason; no
 `[management.kubernetes]`, `403`. A certificate the node CA's CRL
 (`tls_client_crl`) revokes is `401` from its next connection, the CRL re-read
-with no restart; an expired one is refused at the handshake. The volumes it
+with no restart; so is one on the live list (#773, below); an expired one is refused at the handshake. The volumes it
 makes are recorded as `forge-client:<name>:sha256:<16 hex>`'s, its seals and
 refusals are in the audit log.
 

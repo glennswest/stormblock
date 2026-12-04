@@ -1311,6 +1311,9 @@ async fn a_named_forge_client_reaches_its_scopes_only_until_revoked() {
     tokio::spawn(stormblock::mgmt::start_management_server(state));
     wait_listening(port).await;
     let base = format!("https://127.0.0.1:{port}");
+    // A named client fails closed until the revocation list is read (#773):
+    // this apiserver has no such ConfigMap, a good read of an empty list.
+    wait_revocation_known(&pki, &base).await;
 
     // read: the list.
     let tool = pki.client(Some("tool"));
@@ -1422,4 +1425,119 @@ async fn a_named_forge_client_reaches_its_scopes_only_until_revoked() {
         "{log}"
     );
     assert!(recs.iter().any(|r| r["decision"] == "refused" && r["verb"] == "none"), "{log}");
+}
+
+/// Until health says the live revocation list has been read (#773).
+async fn wait_revocation_known(pki: &Pki, base: &str) {
+    let anon = pki.client(None);
+    for _ in 0..200 {
+        let h: serde_json::Value = anon.get(format!("{base}/api/v1/health")).send().await.unwrap().json().await.unwrap();
+        if h["revoked_clients"]["known"] == true {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the revocation list was never read");
+}
+
+/// An apiserver serving `storage-system/stormblock-revoked-clients` from
+/// `data` (`None`: the ConfigMap does not exist, a 404), or answering 503
+/// while `down`.
+async fn revocation_apiserver(
+    data: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    down: Arc<std::sync::atomic::AtomicBool>,
+) -> String {
+    use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+    type S = (Arc<std::sync::Mutex<Option<serde_json::Value>>>, Arc<std::sync::atomic::AtomicBool>);
+    let app = Router::new()
+        .route(
+            "/api/v1/namespaces/storage-system/configmaps/stormblock-revoked-clients",
+            get(|State((data, down)): State<S>| async move {
+                if down.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"message": "down"}))).into_response();
+                }
+                match data.lock().unwrap().clone() {
+                    Some(d) => Json(serde_json::json!({"kind": "ConfigMap", "data": d})).into_response(),
+                    None => (StatusCode::NOT_FOUND, Json(serde_json::json!({"message": "not found"}))).into_response(),
+                }
+            }),
+        )
+        .with_state((data, down));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    url
+}
+
+/// #773 (stormcentral#1996): a stormcentral credential (`CN=sc-cred-<name>`,
+/// `O=stormcentral:credential`, from the node CA) reads with the ordinary
+/// tier until its SHA-256 is on the live list; then 401, while another
+/// credential and the node's own certificate stay. Taken off the list, it
+/// reads again. The list unreadable for long: a credential is refused, the
+/// node's own certificates are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_on_the_live_revocation_list_is_refused() {
+    use sha2::Digest;
+    if !have_openssl() {
+        eprintln!("SKIP: needs the openssl CLI to make the certificates");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let pki = Pki::new(&tmp);
+    let d = pki.dir.clone();
+    leaf_no_san(&d, "node-ca", "cred", "/O=stormcentral:credential/CN=sc-cred-drive-tool");
+    leaf_no_san(&d, "node-ca", "cred2", "/O=stormcentral:credential/CN=sc-cred-ktest");
+    let der = rustls_pemfile::certs(&mut &pki.read("cred.crt")[..]).next().unwrap().unwrap();
+    let sha: String = sha2::Sha256::digest(der.as_ref()).iter().map(|b| format!("{b:02x}")).collect();
+
+    let data = Arc::new(std::sync::Mutex::new(None));
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let api = revocation_apiserver(data.clone(), down.clone()).await;
+    let port = free_port();
+    let mut cfg = config(&pki, &format!("127.0.0.1:{port}"));
+    cfg.management.kubernetes =
+        Some(stormblock::mgmt::config::KubeAuthConfig { api_url: api, ..Default::default() });
+    cfg.validate().expect("the config validates");
+    let state = state_with(&tmp, cfg).await;
+    tokio::spawn(stormblock::mgmt::start_management_server(state.clone()));
+    wait_listening(port).await;
+    let base = format!("https://127.0.0.1:{port}");
+    wait_revocation_known(&pki, &base).await;
+
+    let (cred, cred2, kubelet) = (pki.client(Some("cred")), pki.client(Some("cred2")), pki.client(Some("kubelet")));
+    let status = |c: &reqwest::Client| {
+        let (c, base) = (c.clone(), base.clone());
+        async move { c.get(format!("{base}/api/v1/volumes")).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(status(&cred).await, 200, "no ConfigMap: nothing revoked");
+
+    // Revoked: on the list by its digest. The same connection pool's next
+    // request is refused; the others are not.
+    *data.lock().unwrap() = Some(serde_json::json!({ sha.clone(): "drive-tool, revoked by the owner" }));
+    stormblock::mgmt::revoked_clients::refresh_once(&state).await;
+    let r = cred.get(format!("{base}/api/v1/volumes")).send().await.unwrap();
+    assert_eq!(r.status(), 401, "a revoked credential: {}", r.text().await.unwrap_or_default());
+    assert_eq!(status(&cred2).await, 200, "another credential stays");
+    assert_eq!(status(&kubelet).await, 200, "the node's own certificate stays");
+    // A bearer beside it is judged by itself.
+    let r = cred.get(format!("{base}/api/v1/volumes")).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(r.status(), 200, "the token works whatever certificate comes with it");
+    let h: serde_json::Value = pki.client(None).get(format!("{base}/api/v1/health")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(h["revoked_clients"]["listed"], 1, "{}", h["revoked_clients"]);
+
+    // Taken off the list: a credential again.
+    *data.lock().unwrap() = Some(serde_json::json!({}));
+    stormblock::mgmt::revoked_clients::refresh_once(&state).await;
+    assert_eq!(status(&cred).await, 200);
+
+    // The list unreadable past its trust: credentials refused, the node's
+    // own certificate taken.
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
+    state.revoked_clients.take(Err("down".into()), std::time::Instant::now());
+    let stale = std::time::Instant::now() + stormblock::mgmt::revoked_clients::KNOWN_FOR + Duration::from_secs(1);
+    assert!(matches!(
+        state.revoked_clients.verdict(&sha, true, stale),
+        stormblock::mgmt::revoked_clients::Verdict::Unknown(_)
+    ));
+    assert_eq!(state.revoked_clients.verdict(&sha, false, stale), stormblock::mgmt::revoked_clients::Verdict::Clear);
 }

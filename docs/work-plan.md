@@ -262,6 +262,21 @@ stormboot-serve's `Intent`. Laid → `local`.
 check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 (38, outside check.sh, #725) passed.
 
+## #773 — refuse a revoked node-CA client certificate from a live list (2026-12-03)
+
+stormcentral#1996's credentials (`CN=sc-cred-<name>`, `O=stormcentral:credential`) come from the apiserver's CSR API, so the node CA's CRL (#772's `tls_client_crl`) never lists one. Revoking in stormcentral today removes nothing.
+
+Done:
+- `mgmt::revoked_clients` reads the ConfigMap `storage-system/stormblock-revoked-clients` (keys: SHA-256 of the DER, hex) through `[management.kubernetes]` every 30 s, 10 s timeout; a 404 is an empty list.
+- `ClientCert.sha256` is the whole digest.
+- `auth::require_token` checks each request: a node-CA certificate the list names is dropped (no credential → 401); a named client gets `refused: revoked-list`.
+- Fail closed for credential and named certificates when no good read is under 90 s old; the node's own certificates use the last list (the apiserver runs on this engine's volumes).
+- Health `revoked_clients`.
+
+Needs outside this repo: the engine's identity `get` on that ConfigMap, and stormcentral `update` on it (stormcos RBAC). Issue stormcos for it after the test round.
+
+Check: check.sh, and a test round.
+
 ## #752 — pvetest3: the slab registry held for write 90+ min by an unnamed task (2026-11-26)
 
 `held 5384.1s by task 528007 (write)`: the holder ran in no named activity,

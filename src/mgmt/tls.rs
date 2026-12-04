@@ -42,6 +42,9 @@ pub struct ClientCert {
     /// `sha256:<first 16 hex digits>` of the certificate: who, in the audit
     /// log.
     pub fingerprint: String,
+    /// The whole SHA-256 of the certificate's DER, lowercase hex: its key on
+    /// the live revocation list (#773, `mgmt::revoked_clients`).
+    pub sha256: String,
     /// Verified against the node CA: the node token's tier.
     pub node: bool,
     /// Verified against forge's CA, not revoked by forge's CRL, and valid for
@@ -117,8 +120,16 @@ impl ClientCert {
     pub fn from_der(der: &[u8]) -> Self {
         use sha2::Digest;
         let d = sha2::Sha256::digest(der);
-        let hex: String = d.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        ClientCert { fingerprint: format!("sha256:{hex}"), node: false, admin: None, forge_node: false, kube: None, named: None }
+        let sha256: String = d.iter().map(|b| format!("{b:02x}")).collect();
+        ClientCert {
+            fingerprint: format!("sha256:{}", &sha256[..16]),
+            sha256,
+            node: false,
+            admin: None,
+            forge_node: false,
+            kube: None,
+            named: None,
+        }
     }
 }
 

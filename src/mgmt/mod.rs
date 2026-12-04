@@ -47,6 +47,7 @@ pub mod live_mirror;
 pub mod volume_move;
 pub mod backup_creds;
 pub mod forge_clients;
+pub mod revoked_clients;
 pub mod creators;
 pub mod namespaces;
 pub mod rollback;
@@ -398,6 +399,8 @@ pub struct AppState {
     /// Named forge client certificates seen, and when each was last used
     /// (#772).
     pub forge_clients: std::sync::Mutex<forge_clients::ForgeClients>,
+    /// Node-CA client certificates revoked by the live list (#773).
+    pub revoked_clients: revoked_clients::RevokedClients,
     /// Peers' volumes attached here as ublk devices (#328).
     pub peer_attaches: tokio::sync::Mutex<peers::PeerAttaches>,
     /// The cluster's Nodes as fabric peers, as last listed (#520).
@@ -711,6 +714,7 @@ impl AppState {
             forge_clients: std::sync::Mutex::new(forge_clients::ForgeClients::load(
                 config.management.data_dir.as_deref().map(std::path::Path::new),
             )),
+            revoked_clients: Default::default(),
             peer_attaches: tokio::sync::Mutex::new(peers::PeerAttaches::load(
                 config.management.data_dir.as_deref().map(std::path::Path::new),
             )),
@@ -896,6 +900,9 @@ pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()>
         // every drive event.
         hba::spawn();
     }
+    // The live list of revoked client certificates (#773), read from the
+    // start: a credential certificate is refused until it is.
+    crate::mgmt::revoked_clients::start(&state);
     // Delete the clones #55 kept standing by (#137). A claim mints inline
     // now, and a volume nobody asked for is a volume nobody can account for.
     {
