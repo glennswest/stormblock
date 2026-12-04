@@ -55,7 +55,7 @@ The line "Or via BMC if the board supports IPMI firmware update" (line 188, Phas
 - Naming the poller needs the next sample with `agent`.
 - Step 6 is the owner's (forge is the default forge). Recommendation: no forge upgrade for the copy's sake. The copy's measured costs are all on the receiver, and forge only serves the listing, the extent lists and the exports. Upgrade forge1 to this build, and forge in its own window.
 
-**Check.** check.sh ALL PASS at 530ccfb4 (1679 tests); test round queued (pvetest2, 36fdf717ed). Commented on #776 with the measurements and step 6's question (2026-12-03). Open: steps 1-3 need forge1 back; the poller is named by the next sample.
+**Check.** check.sh ALL PASS at 530ccfb4 (1679 tests); test round queued (pvetest2, 36fdf717ed). Commented on #776 with the measurements and step 6's question (2026-12-03). Test round passed on pvetest2 (36fdf717ed, 5 passed, 0 failed). 278b3dfe adds the query's keys to the API line, check.sh ALL PASS (1679). The poller is not in the registry: its catalog lists volumes per request, 392 in 3 h; the bursts (~20 every 5 s on new connections) look like a per-PVC check, most likely the kubelet's volume driver, named by the first sample after a deploy. Open: steps 1-3 need forge1 back; step 6 waits on the owner.
 
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
