@@ -542,7 +542,15 @@ pub fn secret_ref(s: &str) -> Result<(String, String), String> {
         Some((ns, n)) => (ns, n),
         None => ("kube-system", s),
     };
-    let ok = |x: &str| !x.is_empty() && x.len() <= 253 && x.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
+    // A DNS subdomain: starts and ends with a letter or digit.
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let ok = |x: &str| {
+        x.len() <= 253
+            && x.starts_with(alnum)
+            && x.ends_with(alnum)
+            && !x.contains("..")
+            && x.chars().all(|c| alnum(c) || c == '-' || c == '.')
+    };
     if !ok(ns) || !ok(name) {
         return Err(format!("{s:?} names no Secret (name, or namespace/name)"));
     }
