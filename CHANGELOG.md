@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **deps:** the git pins moved to their fix commits (#707, #706, #703, #702):
+  - stormdist 4af57481: the GRUB core prefix for a BIOS ISO, stormdist#18; 0.6.0 → 0.7.0;
+  - stormcast 4244a3f1: a test-only fix, stormcast#17;
+  - mkfs.ext4.rs c01d8ab3: a stale MMP lease can't overwrite its replacement, #40;
+  - fio.ext4.rs bbae2185: holes are filled before a sparse file is rewritten, and block 0 is never written, #20.
 - **fix:** #787 (pvetest3 14.12, split from #768): /init no longer serves a node-data set that this boot's system half doesn't pair with.
   - The system half names its data half by slab id (`slab partner`). Once the boot drive's partner is found, a served set that isn't it (on pvetest3, sda's plain region was the partner) is the old layout's. vda/vdb/vdc held it, left there by a reinstall that took sda alone, and it was served degraded with 126 unrecoverable rows.
   - Such a set is let go before anything reads it, and the console names its drives and why. The running node offers those drives, and an install that takes them lays them again.

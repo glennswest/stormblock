@@ -60,7 +60,7 @@ tower = "0.5"
 # stormdist (#442): the release and backup ISO's format, its verified
 # reader and the restore transaction (`media::Engine`), by rev (#480).
 # ed25519-dalek is what its pinned keys are (`VerifyingKey`).
-stormdist = { git = "https://github.com/glennswest/stormdist", rev = "8e645d18b9cc17c192b3d6c899f195dc606d1dbe" }
+stormdist = { git = "https://github.com/glennswest/stormdist", rev = "4af5748192961b4197afbba86385981584d7d67a" }
 ed25519-dalek = "2"
 
 # The boot and install screen's look (#618, #637): palette, typeface, grid,
@@ -116,11 +116,11 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 # feature so a UEFI driver can link the crate's synchronous read path, so
 # `default-features = false` now leaves the `no_std` core rather than the whole
 # crate.
-mkfs-ext4 = { git = "https://github.com/glennswest/mkfs.ext4.rs", rev = "e009cf407be0e971efec02160e6f8cdce2db58d1", default-features = false, features = ["std"] }
+mkfs-ext4 = { git = "https://github.com/glennswest/mkfs.ext4.rs", rev = "c01d8ab3fba8bac449b53a27c7b9aaa9ba823e53", default-features = false, features = ["std"] }
 
 # Userspace file I/O into those filesystems — writing a template's contents
 # with no mount, no loop device and no attach. v1.8.3 by rev (#480).
-fio-ext4 = { git = "https://github.com/glennswest/fio.ext4.rs", rev = "624cbf7a5d7780a9f58b9fa7a056cb1bca32b364", default-features = false }
+fio-ext4 = { git = "https://github.com/glennswest/fio.ext4.rs", rev = "bbae21852c91cc45c353b943801749aaec0e59a2", default-features = false }
 
 # XFS beside ext4 (#147): a `mkfs.xfs`-identical formatter and a read-only
 # walker for XFS images (RHEL, Rocky, Alma roots). Separate crates with
@@ -129,7 +129,7 @@ fio-ext4 = { git = "https://github.com/glennswest/fio.ext4.rs", rev = "624cbf7a5
 # group and to a syslog collector, as stormpump and stormd send theirs. No
 # dependencies of its own. Pinned to the commit (main after v0.1.1, with the
 # multibyte-cut and header fixes).
-stormcast = { git = "https://github.com/glennswest/stormcast", rev = "3cec734ee0239604e9ce6e203cda403ab49aba75" }
+stormcast = { git = "https://github.com/glennswest/stormcast", rev = "4244a3f1bcf28fd818e4fa9bde694b646ba94c07" }
 
 # Pinned by commit, never by tag (#480: a tag can be moved, and the supply
 # chain is checked by commit): mkfs-xfs v0.3.0 and fio-xfs v0.3.0's. fio-xfs
