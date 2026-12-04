@@ -75,7 +75,7 @@ pub fn budget_for(c: &ReadCacheConfig, mem_total: u64) -> u64 {
     if c.percent.is_none() && mem_total < MIN_MEMORY {
         return 0;
     }
-    mem_total / 100 * pct
+    (mem_total as u128 * pct as u128 / 100) as u64
 }
 
 /// The budget after one look at memory: halved while short, grown back
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(budget_for(&d, 128 << 30), 32 << 30, "a quarter of a blade's 128 GiB");
         assert_eq!(budget_for(&d, 4 << 30), 0, "a small node keeps nothing by default");
         let p = ReadCacheConfig { percent: Some(10), max_bytes: None };
-        assert_eq!(budget_for(&p, 4 << 30), (4u64 << 30) / 100 * 10, "asked for, it is given");
+        assert_eq!(budget_for(&p, 4 << 30), (4u64 << 30) / 10, "asked for, it is given");
         let off = ReadCacheConfig { percent: Some(0), max_bytes: None };
         assert_eq!(budget_for(&off, 128 << 30), 0);
         let m = ReadCacheConfig { percent: None, max_bytes: Some(1 << 30) };
