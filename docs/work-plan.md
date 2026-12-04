@@ -356,6 +356,13 @@ Done (code, tests, docs and changelog):
 - **#582:** a slow slab sync says where its time went. Next: the X9's line decides FUA entry writes.
 - **#665:** a golden whose first blocks lack its recorded filesystem is marked and refused to clones (`broken_goldens` in health). Re-fetching it is not done yet.
 
+- **#588:** an array's `margin` and `redundancy_restored`; rebuild and scrub have `rate_bytes_per_sec`, `eta_seconds`, `started_at`/`finished_at`, and the rebuild has `write_errors`.
+  - A run's counters are not kept across a restart; its position is, in the superblocks.
+- **#612:** a SATA drive's IDENTIFY and SMART table, an NVMe drive's admin logs (`/storage/nvme/{name}/details`), FORMAT UNIT support and log 0x08, enclosure slots and the locate LED (ses sysfs), SANITIZE block/crypto (confirmed, refused in use), a raw read-only SCSI command (admin), NVMe and ATA rows.
+  - Not done: smartpqi/aacraid's ioctls, and the shelf's SES elements other than slots, parsed (the raw RECEIVE DIAGNOSTIC reads them). The CR and console side belongs to other repos.
+- **#660 item 3:** a Replication's Events. stormcos#1725 is filed for the `events` grant.
+  - Items 1, 2 and 4 (writable volumes, the registry, peer credentials) are still open.
+
 Closed as already fixed: #604 (#605), #613 (#628), #615 (verified on 12.96), #594 (#663).
 
 Not done:
