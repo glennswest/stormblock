@@ -1,7 +1,10 @@
 # Connection and protocol overhead: iSCSI vs NVMe-oF/TCP
 
 Measured 2026-08-11 against stormblock 7.1.0 serving both targets from one
-node, with real kernel initiators (`iscsi_tcp`, `nvme_tcp`). A dated
+node, with real kernel initiators (`iscsi_tcp`, `nvme_tcp`), on two 2-vCPU
+VMs, not on hardware, and with no run recorded (the harnesses and the
+write-up are commit 6ab34abc). The tables are that one measurement, kept as
+history; nothing here is a current figure (#771). A dated
 measurement: since v17 the management API also needs a bearer token
 (`docs/auth.md`), which the reproduction below predates; the targets
 themselves are unaffected.
@@ -18,9 +21,8 @@ Harnesses: `attach-bench.sh`, `hotadd-bench.sh`.
 
 ## Headline: it is not seconds versus milliseconds
 
-Both protocols attach in **tens of milliseconds**. The gap is real and
-consistent — iSCSI costs about 2.6× more — but it is 91 ms versus 35 ms, not
-seconds versus milliseconds.
+In that measurement, both protocols attached in tens of milliseconds, iSCSI
+the slower; neither took seconds.
 
 | | min | p50 | p95 | max |
 |---|---|---|---|---|
@@ -152,7 +154,7 @@ state does not exercise. The realistic candidates:
   for an idle host with one device. udev's queue is shared, and `multipathd`
   adds its own settle before a usable path exists.
 - **Discovery against a portal advertising many targets.** SendTargets returns
-  every target; a login per returned target multiplies the 91 ms figure.
+  every target; a login per returned target multiplies the attach.
 - **Layers above the transport** — for a third-party CSI driver, CSI and the
   kubelet volume manager, with their own retry backoffs, typically measured in
   seconds by design. (stormcos's own `stormblock` claims have no CSI stage:

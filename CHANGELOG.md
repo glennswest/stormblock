@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-03
+- **docs:** #771: `docs/protocol-overhead.md` no longer states "iSCSI costs about 2.6× more … 91 ms versus 35 ms" as a claim: the 2026-08-11 measurement ran on two 2-vCPU VMs with no run recorded. Its tables stay, marked as that one unrecorded VM measurement, kept as history.
 - **docs:** #770: `docs/history/linuxboot-iscsi-spec.md` no longer says the ROM could be flashed "via BMC if the board supports IPMI firmware update": nothing was built or run for it (the "No stubs" rule). The "BMC flash | If supported" row of its update table is gone for the same reason.
 - **perf:** #776 (forge → forge1, a copy 13 days and counting).
   - Each replicated or pulled volume's time is said by step (`legs`, `create`, `attach`, `read`, `write`, `flush`, `readback`, `seal`, `release`): a line per volume with MB/s, a progress line a minute (volumes/h, MB/s, the ETA, where the time goes), the pass's sums, `storm_replication_step_seconds{step}`, and `times` on a pull job.
