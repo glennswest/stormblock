@@ -292,6 +292,10 @@ rules:
   - apiGroups: ["storage.storm.io"]
     resources: ["volumes", "volumes/status", "replications", "replications/status", "nodeinstalls", "nodeinstalls/status", "goldens", "goldens/status", "slabs", "slabs/status"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # A Replication's Events (#660): on a pass's start, each failure, its end.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
   # stormraid's write benches (#728): a scratch volume patched into a
   # RaidBench's spec.scratchDevice; its RaidSet read for the device.
   - apiGroups: ["storage.storm.io"]

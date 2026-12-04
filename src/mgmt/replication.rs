@@ -951,6 +951,13 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     let chosen = selected(spec, &all);
     let total_bytes: u64 = chosen.iter().map(|v| v.allocated).sum();
     tracing::info!("replication {name}: {} volume(s) of {} at {base} selected, {} allocated (#656)", chosen.len(), all.len(), crate::mgmt::config::human_size(total_bytes));
+    crate::mgmt::kube_publish::emit_replication_event(
+        state,
+        name,
+        "Normal",
+        "Started",
+        &format!("a pass from {base}: {} volume(s) of {} selected, {} allocated", chosen.len(), all.len(), crate::mgmt::config::human_size(total_bytes)),
+    );
     set_status(state, name, generation, |s, _| {
         s.phase = "Syncing".into();
         s.items = Items { total: chosen.len() as u64, ..Default::default() };
@@ -1075,6 +1082,7 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
         });
         if let Err(e) = &outcome {
             tracing::warn!("replication {name}: {reference}: {e} (#656)");
+            crate::mgmt::kube_publish::emit_replication_event(state, name, "Warning", "ItemFailed", &format!("{reference}: {e}"));
         }
         // Where the pass stands, a line a minute (#776): volumes an hour,
         // MB/s, when it ends, and which step the time goes to.
@@ -1123,6 +1131,13 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     save(state);
     let (done, total, failed) = with(state, |m| m.get(name).map(|r| (r.status.items.done, r.status.items.total, r.status.items.failed)).unwrap_or_default());
     let el = started.elapsed().as_secs_f64().max(0.001);
+    crate::mgmt::kube_publish::emit_replication_event(
+        state,
+        name,
+        if failed == 0 { "Normal" } else { "Warning" },
+        if failed == 0 { "Synced" } else { "ItemsFailed" },
+        &format!("a pass ended: {done} of {total} here, {failed} failed, {copied_n} copied, in {:.0} s", el),
+    );
     tracing::info!(
         "replication {name}: a pass ended: {done} of {total} here, {failed} failed, in {:.1} h; {copied_n} copied, {:.1} MB/s; their time: {} (#656, #776)",
         el / 3600.0,
@@ -1140,6 +1155,7 @@ pub fn start(state: Arc<AppState>, name: String, generation: u64) {
             let Some(spec) = with(&state, |m| m.get(&name).filter(|r| r.generation == generation).map(|r| r.spec.clone())) else { return };
             if let Err(e) = pass(&state, &name, generation, &spec).await {
                 tracing::warn!("replication {name}: {e} (#656)");
+                crate::mgmt::kube_publish::emit_replication_event(&state, &name, "Warning", "Failed", &e);
                 set_status(&state, &name, generation, |s, _| {
                     s.phase = "Failed".into();
                     s.errors.push(ItemError { reference: spec.from.engine.clone().unwrap_or_default(), reason: e.clone() });

@@ -37,7 +37,8 @@
 //! (`[management.kubernetes]`, or the cluster's record on a worker, #557);
 //! it must be allowed volumes, volumes/status, replications and
 //! replications/status (and nodeinstalls, nodeinstalls/status, goldens, goldens/status) in `storage.storm.io` (`deploy/crds.yaml` has the
-//! ClusterRole). Nothing is published when no apiserver is configured.
+//! ClusterRole), and `create` on `events` for a Replication's Events (#660).
+//! Nothing is published when no apiserver is configured.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -231,6 +232,55 @@ pub(crate) async fn call(state: &AppState, method: &str, path: &str, body: Optio
         let msg = v["message"].as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
         Err((code, format!("{method} {path} answered {code}: {msg}")))
     }
+}
+
+/// A core/v1 Event about a cluster-scoped Replication (#660), in `default`
+/// as cluster-scoped objects' events are. `kind` is `Normal` or `Warning`.
+pub fn replication_event(node: &str, name: &str, uid: Option<&str>, kind: &str, reason: &str, message: &str, at: u64) -> Value {
+    let ts = crate::mgmt::fill::rfc3339(at);
+    let mut involved = json!({"apiVersion": "storage.storm.io/v1", "kind": "Replication", "name": name});
+    if let Some(u) = uid {
+        involved["uid"] = json!(u);
+    }
+    // The apiserver caps a message at 1 KiB.
+    let message: String = message.chars().take(1024).collect();
+    json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {"generateName": format!("{name}."), "namespace": "default"},
+        "involvedObject": involved,
+        "reason": reason,
+        "message": message,
+        "type": kind,
+        "source": {"component": "stormblock", "host": node},
+        "reportingComponent": "stormblock",
+        "reportingInstance": node,
+        "firstTimestamp": ts,
+        "lastTimestamp": ts,
+        "count": 1,
+    })
+}
+
+/// Post a Replication's Event (#660), in the background. Nothing when no
+/// apiserver is configured; a refusal (no `events` grant) is said once.
+pub fn emit_replication_event(state: &Arc<AppState>, name: &str, kind: &str, reason: &str, message: &str) {
+    if state.kube_auth.is_none() {
+        return;
+    }
+    static REFUSED: std::sync::Once = std::sync::Once::new();
+    let state = state.clone();
+    let name = name.to_string();
+    let (kind, reason, message) = (kind.to_string(), reason.to_string(), message.to_string());
+    tokio::spawn(async move {
+        let uid = call(&state, "GET", &format!("{GROUP_PATH}/replications/{name}"), None)
+            .await
+            .ok()
+            .and_then(|o| o["metadata"]["uid"].as_str().map(str::to_string));
+        let ev = replication_event(&state.local_node_name(), &name, uid.as_deref(), &kind, &reason, &message, now());
+        if let Err((_, e)) = call(&state, "POST", "/api/v1/namespaces/default/events", Some(&ev)).await {
+            REFUSED.call_once(|| tracing::warn!("replication {name}: its Events are not posted: {e} (#660; the engine needs `create` on events)"));
+        }
+    });
 }
 
 /// Every object of `plural` on the apiserver, by name.
@@ -726,6 +776,20 @@ async fn replications(state: &Arc<AppState>, p: &mut Publisher, s: &mut Summary)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_replications_event_names_it_and_is_kept_short() {
+        let long = "x".repeat(3000);
+        let e = super::replication_event("server8", "goldens", Some("u-1"), "Warning", "ItemFailed", &long, 0);
+        assert_eq!(e["involvedObject"]["kind"], "Replication");
+        assert_eq!(e["involvedObject"]["uid"], "u-1");
+        assert_eq!(e["metadata"]["namespace"], "default");
+        assert_eq!(e["metadata"]["generateName"], "goldens.");
+        assert_eq!(e["type"], "Warning");
+        assert_eq!(e["firstTimestamp"], "1970-01-01T00:00:00Z");
+        assert_eq!(e["message"].as_str().unwrap().len(), 1024);
+        assert!(super::replication_event("n", "r", None, "Normal", "Started", "m", 0)["involvedObject"].get("uid").is_none());
+    }
+
     use super::*;
 
     /// #623: the install record as a NodeInstall: none with no record, the

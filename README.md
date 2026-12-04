@@ -1349,6 +1349,11 @@ A Replication logs a line for each volume with these steps and its MB/s. Each
 minute it logs where its pass stands: volumes an hour, MB/s, the hours left,
 and which steps the time goes to. At its end it logs the pass's sums.
 `/metrics` has `storm_replication_step_seconds{replication, step}`.
+It also posts Events on its object (#660), in `default` as for any
+cluster-scoped object: `Started` when a pass starts, `ItemFailed` for each
+volume that fails, and `Synced` or `ItemsFailed` when the pass ends (`Failed`
+when the pass cannot run at all). The engine needs `create` on `events`
+(`deploy/crds.yaml`'s ClusterRole).
 
 **Verified by sha** (owner, 2026-11-18: "each has a sha, we can verify by
 sha"). A volume's answer carries `seal`, its seal digest (#384): the
