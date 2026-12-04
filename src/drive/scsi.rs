@@ -419,6 +419,10 @@ pub struct Details {
     /// Mode pages 0x03/0x08/0x0A/0x19/0x1A/0x1C, raw and said (#627: the
     /// drives compared side by side).
     pub mode_pages: Vec<ModePage>,
+    /// A SATA drive behind the SAS card or a SAT layer (#612): its ATA
+    /// IDENTIFY DEVICE and SMART attributes, through ATA PASS-THROUGH (16).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ata: Option<AtaDetails>,
     /// What did not answer, and how.
     pub errors: Vec<String>,
 }
@@ -552,6 +556,10 @@ pub fn details(t: &dyn Transport) -> Details {
     let list: Vec<u8> = if pages.len() >= 4 { pages[4..(4 + pages[3] as usize).min(pages.len())].to_vec() } else { vec![] };
     d.vpd = vpd_all(t, &list);
     d.mode_pages = mode_pages(t);
+    // A SATA drive (SAT: INQUIRY's vendor is `ATA`) says more through ATA.
+    if d.vendor.as_deref() == Some("ATA") {
+        d.ata = ata_details(t, &mut e);
+    }
     d.errors = e;
     d
 }
@@ -1165,6 +1173,127 @@ pub struct ErrorCounters {
 pub fn parse_supported_logs(d: &[u8]) -> Vec<u8> {
     let n = be16(d, 2) as usize;
     d.get(4..(4 + n).min(d.len())).map(|s| s.iter().map(|p| p & 0x3F).collect()).unwrap_or_default()
+}
+
+/// What a SATA drive says of itself through ATA commands (#612).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct AtaDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<String>,
+    /// Logical sectors (IDENTIFY words 100-103, 48-bit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sectors: Option<u64>,
+    /// Nominal media rotation rate (word 217): 1 is a solid-state drive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation_rate: Option<u16>,
+    /// SMART supported and enabled (words 82 bit 0, 85 bit 0).
+    pub smart_supported: bool,
+    pub smart_enabled: bool,
+    /// SMART READ DATA's attributes.
+    pub smart: Vec<SmartAttr>,
+}
+
+/// One SMART attribute.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct SmartAttr {
+    pub id: u8,
+    pub name: &'static str,
+    pub value: u8,
+    pub worst: u8,
+    pub raw: u64,
+}
+
+/// ATA PASS-THROUGH (16), IDENTIFY DEVICE: PIO data-in, one 512-byte block.
+pub fn cdb_identify_device() -> [u8; 16] {
+    [0x85, 4 << 1, 0x0E, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xEC, 0]
+}
+
+/// ATA strings are byte-swapped by word.
+fn ata_string(d: &[u8], from_word: usize, words: usize) -> Option<String> {
+    let b = d.get(from_word * 2..(from_word + words) * 2)?;
+    let mut out = Vec::with_capacity(b.len());
+    for w in b.chunks(2) {
+        out.push(w[1]);
+        out.push(w[0]);
+    }
+    Some(String::from_utf8_lossy(&out).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// IDENTIFY DEVICE's 256 words (#612).
+pub fn parse_identify(d: &[u8]) -> AtaDetails {
+    let w = |i: usize| d.get(i * 2..i * 2 + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
+    let sectors = (0..4).fold(0u64, |a, i| a | (w(100 + i) as u64) << (16 * i));
+    AtaDetails {
+        serial: ata_string(d, 10, 10),
+        firmware: ata_string(d, 23, 4),
+        model: ata_string(d, 27, 20),
+        sectors: (sectors != 0).then_some(sectors),
+        rotation_rate: Some(w(217)).filter(|r| *r != 0 && *r != 0xFFFF),
+        smart_supported: w(82) & 1 != 0,
+        smart_enabled: w(85) & 1 != 0,
+        smart: Vec::new(),
+    }
+}
+
+/// The common name of a SMART attribute id.
+pub fn smart_name(id: u8) -> &'static str {
+    match id {
+        1 => "Raw_Read_Error_Rate",
+        3 => "Spin_Up_Time",
+        4 => "Start_Stop_Count",
+        5 => "Reallocated_Sector_Ct",
+        7 => "Seek_Error_Rate",
+        9 => "Power_On_Hours",
+        10 => "Spin_Retry_Count",
+        12 => "Power_Cycle_Count",
+        177 => "Wear_Leveling_Count",
+        187 => "Reported_Uncorrect",
+        188 => "Command_Timeout",
+        190 => "Airflow_Temperature_Cel",
+        193 => "Load_Cycle_Count",
+        194 => "Temperature_Celsius",
+        196 => "Reallocated_Event_Count",
+        197 => "Current_Pending_Sector",
+        198 => "Offline_Uncorrectable",
+        199 => "UDMA_CRC_Error_Count",
+        231 => "SSD_Life_Left",
+        233 => "Media_Wearout_Indicator",
+        241 => "Total_LBAs_Written",
+        242 => "Total_LBAs_Read",
+        _ => "",
+    }
+}
+
+/// SMART READ DATA's whole attribute table: id, value, worst, raw (#612).
+pub fn parse_smart_table(d: &[u8]) -> Vec<SmartAttr> {
+    (0..30)
+        .filter_map(|i| {
+            let e = d.get(2 + i * 12..14 + i * 12)?;
+            (e[0] != 0).then(|| SmartAttr {
+                id: e[0],
+                name: smart_name(e[0]),
+                value: e[3],
+                worst: e[4],
+                raw: e[5..11].iter().rev().fold(0u64, |a, b| (a << 8) | *b as u64),
+            })
+        })
+        .collect()
+}
+
+/// A SATA drive's IDENTIFY and SMART table, through ATA PASS-THROUGH (#612).
+pub fn ata_details(t: &dyn Transport, e: &mut Vec<String>) -> Option<AtaDetails> {
+    let id = ask(t, &cdb_identify_device(), 512, "ATA IDENTIFY DEVICE", e)?;
+    let mut a = parse_identify(&id);
+    if a.smart_enabled {
+        if let Some(d) = ask(t, &cdb_smart_read_data(), 512, "SMART READ DATA", e) {
+            a.smart = parse_smart_table(&d);
+        }
+    }
+    Some(a)
 }
 
 /// ATA PASS-THROUGH (16), SMART READ DATA: PIO data-in, one 512-byte block.
@@ -2706,6 +2835,43 @@ mod tests {
         let v = kernel_lines_of(&gone, "sda", &["5000cca26a819e69".into()], 10);
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v[0].contains("removing handle(0x000b)"));
+    }
+
+    #[test]
+    fn a_sata_drives_identify_and_smart_table() {
+        // IDENTIFY: model "ST4000NM0033" (swapped), serial, firmware, 48-bit
+        // sectors, 7200 rpm, SMART supported and enabled.
+        let mut id = vec![0u8; 512];
+        let put = |id: &mut Vec<u8>, word: usize, s: &str, words: usize| {
+            let mut b = s.as_bytes().to_vec();
+            b.resize(words * 2, b' ');
+            for (i, c) in b.chunks(2).enumerate() {
+                id[(word + i) * 2] = c[1];
+                id[(word + i) * 2 + 1] = c[0];
+            }
+        };
+        put(&mut id, 27, "ST4000NM0033", 20);
+        put(&mut id, 10, "Z1Z0ABCD", 10);
+        put(&mut id, 23, "SN04", 4);
+        id[200..202].copy_from_slice(&0xA6B0u16.to_le_bytes());
+        id[202..204].copy_from_slice(&0xD1C0u16.to_le_bytes());
+        id[434..436].copy_from_slice(&7200u16.to_le_bytes());
+        id[164] = 1;
+        id[170] = 1;
+        let a = parse_identify(&id);
+        assert_eq!(a.model.as_deref(), Some("ST4000NM0033"));
+        assert_eq!(a.serial.as_deref(), Some("Z1Z0ABCD"));
+        assert_eq!(a.firmware.as_deref(), Some("SN04"));
+        assert_eq!(a.sectors, Some(0xD1C0_A6B0));
+        assert_eq!(a.rotation_rate, Some(7200));
+        assert!(a.smart_supported && a.smart_enabled);
+        let mut sm = vec![0u8; 512];
+        sm[2..14].copy_from_slice(&[5, 0x33, 0, 100, 100, 8, 0, 0, 0, 0, 0, 0]);
+        sm[14..26].copy_from_slice(&[194, 0x22, 0, 36, 52, 36, 0, 0, 0, 0, 0, 0]);
+        let t = parse_smart_table(&sm);
+        assert_eq!(t.len(), 2);
+        assert_eq!((t[0].id, t[0].name, t[0].value, t[0].raw), (5, "Reallocated_Sector_Ct", 100, 8));
+        assert_eq!((t[1].name, t[1].worst, t[1].raw), ("Temperature_Celsius", 52, 36));
     }
 
     #[test]
