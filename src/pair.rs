@@ -146,7 +146,15 @@ async fn mirror_up_unlocked(vm: &TrackedMutex<VolumeManager>, role: Option<SlabR
             .filter_map(|id| m.get_volume_handle(id).map(|h| (*id, h)))
             .filter(|(_, h)| role.is_none_or(|r| h.placement_role() == r))
             .collect();
-        let sealed: HashSet<VolumeId> = ids.iter().filter(|id| m.is_sealed(id)).copied().collect();
+        // Only the goldens this pass mirrors are compared (#608): a sealed
+        // volume of another role (the data half's pvc blanks) or of a parity
+        // scheme was never given a second leg here, and every extent of it
+        // read as "one leg only".
+        let sealed: HashSet<VolumeId> = handles
+            .iter()
+            .filter(|(id, h)| m.is_sealed(id) && !h.redundancy().scheme.is_parity())
+            .map(|(id, _)| *id)
+            .collect();
         (handles, sealed, m.gem().clone(), m.registry().clone())
     };
     for (id, h) in &handles {
@@ -400,6 +408,46 @@ mod tests {
         // Whole already: a second pass writes nothing.
         let again = legs_up_unlocked(&vm, 3).await;
         assert!(again.is_whole() && again.legs_added == 0 && again.policies_set == 0, "{again:?}");
+    }
+
+    /// #608 (pvetest3 12.86): a sealed volume of the data half (a pvc
+    /// blank, sparse ext4) is not one the legs mirror, and is not reported
+    /// as "one leg only" for every extent it maps.
+    #[tokio::test]
+    async fn a_sealed_data_volume_is_not_a_system_leg_problem() {
+        use crate::drive::slab::SlabFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let slot = 64 * 1024;
+        let mut mgr = VolumeManager::new(slot);
+        for n in ["a", "b"] {
+            let p = dir.path().join(format!("leg-{n}.raw")).display().to_string();
+            let dev = crate::drive::filedev::FileDevice::open_with_capacity(&p, 16 * 1024 * 1024).await.unwrap();
+            mgr.add_slab(Slab::format(Arc::new(dev), slot, StorageTier::Hot).await.unwrap()).await;
+        }
+        let p = dir.path().join("data.raw").display().to_string();
+        let dev = crate::drive::filedev::FileDevice::open_with_capacity(&p, 16 * 1024 * 1024).await.unwrap();
+        let data = Slab::format_with(Arc::new(dev), SlabFormat::new(slot, StorageTier::Hot).with_role(SlabRole::Data)).await.unwrap();
+        mgr.add_slab(data).await;
+        let blank = mgr
+            .create_volume_with("pvc-ext4j-1024m", 16 * slot, crate::volume::CreateOptions::default().in_role(SlabRole::Data))
+            .await
+            .unwrap();
+        {
+            let v = mgr.get_volume(&blank).unwrap();
+            for at in [0, 4, 8] {
+                v.write(at * slot, &vec![0x11u8; 4096]).await.unwrap();
+            }
+            v.flush().await.unwrap();
+        }
+        mgr.seal_volume(blank, None).await.unwrap();
+        let sys = mgr.create_volume_with("sys", 4 * slot, crate::volume::CreateOptions::default()).await.unwrap();
+        mgr.get_volume(&sys).unwrap().write(0, &vec![0x22u8; slot as usize]).await.unwrap();
+        mgr.seal_volume(sys, None).await.unwrap();
+        let vm = TrackedMutex::new(mgr);
+        let r = legs_up_unlocked(&vm, 2).await;
+        assert!(r.is_whole(), "{:?}", r.problems);
+        assert!(!r.problems.iter().any(|p| p.contains("one leg only")), "{:?}", r.problems);
+        assert_eq!(r.sealed_checked, 1, "the system golden is compared, the data blank is not: {r:?}");
     }
 
     /// Three System slabs and a sealed golden of 16 extents, each extent's
