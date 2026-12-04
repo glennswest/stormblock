@@ -43,6 +43,8 @@ th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertic
 th{color:var(--dim);font-weight:600}
 .wide{overflow-x:auto}
 .muted{color:var(--dim)}
+.health{display:flex;flex-wrap:wrap;gap:8px 18px;padding:10px 12px;margin-bottom:14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;font-size:12px;color:var(--dim)}
+.health b{color:var(--text);font-variant-numeric:tabular-nums}.health .hot b,.health .alert{color:var(--bad)}
 footer{padding:12px 24px;color:var(--dim);font-size:12px}
 @media (max-width:600px){header,nav,main,footer{padding-left:16px;padding-right:16px}.summary{margin-left:0}}
 </style>
@@ -66,6 +68,7 @@ footer{padding:12px 24px;color:var(--dim);font-size:12px}
   <button data-t="raw">Record</button>
 </nav>
 <main>
+  <div id="health" class="health" hidden></div>
   <section id="t-drives"><div class="grid" id="drives"></div></section>
   <section id="t-layout" hidden><ul class="steps" id="steps"></ul><p class="muted" id="setline"></p></section>
   <section id="t-card" hidden><div class="wide"><table id="card"></table></div></section>
@@ -114,7 +117,24 @@ footer{padding:12px 24px;color:var(--dim);font-size:12px}
     var cols=['sas_address','enclosure','slot','phy','link','kind','state','scsi','block','sg','card_inquiry','card_test_unit_ready'];
     return '<tr>'+cols.map(function(c){return'<th>'+c+'</th>'}).join('')+'</tr>'+rows.map(function(d){return'<tr>'+cols.map(function(c){return'<td>'+esc(d.card[c])+'</td>'}).join('')+'</tr>'}).join('');
   }
+  // stormipmi's strip on this node (#632): each reading against its upper critical.
+  function health(h){
+    var el=$('health');
+    if(!h){el.hidden=true;return}
+    el.hidden=false;
+    if(!h.strip){el.innerHTML='<span>Health: '+esc(h.error||'no reading')+'</span>';return}
+    var s=h.strip,out=[];
+    var t=function(label,x){if(!x)return;var hot=x.upperCritical!=null&&x.celsius>=x.upperCritical;
+      out.push('<span class="'+(hot||x.status&&x.status!=='ok'?'hot':'')+'">'+label+' <b>'+esc(x.celsius)+' °C</b>'+(x.upperCritical!=null?' / '+esc(x.upperCritical):'')+'</span>')};
+    t('Inlet',s.inlet);t('Exhaust',s.exhaust);t('Board',s.board);t('CPU',s.cpu);t('DIMM',s.dimm);
+    if(s.fanMin!=null)out.push('<span>Fans <b>'+esc(s.fanMin)+'–'+esc(s.fanMax)+' RPM</b></span>');
+    if(s.watts!=null)out.push('<span>Power <b>'+esc(s.watts)+' W</b></span>');
+    (s.alerts||[]).forEach(function(a){out.push('<span class="alert">'+esc(a)+'</span>')});
+    if(h.readAt)out.push('<span>read '+esc(h.readAt)+'</span>');
+    el.innerHTML=out.join('');
+  }
   function show(r){
+    health(r.health);
     $('state').className='pill '+cls(r.state);$('state').textContent=r.state;
     $('stage').textContent=r.stage&&r.stage.stage||'—';
     $('elapsed').textContent=r.started?span(r.at-r.started):'—';

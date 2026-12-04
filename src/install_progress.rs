@@ -526,9 +526,52 @@ pub fn record(run: &Path, now: u64) -> Value {
         "set": layout["set"],
         "system_legs": layout["system_legs"],
         "console": tail(&run.join("init.log"), 60),
-        // In-band IPMI readings land here (stormipmi#111).
+        // stormipmi's in-band strip (#632), filled in by the server: `null`
+        // when nothing on the node answers.
         "health": Value::Null,
     })
+}
+
+/// Where stormipmi serves this node's health strip (#632, stormipmi#111):
+/// on the node itself, open, read-only. `$STORMBLOCK_NODE_HEALTH_URL`
+/// stands in for it (tests).
+pub const NODE_HEALTH: &str = "http://127.0.0.1:9097/api/v1/node/health";
+
+/// The record's `health` from stormipmi's answer: its strip, when it was
+/// read, where from and its error; `null` for anything that is not one.
+pub fn health_of(answer: &Value) -> Value {
+    if !answer.is_object() || !(answer.get("strip").is_some() || answer.get("error").is_some()) {
+        return Value::Null;
+    }
+    json!({
+        "source": answer["source"],
+        "readAt": answer["readAt"],
+        "strip": answer["strip"],
+        "error": answer["error"],
+    })
+}
+
+/// stormipmi's strip on this node (#632), asked at most every 10 s (it
+/// reads the sensors every 60): `null` when nothing answers on the node.
+/// No other source: no forge, no stormcentral.
+pub async fn node_health() -> Value {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::Mutex::new(None);
+    if let Some((at, v)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(10) {
+            return v.clone();
+        }
+    }
+    let url = std::env::var("STORMBLOCK_NODE_HEALTH_URL").unwrap_or_else(|_| NODE_HEALTH.to_string());
+    let t = std::time::Duration::from_millis(1500);
+    let v = match crate::http::Client::builder().timeout(t).build() {
+        Ok(c) => match c.get(&url).timeout(t).send().await {
+            Ok(r) if r.status().is_success() => r.json::<Value>().await.map(|a| health_of(&a)).unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        Err(_) => Value::Null,
+    };
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), v.clone()));
+    v
 }
 
 /// The page, a client of the record (`/install` and `/` on the node).
@@ -560,7 +603,10 @@ pub fn router<S: Clone + Send + Sync + 'static>(run: PathBuf, root: bool) -> axu
             get(move || {
                 let run = run.clone();
                 async move {
-                    let v = tokio::task::spawn_blocking(move || record(&run, now())).await.unwrap_or(Value::Null);
+                    let mut v = tokio::task::spawn_blocking(move || record(&run, now())).await.unwrap_or(Value::Null);
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("health".into(), node_health().await);
+                    }
                     ([(axum::http::header::CACHE_CONTROL, "no-store")], axum::Json(v))
                 }
             }),
@@ -570,6 +616,30 @@ pub fn router<S: Clone + Send + Sync + 'static>(run: PathBuf, root: bool) -> axu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #632: stormipmi's answer becomes the record's health; anything else,
+    /// or nothing answering, is `null`.
+    #[test]
+    fn the_health_is_stormipmis_strip_or_nothing() {
+        let a = json!({"node":"forge1","source":"ipmi-inband","device":"/dev/ipmi0","readAt":"2026-11-16T10:00:00Z",
+            "strip":{"inlet":{"name":"Inlet Temp","celsius":24.0,"upperCritical":47.0,"status":"ok"},"fanMin":5040.0,"fanMax":6480.0,"watts":266.0,"alerts":[]},
+            "sensors":[1,2,3],"sel":[],"error":null});
+        let h = health_of(&a);
+        assert_eq!(h["strip"]["inlet"]["celsius"], json!(24.0));
+        assert_eq!(h["readAt"], json!("2026-11-16T10:00:00Z"));
+        assert!(h.get("sensors").is_none(), "the strip, not every sensor");
+        let none = json!({"node":"forge1","strip":null,"error":"no /dev/ipmi0: load ipmi_si and ipmi_devintf"});
+        assert_eq!(health_of(&none)["error"], none["error"], "its error said");
+        assert_eq!(health_of(&json!({"hello":1})), Value::Null);
+        assert_eq!(health_of(&Value::Null), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn nothing_answering_is_no_health() {
+        std::env::set_var("STORMBLOCK_NODE_HEALTH_URL", "http://127.0.0.1:1/api/v1/node/health");
+        assert_eq!(node_health().await, Value::Null);
+        std::env::remove_var("STORMBLOCK_NODE_HEALTH_URL");
+    }
 
     /// forge1 12.91: `lay` and `raid-create` were drive rows.
     #[test]
