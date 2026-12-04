@@ -44,6 +44,12 @@ use crate::drive::slab::SlabId;
 
 /// The unit read and kept.
 pub const CHUNK: u64 = 64 << 10;
+/// How far a miss reads ahead in its slot (#579): this chunk and the next
+/// ones not held, to the slot's end, at most this many bytes in one read. A
+/// guest's grub reads its kernel and initrd through a clone in small
+/// sequential requests; on a spinning disk each was a seek (5.35 s on the
+/// Dell against 1.10 s on pve, stormvm#111).
+pub const READ_AHEAD: u64 = 1 << 20;
 /// A node with less memory caches nothing unless `max_bytes` says so.
 pub const MIN_MEMORY: u64 = 8 << 30;
 /// Under this much of its memory available, the node is short of it.
@@ -255,6 +261,13 @@ impl ReadCache {
         let d = e.chunks.get(&chunk)?.clone();
         e.referenced = true;
         Some(d)
+    }
+
+    /// Whether a chunk is held, without counting it as used (#579: where a
+    /// read-ahead stops).
+    pub fn holds(&self, slab: SlabId, slot: u64, chunk: u32) -> bool {
+        let k = SlotKey { slab, slot };
+        self.shard(&k).map.get(&k).is_some_and(|e| e.chunks.contains_key(&chunk))
     }
 
     /// Keep a chunk read at generation `gen` (none if the slot moved on).

@@ -46,6 +46,13 @@ async fn a_golden_is_one_copy_for_its_clones_and_never_stale() {
     assert_eq!((s2.hits, s2.misses), (s1.hits + 1, s1.misses), "the other clone read the same copy: {s2:?}");
     assert!(read(&*gh, 0, 4096).await.iter().all(|&v| v == 0x11), "the golden too");
     assert_eq!(rc.stats().hits, s2.hits + 1);
+    // #579: the first miss read ahead to the slot's end, so a sequential
+    // reader (a guest's grub) finds the rest of the slot held.
+    let s3 = rc.stats();
+    assert!(s3.bytes >= x.min(read_cache::READ_AHEAD), "the slot read ahead: {s3:?}");
+    assert!(read(&*bh, x - 4096, 4096).await.iter().all(|&v| v == 0x11));
+    let s4 = rc.stats();
+    assert_eq!((s4.hits, s4.misses), (s3.hits + 1, s3.misses), "the slot's last chunk was read ahead: {s4:?}");
 
     // A clone's write is its own: never seen through the golden or the other.
     ah.write(4096, &[0x22; 4096]).await.unwrap();

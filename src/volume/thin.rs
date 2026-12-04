@@ -1718,12 +1718,30 @@ impl ThinVolumeHandle {
                 }
                 None => {
                     let gen = rc.generation(leg.slab_id, leg.slot_idx);
-                    let mut v = vec![0u8; clen];
+                    // Read ahead in the slot (#579): the chunks after this
+                    // one that are not held, to the slot's end, in one read.
+                    let chunks_in_slot = self.slot_size.div_ceil(CHUNK);
+                    let most = (read_cache::READ_AHEAD / CHUNK).max(1);
+                    let mut last = chunk;
+                    while last + 1 < chunks_in_slot
+                        && last + 1 - chunk < most
+                        && !rc.holds(leg.slab_id, leg.slot_idx, (last + 1) as u32)
+                    {
+                        last += 1;
+                    }
+                    let end = ((last + 1) * CHUNK).min(self.slot_size);
+                    let mut v = vec![0u8; (end - start) as usize];
                     self.read_leg(leg, start, &mut v).await?;
-                    let d: Arc<[u8]> = v.into();
-                    rc.put(leg.slab_id, leg.slot_idx, chunk as u32, d.clone(), gen);
+                    let mut first: Option<Arc<[u8]>> = None;
+                    for (i, c) in v.chunks(CHUNK as usize).enumerate() {
+                        let d: Arc<[u8]> = c.into();
+                        rc.put(leg.slab_id, leg.slot_idx, (chunk + i as u64) as u32, d.clone(), gen);
+                        if i == 0 {
+                            first = Some(d);
+                        }
+                    }
                     rc.miss();
-                    d
+                    first.expect("a read of at least this chunk")
                 }
             };
             buf[done..done + n].copy_from_slice(&data[within..within + n]);
