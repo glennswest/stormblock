@@ -571,6 +571,10 @@ ready (#611)`). The API:
   A SATA drive (INQUIRY vendor `ATA`) adds `ata`, through ATA PASS-THROUGH
   (16): IDENTIFY DEVICE's model, serial, firmware, sectors, rotation rate and
   SMART state, and the whole SMART attribute table (#612).
+  Every drive adds `format` when it answers: REPORT SUPPORTED OPERATION
+  CODES for FORMAT UNIT (`supported`, and the CDB usage mask) and the format
+  status log 0x08 (defects found while certifying, blocks reassigned, power-on
+  minutes since the format).
 - `GET /api/v1/storage/nvme/{name}/details` (#612; `nvme0`, or `nvme0n2`
   for that namespace, 1 by default): an NVMe drive's admin queue, read now.
   It gives Identify Controller (model, serial, firmware, version, MDTS,

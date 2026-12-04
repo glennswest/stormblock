@@ -146,6 +146,12 @@ pub mod cdb {
     }
     /// The grown list (GLIST), address descriptor format 101b; only the
     /// header (its length) is asked for.
+    /// REPORT SUPPORTED OPERATION CODES for one opcode (#612): reporting
+    /// option 1, no service action.
+    pub fn report_supported_opcode(op: u8, alloc: u32) -> [u8; 12] {
+        let a = alloc.to_be_bytes();
+        [0xA3, 0x0C, 0x01, op, 0, 0, a[0], a[1], a[2], a[3], 0, 0]
+    }
     pub fn read_defect_data12(alloc: u32) -> [u8; 12] {
         let a = alloc.to_be_bytes();
         [0xB7, 0x08 | 0x05, 0, 0, 0, 0, a[0], a[1], a[2], a[3], 0, 0]
@@ -419,6 +425,9 @@ pub struct Details {
     /// Mode pages 0x03/0x08/0x0A/0x19/0x1A/0x1C, raw and said (#627: the
     /// drives compared side by side).
     pub mode_pages: Vec<ModePage>,
+    /// FORMAT UNIT as the drive reports it, and its last format (#612).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<FormatState>,
     /// A SATA drive behind the SAS card or a SAT layer (#612): its ATA
     /// IDENTIFY DEVICE and SMART attributes, through ATA PASS-THROUGH (16).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -556,6 +565,18 @@ pub fn details(t: &dyn Transport) -> Details {
     let list: Vec<u8> = if pages.len() >= 4 { pages[4..(4 + pages[3] as usize).min(pages.len())].to_vec() } else { vec![] };
     d.vpd = vpd_all(t, &list);
     d.mode_pages = mode_pages(t);
+    // FORMAT UNIT's support and the last format (#612); asked of every drive,
+    // a refusal is only an error line.
+    let mut f = FormatState::default();
+    if let Some(r) = ask(t, &cdb::report_supported_opcode(0x04, 64), 64, "REPORT SUPPORTED OPERATION CODES 0x04", &mut e) {
+        (f.supported, f.cdb_usage) = parse_one_opcode(&r);
+    }
+    if let Some(ps) = log(0x08, &mut e) {
+        parse_format_status(&ps, &mut f);
+    }
+    if f != FormatState::default() {
+        d.format = Some(f);
+    }
     // A SATA drive (SAT: INQUIRY's vendor is `ATA`) says more through ATA.
     if d.vendor.as_deref() == Some("ATA") {
         d.ata = ata_details(t, &mut e);
@@ -1173,6 +1194,56 @@ pub struct ErrorCounters {
 pub fn parse_supported_logs(d: &[u8]) -> Vec<u8> {
     let n = be16(d, 2) as usize;
     d.get(4..(4 + n).min(d.len())).map(|s| s.iter().map(|p| p & 0x3F).collect()).unwrap_or_default()
+}
+
+/// FORMAT UNIT's support and the format status log (0x08) (#612).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct FormatState {
+    /// REPORT SUPPORTED OPERATION CODES: `standard`, `vendor`, `not
+    /// supported`, or none when the drive does not answer it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported: Option<String>,
+    /// The CDB's usage mask: which bits of FORMAT UNIT's CDB the drive
+    /// takes (byte 1: FMTPINFO, LONGLIST, FMTDATA, CMPLST, the defect list
+    /// format), hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cdb_usage: Option<String>,
+    /// Log 0x08: grown defects found while certifying, blocks reassigned
+    /// by the format, new ones since, and power-on minutes since it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grown_defects_during_certification: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks_reassigned_during_format: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_blocks_reassigned: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_on_minutes_since_format: Option<u64>,
+}
+
+/// REPORT SUPPORTED OPERATION CODES, one command: support and usage mask.
+pub fn parse_one_opcode(d: &[u8]) -> (Option<String>, Option<String>) {
+    if d.len() < 4 {
+        return (None, None);
+    }
+    let said = match d[1] & 0x07 {
+        0 => "not reported",
+        1 => "not supported",
+        3 => "standard",
+        5 => "vendor",
+        _ => "reserved",
+    };
+    let n = be16(d, 2) as usize;
+    let mask = d.get(4..(4 + n).min(d.len())).filter(|m| !m.is_empty()).map(|m| m.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    (Some(said.to_string()), mask)
+}
+
+/// Log 0x08's parameters; all-ones is "not available".
+pub fn parse_format_status(ps: &[(u16, Vec<u8>)], f: &mut FormatState) {
+    let v = |c: u16| param(ps, c).filter(|v| !v.is_empty() && v.iter().any(|b| *b != 0xFF)).map(be_var);
+    f.grown_defects_during_certification = v(1);
+    f.blocks_reassigned_during_format = v(2);
+    f.new_blocks_reassigned = v(3);
+    f.power_on_minutes_since_format = v(4);
 }
 
 /// What a SATA drive says of itself through ATA commands (#612).
@@ -2835,6 +2906,21 @@ mod tests {
         let v = kernel_lines_of(&gone, "sda", &["5000cca26a819e69".into()], 10);
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v[0].contains("removing handle(0x000b)"));
+    }
+
+    #[test]
+    fn format_unit_support_and_the_format_status_log() {
+        let (s, m) = parse_one_opcode(&[0, 0x03, 0, 6, 0x04, 0xFF, 0, 0, 0, 0x07]);
+        assert_eq!((s.as_deref(), m.as_deref()), (Some("standard"), Some("04ff00000007")));
+        assert_eq!(parse_one_opcode(&[0, 0x01, 0, 0]).0.as_deref(), Some("not supported"));
+        assert_eq!(parse_one_opcode(&[0]), (None, None));
+        let ps = vec![(1u16, vec![0, 0, 0, 2]), (2, vec![0xFF, 0xFF, 0xFF, 0xFF]), (4, vec![0, 0, 0x01, 0x00])];
+        let mut f = FormatState::default();
+        parse_format_status(&ps, &mut f);
+        assert_eq!(f.grown_defects_during_certification, Some(2));
+        assert_eq!(f.blocks_reassigned_during_format, None, "all ones: not available");
+        assert_eq!(f.new_blocks_reassigned, None);
+        assert_eq!(f.power_on_minutes_since_format, Some(256));
     }
 
     #[test]
