@@ -594,7 +594,11 @@ ready (#611)`). The API:
   `block_size` (512 or 4096), `pi` (`none` or `type1`) and `confirm` = the
   SAS address. A format is followed to its end; then the kernel is asked to
   look again (a rescan, or a delete and host scan when its disk read
-  0 bytes) and the rows are read again.
+  0 bytes) and the rows are read again. `sanitize_block` and
+  `sanitize_crypto` (#612) start the drive's own SANITIZE (block erase, or
+  crypto erase by a new media key) with IMMED. Like a format, a sanitize
+  needs `confirm` = the SAS address and is refused on a drive in use. Its
+  progress is the details' `progress_pct`.
 - `POST /api/v1/storage/hba/{sas}/write-test` (admin token, #627) with
   `confirm` = the SAS address: the write-test matrix at the format the drive
   has. One block at LBA 0 and one at the last LBA are written with

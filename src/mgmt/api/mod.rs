@@ -625,16 +625,16 @@ async fn hba_action(
         Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
     };
     let want = format!("0x{a:016x}");
-    if matches!(act, crate::drive::scsi::Action::Format { .. })
-        && req.confirm.as_deref().and_then(crate::drive::mpt::parse_addr) != Some(a)
-    {
+    // A format or a sanitize loses every byte (#611, #612).
+    let erases = matches!(act, crate::drive::scsi::Action::Format { .. } | crate::drive::scsi::Action::Sanitize { .. });
+    if erases && req.confirm.as_deref().and_then(crate::drive::mpt::parse_addr) != Some(a) {
         return (
             StatusCode::PRECONDITION_FAILED,
-            Json(serde_json::json!({"error": format!("a format loses every byte on {want}: confirm with its SAS address"), "confirm": want})),
+            Json(serde_json::json!({"error": format!("{} loses every byte on {want}: confirm with its SAS address", req.action), "confirm": want})),
         )
             .into_response();
     }
-    if matches!(act, crate::drive::scsi::Action::Format { .. }) {
+    if erases {
         if let Some(r) = in_use(&state, &[a]).await.into_iter().next() {
             return (StatusCode::CONFLICT, Json(serde_json::json!({"error": format!("{r}: not formatted")}))).into_response();
         }

@@ -152,6 +152,11 @@ pub mod cdb {
         let a = alloc.to_be_bytes();
         [0xA3, 0x0C, 0x01, op, 0, 0, a[0], a[1], a[2], a[3], 0, 0]
     }
+    /// SANITIZE (#612), IMMED, no parameter list: service action 2 block
+    /// erase, 3 crypto erase.
+    pub fn sanitize(crypto: bool) -> [u8; 10] {
+        [0x48, 0x80 | if crypto { 0x03 } else { 0x02 }, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
     pub fn read_defect_data12(alloc: u32) -> [u8; 12] {
         let a = alloc.to_be_bytes();
         [0xB7, 0x08 | 0x05, 0, 0, 0, 0, a[0], a[1], a[2], a[3], 0, 0]
@@ -2020,6 +2025,10 @@ pub enum Action {
     SelfTestExtended,
     /// Block size and PI type (0 none, 1 type 1).
     Format { block_size: u32, pi_type: u8 },
+    /// SANITIZE (#612): every block erased by the drive itself, `crypto`
+    /// by changing its media key, else a block erase. Started IMMED; its
+    /// progress is the details' `progress_pct`.
+    Sanitize { crypto: bool },
 }
 
 impl Action {
@@ -2041,7 +2050,9 @@ impl Action {
                 };
                 Action::Format { block_size: bs, pi_type }
             }
-            w => return Err(format!("{w}: spin_up, spin_down, self_test, self_test_extended or format")),
+            "sanitize_block" => Action::Sanitize { crypto: false },
+            "sanitize_crypto" => Action::Sanitize { crypto: true },
+            w => return Err(format!("{w}: spin_up, spin_down, self_test, self_test_extended, format, sanitize_block or sanitize_crypto")),
         })
     }
 }
@@ -2062,6 +2073,8 @@ pub fn act(t: &dyn Transport, a: Action) -> Result<String, String> {
         Action::SpinDown => must(t.run(&cdb::start_stop(false), Dir::None, &mut [], 60), "START STOP UNIT (stop)").map(|_| "spinning down".into()),
         Action::SelfTestShort => must(t.run(&cdb::self_test(false), Dir::None, &mut [], 60), "SEND DIAGNOSTIC (short)").map(|_| "short self-test started".into()),
         Action::SelfTestExtended => must(t.run(&cdb::self_test(true), Dir::None, &mut [], 60), "SEND DIAGNOSTIC (extended)").map(|_| "extended self-test started".into()),
+        Action::Sanitize { crypto } => must(t.run(&cdb::sanitize(crypto), Dir::None, &mut [], 120), if crypto { "SANITIZE (crypto erase)" } else { "SANITIZE (block erase)" })
+            .map(|_| format!("{} started: its progress is in the details", if crypto { "a crypto erase" } else { "a block erase" })),
         Action::Format { block_size, pi_type } => {
             let mut m = vec![0u8; 64];
             let h = match t.run(&cdb::mode_sense10(0x01, true, false, 64), Dir::In, &mut m, 30) {
@@ -2444,7 +2457,10 @@ mod tests {
         assert!(Action::parse("format", Some(520), None).is_err());
         assert!(Action::parse("format", None, None).is_err());
         assert_eq!(Action::parse("spin_up", None, None), Ok(Action::SpinUp));
-        assert!(Action::parse("sanitize", None, None).is_err());
+        assert!(Action::parse("sanitize", None, None).is_err(), "which sanitize is asked");
+        assert_eq!(Action::parse("sanitize_crypto", None, None), Ok(Action::Sanitize { crypto: true }));
+        assert_eq!(cdb::sanitize(false)[..2], [0x48, 0x82]);
+        assert_eq!(cdb::sanitize(true)[..2], [0x48, 0x83]);
     }
 
     /// A drive that answers from a script: (CDB opcode, page) -> data or sense.
