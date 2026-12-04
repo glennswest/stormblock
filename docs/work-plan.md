@@ -115,7 +115,7 @@ Either needs a cancellation-safe write path or a choice to accept the risk.
 - pvetest1: EINVAL, after the install gate's deliberate power cut ("durability: write 300 objects, then cut the power") ~5 min after the flow-over finished and validated.
 - pvetest2: ENXIO, after clean SIGTERM shutdowns (#768).
 - The engine's lines for those boots are gone: stormcentral's syslog keeps less than 6 days, and only the console remains. It shows no missing-slab or dropped-extent line for the root. The records keep a volume's block size either way, V8 or V9, so that hypothesis is ruled out.
-- Defect 2 verified (2026-12-03): check.sh ALL PASS at a654dc50; test round pvetest2 passed (7f35bbb8cc). Commented on #763, which stays open for defect 1.
+- Defect 2 verified (2026-12-03): check.sh ALL PASS at a654dc50; test round pvetest2 passed (7f35bbb8cc). Commented on #763. Defect 1 split to #784 (its diagnostics in place: root_mount_report, #768's leg check); #763 closed 2026-12-03.
 - Not settled from the evidence left. /init now prints what a root that would not mount holds: its sectors and logical block size from sysfs, the bytes at erofs's and ext4's magic, and the kernel's last lines (`root_mount_report`). The next occurrence names the cause.
 
 ## #761 — a boot-time delete held the extent map and the registry on a table write to a stuck node-data set (2026-12-03, P1; forge1 14.11)
