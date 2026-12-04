@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #679: the serve reconciler's gc no longer warns when an ephemeral volume is already gone (sealed into a template, or deleted by its owner). It logs at debug and drops the export record as before. forge1 12.95 warned 6× an install.
 - **deps:** #669: mkfs-xfs is pinned at 00f96f34 (v0.4.0 and its fixes #14–#22: refusals worded, `-N` writes nothing, malformed superblocks refused rather than panicking, every superblock checked before the first write, FileDevice I/O on the blocking pool). #703: one mkfs-ext4: our c01d8ab3 is patched in under fio-ext4, which still takes e009cf40.
 - **fix:** #793: a copy-on-write, relocate, trim or parity release no longer writes or discards a freed slot while holding the slab registry's write lock.
   - pvetest3's log named the holder: `the slab registry (write) was held 2.6s … at src/volume/thin.rs:2103`, the copy-on-write's `dec_ref`. Dozens of I/O tasks, fsck, `GET /api/v1/slabs`, health and the serve reconciler waited behind it.

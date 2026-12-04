@@ -526,6 +526,12 @@ pub async fn pass(ctx: &Arc<ServeContext>) -> anyhow::Result<()> {
                     }
                     continue;
                 }
+                // Gone already (#679): sealed into a template, or deleted by
+                // its owner through the API. The delete has nothing left to
+                // do, and the row goes below.
+                Err(crate::volume::thin::VolumeError::VolumeNotFound(_)) => {
+                    tracing::debug!("gc: ephemeral volume {} was already gone; its export record is dropped", row.volume_id)
+                }
                 Err(e) => tracing::warn!("gc: deleting volume {}: {e}", row.volume_id),
             }
         }
