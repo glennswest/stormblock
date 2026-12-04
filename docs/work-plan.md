@@ -278,7 +278,7 @@ Done:
 
 Proof (stormcos#1711 step 3, C2NR0Q2) is stormcos/stormcentral's: put the word in C2NR0Q2's install-config on forge (`PUT …/boothost/C2NR0Q2/install-config`), reboot, then read the console and syslog (`ERASE: done`, then `stormcert-init` refusing to mint).
 
-Check: check.sh, and a test round.
+Check: check.sh ALL PASS at a186b5e0 (1692 tests); 437a42bc failed clippy (an if to collapse), 80693e15 a TLS test's race (a kept connection ended by a trust change met inside `eventually`, fixed in a186b5e0); one run hung on a VM another job destroyed (stormcentral#2058). Test round next.
 
 ## #773 — refuse a revoked node-CA client certificate from a live list (2026-12-03)
 
