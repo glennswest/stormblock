@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #769: a GPT read gives its real fault.
+  - A file is tried as 512-byte LBAs first. A 4K table that failed to read answered the 512 attempt's "no usable GPT", which hid what was wrong with it. Now, if a size found a header's signature, that size's error is the answer (a CRC, a geometry, a short read).
+  - `image inspect` on a file with no table says where it looked: LBA 1 and the last LBA, in 512 and 4096. It gives the file's size, whether that's a whole number of 4K LBAs, and whether the file is a qcow2, VMDK, OVA or VHD rather than a raw disk.
+  - Test: `pallet::gpt::tests::a_4k_table_on_a_file_reads_back_and_a_damaged_one_says_why`: a 4K table `image build` writes on a file reads back with its partitions.
 - **feat:** #780 (stormcert#150): forge trust carries `crl_url`.
   - `PUT /api/v1/forge/trust` takes it (an `http(s)://` URL with a host), keeps it, and returns it from `GET`.
   - Every boot claim hands it on, and `boot-claim` writes `/run/stormblock/forge/crl-url` before `from` (a stale one goes when the trust has none). A forge node writes its own.

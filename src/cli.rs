@@ -3129,7 +3129,28 @@ pub async fn run() -> anyhow::Result<()> {
             }
             ImageAction::Inspect { image } => {
                 let path = Path::new(image);
-                let gpt = crate::image::build::table_of(path).await.map_err(ie)?;
+                let gpt = match crate::image::build::table_of(path).await {
+                    Ok(g) => g,
+                    // No table at either LBA size (#769): say where it looked
+                    // and, when the file is not a raw disk, what it is.
+                    Err(crate::image::ImageError::Pallet(crate::pallet::PalletError::NotGpt)) => {
+                        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                        let kind = crate::image::decode::detect_file(path).await.ok();
+                        let what = match kind {
+                            Some(k) if k != crate::image::decode::SourceFormat::Raw => format!(
+                                "; it is a {k} image, not a raw disk: inspect the raw output, or `image import` it"
+                            ),
+                            _ => String::new(),
+                        };
+                        anyhow::bail!(
+                            "{image}: no GPT: no header at LBA 1 or at the last LBA in 512- or 4096-byte LBAs \
+                             ({} bytes{}){what}",
+                            size,
+                            if size % 4096 != 0 { ", not a whole number of 4096-byte LBAs" } else { "" }
+                        );
+                    }
+                    Err(e) => return Err(ie(e)),
+                };
                 println!(
                     "{image}: GPT in {}-byte LBAs{}",
                     gpt.block_size,

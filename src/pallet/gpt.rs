@@ -205,7 +205,13 @@ impl Gpt {
         let mut sizes = vec![preferred];
         sizes.extend(LBA_CANDIDATES.iter().copied().filter(|c| *c != preferred));
 
-        let mut first_err = None;
+        // The error to give when no size reads (#769): one from a size where
+        // a header's signature *was* found (a bad CRC, a bad geometry, a short
+        // read) says what is wrong with the table; the other sizes' "no
+        // signature here" only says it is not that size's. A 4K table read
+        // as 512 first used to answer the 512's NotGpt and hide the 4096's
+        // real fault.
+        let mut found_err: Option<PalletError> = None;
         for bs in sizes.iter().copied() {
             if device.capacity_bytes() < 4 * bs as u64 {
                 continue;
@@ -216,15 +222,24 @@ impl Gpt {
                     g.alternate_lba = last_lba;
                     return Ok(g);
                 }
-                Err(e) => first_err.get_or_insert(e),
+                Err(PalletError::NotGpt) => {}
+                Err(e) => {
+                    found_err.get_or_insert(e);
+                }
             };
-            if let Ok(mut g) = Gpt::read_at(&view, bs, last_lba).await {
-                g.recovered_from_backup = true;
-                g.alternate_lba = last_lba;
-                return Ok(g);
+            match Gpt::read_at(&view, bs, last_lba).await {
+                Ok(mut g) => {
+                    g.recovered_from_backup = true;
+                    g.alternate_lba = last_lba;
+                    return Ok(g);
+                }
+                Err(PalletError::NotGpt) => {}
+                Err(e) => {
+                    found_err.get_or_insert(e);
+                }
             }
         }
-        Err(first_err.unwrap_or(PalletError::NotGpt))
+        Err(found_err.unwrap_or(PalletError::NotGpt))
     }
 
     async fn read_at(view: &PartitionView, bs: u32, header_lba: u64) -> Result<Gpt> {
@@ -552,6 +567,50 @@ fn write_entry(b: &mut [u8], e: &GptEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #769: a table `image build` writes in 4096-byte LBAs onto a file (a
+    /// file reads as 512 first) is found, with its partitions; and a 4K
+    /// table that is damaged says what is wrong with it, not "no usable
+    /// GPT", which is what the 512-byte attempt answers.
+    #[tokio::test]
+    async fn a_4k_table_on_a_file_reads_back_and_a_damaged_one_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("img.raw").display().to_string();
+        let dev: Arc<dyn BlockDevice> =
+            Arc::new(crate::drive::filedev::FileDevice::open_with_capacity(&path, 64 * 1024 * 1024).await.unwrap());
+        assert_eq!(default_lba_size(&dev), 512, "a file is read as 512 first");
+        let mut g = Gpt::create_with_lba(&dev, 4096);
+        let i = g.allocate("EFI System", PALLET_TYPE_GUID, 16 * 1024 * 1024, 0).unwrap();
+        g.write(&dev).await.unwrap();
+        let back = Gpt::read(&dev).await.unwrap();
+        assert_eq!(back.block_size, 4096);
+        assert!(!back.recovered_from_backup);
+        let (_, e) = back.partitions().into_iter().find(|(j, _)| *j == i).unwrap();
+        assert_eq!(e.name, "EFI System");
+        assert_eq!(e.size_bytes(4096), 16 * 1024 * 1024);
+
+        // Both headers' CRCs broken: the 4096 attempt's fault is the answer.
+        let view = PartitionView::whole(dev.clone());
+        let last = dev.capacity_bytes() / 4096 - 1;
+        for lba in [1, last] {
+            let mut h = vec![0u8; 4096];
+            view.read_at(lba * 4096, &mut h).await.unwrap();
+            h[16] ^= 0xff;
+            view.write_at(lba * 4096, &h).await.unwrap();
+        }
+        match Gpt::read(&dev).await {
+            Err(PalletError::BadHeaderCrc) => {}
+            other => panic!("a damaged 4K table should say its CRC, got {other:?}"),
+        }
+
+        // Nothing there at all: still "no usable GPT".
+        let blank: Arc<dyn BlockDevice> = Arc::new(
+            crate::drive::filedev::FileDevice::open_with_capacity(&d.path().join("blank.raw").display().to_string(), 8 * 1024 * 1024)
+                .await
+                .unwrap(),
+        );
+        assert!(matches!(Gpt::read(&blank).await, Err(PalletError::NotGpt)));
+    }
 
     fn table(block_size: u32, last_lba: u64) -> Gpt {
         let ent = entries_lbas(block_size);
