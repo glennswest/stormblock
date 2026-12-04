@@ -1325,6 +1325,52 @@ pub async fn clone_volume_unsealed_ok(
     clone_volume_impl(vm, source, spec, false).await
 }
 
+/// Sealed goldens whose content is not their record (#665): the record says a
+/// filesystem and the first blocks hold none, found by a clone's stamp. By
+/// volume id, with why; not served to clones again. A golden laid again gets a
+/// new id; this engine's restart reads it afresh.
+static BROKEN_GOLDENS: std::sync::Mutex<Vec<(VolumeId, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The goldens found not to hold what their record says (#665), for health.
+pub fn broken_goldens() -> Vec<(VolumeId, String)> {
+    BROKEN_GOLDENS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn golden_broken(id: &VolumeId) -> Option<String> {
+    BROKEN_GOLDENS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(v, _)| v == id).map(|(_, w)| w.clone())
+}
+
+/// A clone's stamp found no filesystem where its sealed source's record says
+/// one (#665: server8's `cilium-operator`, "no ext2/3/4 superblock found"):
+/// the golden is marked, said once, and refused to every later clone.
+fn mark_golden_broken(id: VolumeId, name: &str, kind: &str, err: &str) {
+    let why = format!(
+        "golden {name} ({id}): its record says {kind}, and a clone of it found none ({err}); \
+         it is not served to clones: lay it again from the release, the registry or a peer (#665)"
+    );
+    let mut b = BROKEN_GOLDENS.lock().unwrap_or_else(|e| e.into_inner());
+    if !b.iter().any(|(v, _)| *v == id) {
+        tracing::error!("{why}");
+        b.push((id, why));
+    }
+}
+
+/// Whether the volume's first blocks lack the magic of the filesystem its
+/// record names (#665): ext4's 0xEF53 at byte 1080, XFS's `XFSB` at 0.
+/// `false` when they hold it, when it cannot be read (an I/O error is not the
+/// content's) or for a kind with no magic known here.
+async fn magic_missing(kind: &str, dev: &Arc<dyn crate::drive::BlockDevice>) -> bool {
+    let mut b = vec![0u8; 4096];
+    if dev.read(0, &mut b).await.is_err() {
+        return false;
+    }
+    match kind {
+        "ext2" | "ext3" | "ext4" => b[1080..1082] != [0x53, 0xEF],
+        "xfs" => &b[0..4] != b"XFSB",
+        _ => false,
+    }
+}
+
 async fn clone_volume_impl(
     vm: &Arc<VmLock>,
     source: VolumeId,
@@ -1345,6 +1391,9 @@ async fn clone_volume_impl(
         return Err(TemplateError::Conflict(format!(
             "volume {source} is not sealed — seal it before cloning"
         )));
+    }
+    if let Some(why) = golden_broken(&source).filter(|_| sealed) {
+        return Err(TemplateError::Conflict(why));
     }
     // A golden whose slots its slab does not count for it is not served
     // (#370): a clone would read zeros where the table lost track. Loud,
@@ -1495,6 +1544,14 @@ async fn clone_volume_impl(
                     // Roll the clone back: handing out a volume that silently
                     // shares its source's identity is the bug this exists to
                     // prevent (stormblockmk#12).
+                    if sealed && magic_missing(&fs.kind, &dev).await {
+                        let handle = vm.lock().await.get_volume_handle(&source);
+                        let name = match handle {
+                            Some(h) => h.name().await,
+                            None => String::new(),
+                        };
+                        mark_golden_broken(source, &name, &fs.kind, &e.to_string());
+                    }
                     drop(dev);
                     return Err(discard_or_report(
                         vm,

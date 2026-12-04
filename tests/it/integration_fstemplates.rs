@@ -2349,3 +2349,50 @@ async fn the_kube_volume_list_holds_the_manager_while_waiting_for_nothing() {
     tokio::time::timeout(Duration::from_secs(10), in_use).await.expect("the in-use check answers").unwrap();
     server.abort();
 }
+
+/// #665 (server8 12.92, `cilium-operator`): a sealed golden whose record says
+/// ext4 and whose first blocks hold no ext4 superblock. The first clone is
+/// refused and rolled back, the golden is marked with why, and every later
+/// clone is refused at once with that reason.
+#[tokio::test]
+async fn a_golden_whose_content_is_not_its_record_is_not_served() {
+    use stormblock::fs::template::{broken_goldens, clone_volume, CloneSpec, TemplateError};
+    let dir = TempDir::new().unwrap();
+    let devices = common::create_file_devices(&dir, 1, 1 << 30).await;
+    let mut vm = VolumeManager::new(DEFAULT_EXTENT_SIZE);
+    vm.add_backing_device(stormblock::raid::RaidArrayId(Uuid::new_v4()), devices[0].clone()).await;
+    let g = vm.create_volume_any("cilium-operator.golden", 16 * DEFAULT_EXTENT_SIZE).await.unwrap();
+    // Written, but not an ext4: its record says one.
+    vm.get_volume_handle(&g).unwrap().write(0, &vec![0u8; 8192]).await.unwrap();
+    vm.set_fs_info(
+        g,
+        Some(stormblock::volume::FsInfo {
+            kind: "ext4".into(),
+            journal: true,
+            features: None,
+            sixty_four_bit: true,
+            metadata_csum: true,
+            csum_seed: true,
+            label: String::new(),
+            uuid: Some(Uuid::new_v4()),
+        }),
+    )
+    .await
+    .unwrap();
+    vm.seal_volume(g, None).await.unwrap();
+    let vm = Arc::new(stormblock::lockwatch::TrackedMutex::new(vm));
+
+    match clone_volume(&vm, g, &CloneSpec::new("ctr-ct-a")).await {
+        Err(TemplateError::Internal(why)) => assert!(why.contains("discarded"), "the failed clone rolled back: {why}"),
+        Err(e) => panic!("refused otherwise: {e}"),
+        Ok(_) => panic!("a clone of a golden with no filesystem"),
+    }
+    let marked = broken_goldens();
+    assert!(marked.iter().any(|(id, why)| *id == g && why.contains("ext4") && why.contains("#665")), "{marked:?}");
+
+    match clone_volume(&vm, g, &CloneSpec::new("ctr-ct-b")).await {
+        Err(TemplateError::Conflict(why)) => assert!(why.contains("cilium-operator.golden") && why.contains("#665"), "{why}"),
+        Err(e) => panic!("refused, but not as a conflict: {e}"),
+        Ok(_) => panic!("a clone of a golden known broken"),
+    }
+}

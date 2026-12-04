@@ -201,6 +201,11 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         /// out while it is off.
         #[serde(skip_serializing_if = "Option::is_none")]
         read_cache: Option<crate::volume::read_cache::Stats>,
+        /// Sealed goldens a clone found not to hold the filesystem their
+        /// record says (#665), not served to clones: id and why. Left out
+        /// when there are none.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        broken_goldens: Vec<serde_json::Value>,
         /// The node's filesystem templates (#663): how many are ready, which
         /// are being minted, and the claim ladder (`pvc-*`) in a line,
         /// `pvc-ladder: 5 of 5 ready` or naming the classes not ready.
@@ -386,6 +391,10 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         drive_links,
         drive_errors,
         read_cache: crate::volume::read_cache::health(),
+        broken_goldens: crate::fs::template::broken_goldens()
+            .into_iter()
+            .map(|(id, why)| serde_json::json!({"id": id.0, "why": why}))
+            .collect(),
         fstemplates,
         mode: crate::boot_mode::mode(),
         formats: super::format_job::summary(),
