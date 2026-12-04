@@ -1319,6 +1319,28 @@ async fn create_volume(
     let mut v1 = state.v1.lock().await;
     expire_windows(&state, &mut v1).await;
 
+    // A record whose engine volume is gone (#668): deleted through
+    // /api/v1, which leaves the /v1 record. Handing it back would answer a
+    // volume with nothing under it, every later create of the name alike:
+    // the record goes, and this create makes the volume afresh.
+    let stale = v1
+        .volume_by_name(&req.name)
+        .filter(|r| r.local_id.is_some_and(|u| !state.volume_presence.contains(&EngineVolumeId(u))))
+        .map(|r| (r.vol.id.clone(), r.local_id));
+    if let Some((id, local)) = stale {
+        if let Some(rec) = v1.volumes.remove(&id) {
+            account_static_nodes(&mut v1, &rec.vol.replicas, rec.vol.size_bytes, false);
+        }
+        v1.attachments.remove(&id);
+        v1.dual_attach.remove(&id);
+        v1.save();
+        tracing::warn!(
+            "v1: volume {id} ({}) names engine volume {} which is gone (deleted through /api/v1?): its record dropped, made again (#668)",
+            req.name,
+            local.map(|u| u.to_string()).unwrap_or_default()
+        );
+    }
+
     // Name-based idempotency: same name + same size → the existing volume.
     if let Some(existing) = v1.volume_by_name(&req.name) {
         if existing.vol.size_bytes == req.size_bytes {

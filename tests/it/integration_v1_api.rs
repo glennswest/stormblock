@@ -97,6 +97,34 @@ async fn v1_create_is_idempotent_by_name() {
     server.abort();
 }
 
+/// #668: a record whose engine volume was deleted underneath it (through
+/// /api/v1) is not handed back by name: it is dropped, and the create makes
+/// a volume again.
+#[tokio::test]
+async fn v1_create_by_name_never_answers_a_record_with_no_volume_under_it() {
+    let dir = TempDir::new().unwrap();
+    let state = setup_state(&dir).await;
+    let (base, server) = start_server(state.clone()).await;
+    let c = reqwest::Client::new();
+
+    let (s, a) = post(&c, format!("{base}/v1/volumes"), create_req("rkn-golden-1", 1 << 20, 0)).await;
+    assert_eq!(s, 200, "{a}");
+    let engine: Vec<_> = state.volume_manager.lock().await.list_volumes().await;
+    assert_eq!(engine.len(), 1, "{engine:?}");
+    state.volume_manager.lock().await.delete_volume(engine[0].0).await.unwrap();
+
+    let (s, b) = post(&c, format!("{base}/v1/volumes"), create_req("rkn-golden-1", 1 << 20, 0)).await;
+    assert_eq!(s, 200, "{b}");
+    assert_ne!(a["id"], b["id"], "a fresh record, not the one with nothing under it");
+    let engine: Vec<_> = state.volume_manager.lock().await.list_volumes().await;
+    assert_eq!(engine.len(), 1, "a volume under it again: {engine:?}");
+    // And it stays idempotent while the volume is there.
+    let (s, c2) = post(&c, format!("{base}/v1/volumes"), create_req("rkn-golden-1", 1 << 20, 0)).await;
+    assert_eq!((s, &c2["id"]), (200, &b["id"]));
+
+    server.abort();
+}
+
 /// The `qos_class` taxonomy is pinned on both sides of the wire
 /// (stormblock-csi#10, #35): an unknown class is a hard error, not a string
 /// that gets stored and never acted on.
