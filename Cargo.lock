@@ -1654,7 +1654,7 @@ dependencies = [
 [[package]]
 name = "mkfs-ext4"
 version = "4.1.3"
-source = "git+https://github.com/glennswest/mkfs.ext4.rs?rev=c01d8ab3fba8bac449b53a27c7b9aaa9ba823e53#c01d8ab3fba8bac449b53a27c7b9aaa9ba823e53"
+source = "git+https://www.github.com/glennswest/mkfs.ext4.rs?rev=c01d8ab3fba8bac449b53a27c7b9aaa9ba823e53#c01d8ab3fba8bac449b53a27c7b9aaa9ba823e53"
 dependencies = [
  "async-trait",
  "bitflags",
