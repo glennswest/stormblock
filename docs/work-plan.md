@@ -277,7 +277,7 @@ The place: `storm-block/stormblock-revoked-clients` by default, `[management.kub
 
 Needs outside this repo (filed): stormcos RBAC, the engine `get` and stormcentral `update` on that ConfigMap; stormcentral writing it on `forge credential revoke`. Until the engine may read it, a credential certificate is refused (fail closed), which is no change today: stormcert#189 keeps every credential pending.
 
-Check: check.sh, and a test round.
+Check: check.sh ALL PASS at b21435c7 (1689 tests). Test round next.
 
 ## #752 — pvetest3: the slab registry held for write 90+ min by an unnamed task (2026-11-26)
 
