@@ -1868,6 +1868,13 @@ pub fn remintable(t: &FsTemplate) -> bool {
     t.seeded.is_empty() && t.parent_id.is_none()
 }
 
+/// Whether a template's name is an install's rollback copy (#674, #565):
+/// `<name>@previous`, `@previous.N` or `@<release>`. A name someone chose
+/// with an `@` (`data@east`) is not.
+pub fn is_rollback_copy(name: &str) -> bool {
+    crate::volume::rollback::split(name).is_some_and(|(_, label)| crate::volume::rollback::install_label(label))
+}
+
 /// One settle at a time: two claims of one gone template mint it once.
 static SETTLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -1921,6 +1928,13 @@ pub async fn settle_one(vm: &VmLock, store: &StoreLock, t: &FsTemplate, why: &st
     }
     s.persist();
     drop(s);
+    // An install's rollback copy (#674): `<class>.golden@previous[.N]` or
+    // `@<release>`. Its volume going is the prune after a good boot (#565)
+    // doing its job; minting it again made a record and a volume at every
+    // boot (server8 12.94: five `…golden@previous.3` a warm reset).
+    if is_rollback_copy(&t.name) {
+        return Settled::Dropped(format!("{why}: a rollback copy an install set aside, pruned since; not minted again (#674)"));
+    }
     if !remintable(t) {
         return Settled::Dropped(format!(
             "{why}, and it was {}: mint it again",
@@ -2225,6 +2239,17 @@ pub async fn reclaim_orphans(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// #674: an install's rollback copies are never minted again.
+    #[test]
+    fn a_rollback_copy_is_told_from_a_class() {
+        for n in ["pvc-ext4j-1m.golden@previous", "pvc-ext4j-1m.golden@previous.3", "registry-data@12.97", "x@12.97.2"] {
+            assert!(is_rollback_copy(n), "{n}");
+        }
+        for n in ["pvc-ext4j-1m", "pvc-ext4j-1m.golden", "data@east", "@previous", "x@"] {
+            assert!(!is_rollback_copy(n), "{n}");
+        }
+    }
 
     use crate::drive::filedev::FileDevice;
     use crate::drive::BlockDevice;
