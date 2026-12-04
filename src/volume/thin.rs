@@ -5361,11 +5361,11 @@ mod write_grid_tests {
     #[test]
     fn a_volume_takes_the_grid_its_slabs_share() {
         const MIB: u64 = 1 << 20;
-        let s768 = 768 * 1024;
+        let s768: u32 = 768 * 1024;
         // One slab on a 3+1 set of 256 KiB units, slots of 3 MiB: 768 KiB.
-        assert_eq!(grid_over(3 * MIB, [(s768, 3 * MIB)].into_iter()), s768 as u32);
+        assert_eq!(grid_over(3 * MIB, [(s768, 3 * MIB)].into_iter()), s768);
         // A plain-drive slab beside it asks nothing.
-        assert_eq!(grid_over(3 * MIB, [(s768, 3 * MIB), (0, MIB)].into_iter()), s768 as u32);
+        assert_eq!(grid_over(3 * MIB, [(s768, 3 * MIB), (0, MIB)].into_iter()), s768);
         // A slot not a whole number of stripes (a 1 MiB slot): none.
         assert_eq!(grid_over(MIB, [(s768, 0)].into_iter()), 0);
         // Slots that do not start on the stripe: that slab is left out.
