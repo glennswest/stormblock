@@ -546,6 +546,31 @@ async fn hba_details(
     }
 }
 
+/// `GET /api/v1/storage/nvme/{name}/details` (#612): an NVMe drive's
+/// Identify Controller and Namespace, SMART / health, error and self-test
+/// logs, read now through its admin queue. `name` is `nvme0` or `nvme0n2`.
+async fn nvme_details(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    let Some((ctrl, nsid)) = crate::drive::nvme_admin::split_name(&name) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("{name} is no NVMe controller or namespace name")}))).into_response();
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let read = tokio::task::spawn_blocking(move || {
+            crate::drive::nvme_admin::Ioctl::open(&ctrl).map(|t| crate::drive::nvme_admin::details(&t, &ctrl, nsid)).map_err(|e| format!("/dev/{ctrl}: {e}"))
+        });
+        match read.await {
+            Ok(Ok(d)) => Json(d).into_response(),
+            Ok(Err(e)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctrl, nsid);
+        (StatusCode::NOT_IMPLEMENTED, Json(serde_json::json!({"error": "NVMe admin commands are Linux's"}))).into_response()
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct HbaActionRequest {
     action: String,
@@ -943,6 +968,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/storage/joins", axum::routing::get(storage_joins))
         .route("/api/v1/storage/hba", axum::routing::get(hba_rows))
         .route("/api/v1/storage/hba/{sas}/details", axum::routing::get(hba_details))
+        .route("/api/v1/storage/nvme/{name}/details", axum::routing::get(nvme_details))
         .route("/api/v1/storage/hba/{sas}/action", axum::routing::post(hba_action).with_state(state.clone()))
         .route("/api/v1/storage/hba/{sas}/format", axum::routing::post(hba_format).with_state(state.clone()))
         .route(

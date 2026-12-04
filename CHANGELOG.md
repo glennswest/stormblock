@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #612 (NVMe): `GET /api/v1/storage/nvme/{name}/details` reads an NVMe drive's admin queue, read only. It gives Identify Controller and Namespace (the LBA formats and PI type), the SMART / health log with its warnings decoded, the error log and the self-test log. Tests: `drive::nvme_admin::tests::*`.
 - **feat:** #660 (item 3): a Replication posts Events on its object: `Started`, `ItemFailed` for each failed volume, then `Synced` or `ItemsFailed` at the end (`Failed` when the pass cannot run). The ClusterRole grants `create` on events. Test: `mgmt::kube_publish::tests::a_replications_event_names_it_and_is_kept_short`.
 - **feat:** #612 (SATA): a SATA drive's details (`GET /api/v1/storage/hba/{sas}/details`, INQUIRY vendor `ATA`) carry `ata`: ATA IDENTIFY DEVICE's model, serial, firmware, 48-bit sectors, rotation rate and SMART support, plus the whole SMART attribute table (id, name, value, worst, raw), through ATA PASS-THROUGH (16). Test: `drive::scsi::tests::a_sata_drives_identify_and_smart_table`.
 - **feat:** #588: an array's status has `margin` (members it can still lose) and `redundancy_restored`. Its `rebuild` and `scrub` have `rate_bytes_per_sec`, `eta_seconds` while running, `started_at` and `finished_at`, and the rebuild has `write_errors`. Tests: `raid::rebuild::tests::a_run_says_its_eta_times_and_errors`, `raid::tests::a_missing_member_is_re_added_while_the_set_runs`.

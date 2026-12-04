@@ -16,6 +16,7 @@ pub mod freemap;
 pub mod flushgate;
 pub mod identity;
 pub mod mpt;
+pub mod nvme_admin;
 pub mod scsi;
 pub mod read_test;
 pub mod designation;

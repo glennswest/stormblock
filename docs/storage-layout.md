@@ -568,6 +568,16 @@ ready (#611)`). The API:
   cycles, read/write uncorrected and non-medium errors, the grown defect
   count, and the caching page. It is cached with `read_at`; `?fresh=1` reads
   it again, and an action or a change on the row drops the cache.
+  A SATA drive (INQUIRY vendor `ATA`) adds `ata`, through ATA PASS-THROUGH
+  (16): IDENTIFY DEVICE's model, serial, firmware, sectors, rotation rate and
+  SMART state, and the whole SMART attribute table (#612).
+- `GET /api/v1/storage/nvme/{name}/details` (#612; `nvme0`, or `nvme0n2`
+  for that namespace, 1 by default): an NVMe drive's admin queue, read now.
+  It gives Identify Controller (model, serial, firmware, version, MDTS,
+  capacity, self-test support), Identify Namespace (size, the LBA formats,
+  the one in use, the PI type), the SMART / health log (warnings decoded,
+  temperature, spare, wear, hours, media errors), the error log (newest
+  first) and the self-test log. It changes nothing on the drive.
 - `POST /api/v1/storage/hba/{sas}/action` (admin token, #274): `spin_up`,
   `spin_down`, `self_test`, `self_test_extended`, or `format` with
   `block_size` (512 or 4096), `pi` (`none` or `type1`) and `confirm` = the
