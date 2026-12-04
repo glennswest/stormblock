@@ -103,6 +103,18 @@ engine's initiator now looks at the node itself for every connection it makes:
   the URI names an `iopolicy`. A path that fails is skipped for 5 s and the
   operation goes by another, so a NIC whose link drops stops taking extents
   and nothing fails. The device keeps the id its URI gives it.
+- **One path per address** (#596, flowsdn#408's routed two-address nodes):
+  the sources are the node's *addresses* on the target's subnet, not its
+  NICs, so two addresses on one port (flowsdn moves a dead port's address
+  onto the live one) are still two paths. A host address (`/32`, `/128`: a
+  VIP, or an address failed over to this port) is no path of its own unless
+  the route leaves by it.
+- **How a path is held to its source:** `[storage] path_bind = "device"`
+  (the default: its NIC and its address, as #450 needs for two NICs on one
+  subnet) or `"address"` (`$STORMBLOCK_PATH_BIND`): the address alone, bound
+  before connect, so the node's routing (flowsdn's source rules) takes it out
+  of its own port, and an address failed over to the other port keeps its
+  connection. Set `address` on a node whose routing pins source addresses.
 - **The opt-out, the only setting:** `[storage] path_skip = ["eth1"]`,
   `$STORMBLOCK_PATH_SKIP=eth1` (comma-separated), or
   `rd.stormblock.path-skip=eth1` on the kernel command line for the

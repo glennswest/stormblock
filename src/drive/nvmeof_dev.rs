@@ -398,16 +398,20 @@ async fn connect_path(addr: &str, source: Option<&crate::netif::PathSource>) -> 
         return TcpStream::connect(target).await;
     };
     let sock = if target.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    // `[storage] path_bind = "address"` (#596): the address alone, and the
+    // node's routing takes it out of its port (and of the other, failed over).
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(e) = socket2::SockRef::from(&sock).bind_device(Some(src.interface.as_bytes())) {
-        // CAP_NET_RAW is the engine's on a node. Without it the source
-        // address is still bound; egress is then the route's choice, said once.
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                "NVMe-TCP: cannot bind connections to {} ({e}): the source address is bound, and the route picks the NIC",
-                src.interface
-            );
+    if crate::netif::path_bind() == crate::netif::PathBind::Device {
+        if let Err(e) = socket2::SockRef::from(&sock).bind_device(Some(src.interface.as_bytes())) {
+            // CAP_NET_RAW is the engine's on a node. Without it the source
+            // address is still bound; egress is then the route's choice, said once.
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "NVMe-TCP: cannot bind connections to {} ({e}): the source address is bound, and the route picks the NIC",
+                    src.interface
+                );
+            }
         }
     }
     sock.bind(std::net::SocketAddr::new(src.address, 0))?;

@@ -414,7 +414,50 @@ pub fn route_source_to(target: IpAddr) -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
-/// [`sources_for`] when nothing is configured: the node's own NICs (#450).
+/// How an initiator's path is held to its source (#596).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathBind {
+    /// Its address and its NIC (`SO_BINDTODEVICE`): two NICs on one subnet
+    /// each carry their own path (#450). The default.
+    Device,
+    /// Its address only (`bind()` before connect): the node's routing
+    /// (flowsdn's source rules, flowsdn#408) takes each address out of its
+    /// own port, and an address moved to the other port when its own drops
+    /// keeps its connection.
+    Address,
+}
+
+static PATH_BIND: RwLock<Option<PathBind>> = RwLock::new(None);
+
+/// `[storage] path_bind` (`device` or `address`).
+pub fn set_path_bind(b: Option<PathBind>) {
+    *PATH_BIND.write().unwrap_or_else(|e| e.into_inner()) = b;
+}
+
+impl PathBind {
+    pub fn parse(s: &str) -> Option<PathBind> {
+        match s.trim() {
+            "device" => Some(PathBind::Device),
+            "address" => Some(PathBind::Address),
+            _ => None,
+        }
+    }
+}
+
+/// `$STORMBLOCK_PATH_BIND`, else `[storage] path_bind`, else [`PathBind::Device`].
+pub fn path_bind() -> PathBind {
+    std::env::var("STORMBLOCK_PATH_BIND")
+        .ok()
+        .and_then(|v| PathBind::parse(&v))
+        .or(*PATH_BIND.read().unwrap_or_else(|e| e.into_inner()))
+        .unwrap_or(PathBind::Device)
+}
+
+/// [`sources_for`] when nothing is configured: the node's own addresses
+/// (#450, #596: one path per address the node holds there, so two addresses
+/// on one port, as flowsdn leaves them when a port drops, are two paths).
+/// A host address (`/32`, `/128`: a VIP, or an address failed over to this
+/// port) is no path of its own unless the route itself leaves by it.
 pub fn auto_sources(target: IpAddr) -> Vec<PathSource> {
     if matches!(std::env::var("STORMBLOCK_AUTO_PATHS").as_deref(), Ok("off") | Ok("0") | Ok("false")) {
         return Vec::new();
@@ -430,17 +473,18 @@ pub fn auto_sources(target: IpAddr) -> Vec<PathSource> {
     };
     let mut out: Vec<PathSource> = Vec::new();
     let mut add = |a: &IfAddr| {
-        if !out.iter().any(|s| s.interface == a.interface) {
+        if !out.iter().any(|s| s.address == a.address) {
             out.push(PathSource { interface: a.interface.clone(), address: a.address, prefix: a.prefix });
         }
     };
-    // The route's own NIC first: it is the path a single-NIC node has.
+    // The route's own address first: it is the path a single-NIC node has.
     if let Some(src) = route_source_to(target) {
         if let Some(a) = all.iter().find(|a| a.address == src && usable(a)) {
             add(a);
         }
     }
-    for a in all.iter().filter(|a| usable(a) && in_subnet(target, a.address, a.prefix)) {
+    let host = |a: &IfAddr| a.prefix == if a.address.is_ipv4() { 32 } else { 128 };
+    for a in all.iter().filter(|a| usable(a) && !host(a) && in_subnet(target, a.address, a.prefix)) {
         add(a);
     }
     if out.len() < 2 {
@@ -531,6 +575,19 @@ mod tests {
     }
 
     #[test]
+    fn a_path_is_bound_by_its_device_unless_address_is_asked() {
+        let _serial = crate::testlock::net_blocking();
+        assert_eq!(path_bind(), PathBind::Device);
+        set_path_bind(PathBind::parse("address"));
+        assert_eq!(path_bind(), PathBind::Address);
+        std::env::set_var("STORMBLOCK_PATH_BIND", "device");
+        assert_eq!(path_bind(), PathBind::Device, "the environment over the setting");
+        std::env::remove_var("STORMBLOCK_PATH_BIND");
+        set_path_bind(None);
+        assert_eq!(PathBind::parse("nic"), None);
+    }
+
+    #[test]
     fn every_nic_that_reaches_a_target_is_a_path_unless_skipped() {
         let _serial = crate::testlock::net_blocking(); // #585: process-wide state, one test at a time
         // Two NICs on the target's subnet, one elsewhere (#450).
@@ -546,6 +603,16 @@ mod tests {
         std::env::set_var("STORMBLOCK_AUTO_PATHS", "off");
         assert!(auto_sources(t).is_empty());
         std::env::remove_var("STORMBLOCK_AUTO_PATHS");
+        // #596: two addresses on one port are two paths; a host address
+        // (a VIP, or one failed over here) is none of its own.
+        std::env::set_var("STORMBLOCK_IFADDRS", "port0=127.0.0.1/8,port0=127.0.0.3/8,port0=127.0.0.9/32");
+        let s = auto_sources(t);
+        assert_eq!(
+            s.iter().map(|x| x.address.to_string()).collect::<Vec<_>>(),
+            ["127.0.0.1", "127.0.0.3"],
+            "a path per address the node holds, the route's first"
+        );
+        std::env::set_var("STORMBLOCK_IFADDRS", "nic0=127.0.0.1/8,nic1=127.0.0.2/8,other=10.77.0.1/24");
         // Configured storage interfaces win.
         set_path_sources(vec![PathSource { interface: "nic1".into(), address: "127.0.0.2".parse().unwrap(), prefix: 8 }]);
         assert_eq!(sources_for(t).len(), 1);

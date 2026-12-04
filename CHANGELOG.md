@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #596: NVMe/TCP multipath takes one path per node address on the target's subnet, not one per NIC, so two addresses on one port (flowsdn's failover) are two paths. A host address (`/32`, `/128`) is not a path of its own. `[storage] path_bind = "address"` (or `$STORMBLOCK_PATH_BIND`) binds a path by its address alone, for routing that pins source addresses (flowsdn#408); `device` (NIC and address, #450) stays the default. Tests: `netif::tests::every_nic_that_reaches_a_target_is_a_path_unless_skipped`, `netif::tests::a_path_is_bound_by_its_device_unless_address_is_asked`.
 - **fix:** #610: a volume deleted while the system legs' pass runs is dropped from it at debug, never a `WARNING: … 0 extent(s) not mirrored (volume … has been deleted)`. Test: `pair::tests::a_volume_deleted_during_the_pass_is_no_problem`.
 - **fix:** #608: the system legs' check compares only the goldens it mirrors. A sealed volume of the data half (a pvc blank, sparse ext4) or of a parity scheme was never given a second leg there, so every extent it maps was reported `one leg only` (pvetest3 12.86: 20 lines after an install whose legs were whole). Test: `pair::tests::a_sealed_data_volume_is_not_a_system_leg_problem`.
 - **feat:** #673: a content read cache below the clones. One RAM copy of a golden serves every clone's reads.

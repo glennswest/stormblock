@@ -69,6 +69,8 @@ fn net_reset() {
     }
     crate::netif::set_path_sources(Vec::new());
     crate::netif::set_path_skip(Vec::new());
+    crate::netif::set_path_bind(None);
+    std::env::remove_var("STORMBLOCK_PATH_BIND");
 }
 
 /// [`net`] for a test that is not async.

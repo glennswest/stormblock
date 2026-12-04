@@ -287,6 +287,11 @@ pub struct StorageSection {
     /// these are left out. `$STORMBLOCK_PATH_SKIP` adds to them
     /// (`rd.stormblock.path-skip=` in the initramfs).
     pub path_skip: Vec<String>,
+    /// How an NVMe/TCP path is held to its source (#596): `device` (unset:
+    /// its NIC and address, #450) or `address` (the address only: the node's
+    /// routing, flowsdn's source rules, takes it out of its port, and keeps
+    /// it when the address fails over to the other port).
+    pub path_bind: Option<String>,
     /// What a drive offered for this node's `storage:` layout does (#599):
     /// `offer` (unset: the default) shows it and joins it only when a person
     /// asks (`POST /api/v1/storage/candidates/{name}/join`); `replace` joins
@@ -1325,6 +1330,15 @@ impl StormBlockConfig {
         }
         // Interfaces a connection never leaves by (#450).
         crate::netif::set_path_skip(self.storage.path_skip.clone());
+        // How a path is held to its source (#596).
+        let bind = self.storage.path_bind.as_deref().and_then(|w| {
+            let b = crate::netif::PathBind::parse(w);
+            if b.is_none() {
+                tracing::warn!("[storage] path_bind = {w:?}: device or address; taken as device (#596)");
+            }
+            b
+        });
+        crate::netif::set_path_bind(bind);
         let names = self.storage.interface_names();
         let Some(name) = names.first().cloned() else {
             crate::netif::set_data_address(None);
