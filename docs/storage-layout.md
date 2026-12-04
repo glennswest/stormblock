@@ -467,9 +467,49 @@ offered as replacement, system_leg`). Each is offered as:
 `GET /api/v1/storage/layout` and health's `storage_layout` carry
 `drive_events` (the last 64, newest last), `candidates` (device, serial,
 WWID, controller, bay, bytes, `holds`: `blank` or `not_ready`, `offered`) and
-`drives_watched` (`uevents` or `sysfs`). Nothing is formatted or joined by
-the engine: a drive that holds anything is never a candidate, and taking one
-is a person's call (#154 decision 3: no auto format).
+`drives_watched` (`uevents` or `sysfs`). A drive that holds anything is
+never a candidate. A drive the install's own plan left out (the install
+report's `not_laid`, kept across reboots) is a candidate with `left_out: true`
+(forge1's sdb, 12.87).
+
+### Joining a candidate (#599)
+
+`POST /api/v1/storage/candidates/{name}/join {"as": "replacement" | "spare" |
+"system_leg", "confirm": "<serial>"}` (admin, #274; `as` defaults to the first
+it is offered as) joins it, as a job: 202, then `GET /api/v1/storage/joins`
+(device, serial, `as`, `by` person or policy, `state` running / done /
+failed, `step`, `lines`, `error`). In /init's order:
+
+1. **check**: nothing of this node uses it (`drive_busy`), and a drive that
+   reads still holds nothing;
+2. **format** to the install's `asked` block size and PI through #621's jobs
+   on a SAS card (a drive already at it is skipped); a drive on no card is
+   taken at its block size, which must be the one asked;
+3. **find** it again by serial (a card format can rename it);
+4. **lay** its GPT at the install's `regions` (boot area, system region, data
+   region), with a System slab when it is to be a leg;
+5. **spare**: the data region's path added to the node's `RaidSpares` object
+   `stormblock-<node>` on the apiserver. stormraid owns the set after
+   switch_root and takes changes only from there (`--kube`); a set with a
+   missing slot takes a host spare, so a replacement is a spare that is taken;
+6. **leg** (`system_leg`, or a `replacement` while a system leg is missing):
+   its System slab given to the engine, the drive added to the handover
+   record's `system_legs`, every system volume mirrored onto it, its ESP and
+   boot pallets laid.
+
+A step that fails stops the join and names the step. One join of a drive at a
+time (by device or serial).
+
+**Policy** (`[storage]` in the engine's config): `hotplug = "offer"` (the
+default) joins only when a person asks; `hotplug = "replace"` joins a
+`replacement` by itself as it arrives. A spare or a leg is always a person's
+call. A `left_out` drive is refused unless `join_left_out = true`. The
+engine's ClusterRole (`deploy/crds.yaml`) carries `raidspares` (get, list,
+watch, create, patch).
+
+Not done here: on the next boot /init finds a leg among the served set's
+member drives (`system_legs`), so a joined leg whose data region is still a
+spare, not yet a member, is found again only once the set has taken it.
 
 ## The card's rows (#611)
 

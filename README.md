@@ -718,6 +718,13 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
     added and removed while the engine runs, and the blank or not-ready drives
     outside the layout offered as `replacement`, `spare` or `system_leg`
     ([hot plug](docs/storage-layout.md#drives-that-arrive-later-hot-plug-593)).
+    One joins by `POST /api/v1/storage/candidates/{name}/join {as, confirm:
+    serial}` (admin, #599): formatted as the install asked, laid at its
+    regions, its data region a host spare of the node-data set (the engine's
+    `RaidSpares` `stormblock-<node>`), its system slab a leg; followed at
+    `GET /api/v1/storage/joins`. `[storage] hotplug = "replace"` joins a
+    replacement by itself; `join_left_out` lets a drive the install left out
+    join ([joining](docs/storage-layout.md#joining-a-candidate-599)).
   - The card's rows (#611): `GET /api/v1/storage/hba` (token) gives every
     drive an mpt card lists (SAS address, enclosure, slot, phy, link, type,
     `state` `ready` / `not ready` / `no target`, its Linux devices), read

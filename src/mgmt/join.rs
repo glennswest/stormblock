@@ -419,10 +419,7 @@ pub fn auto(state: &Arc<crate::mgmt::AppState>, c: &Candidate) -> Option<String>
         Err((_, why)) => return Some(why),
     };
     let layout = crate::mgmt::hotplug::layout_now()?;
-    match plan(&layout, &checked, As::Replacement).and_then(|p| start(state, p, "policy")) {
-        Ok(()) => None,
-        Err(e) => Some(e),
-    }
+    plan(&layout, &checked, As::Replacement).and_then(|p| start(state, p, "policy")).err()
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

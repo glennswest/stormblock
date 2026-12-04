@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #599: a drive offered for the node's `storage:` layout joins it, as a replacement, a spare or a system leg.
+  - `POST /api/v1/storage/candidates/{name}/join {as, confirm: serial}` (admin) runs a job in /init's order: check, format to the install's `asked`, find by serial, lay at its `regions`, the data region a host spare in the engine's `RaidSpares` object `stormblock-<node>`, the system slab a leg (handover record, legs mend, local boot). `GET /api/v1/storage/joins` follows it.
+  - `[storage] hotplug = "offer"` (default) or `"replace"` (a replacement joins by itself). A drive the install's plan left out is `left_out: true` and refused unless `join_left_out = true`.
+  - `deploy/crds.yaml`: `raidspares` in the engine's ClusterRole.
+  - Tests: `mgmt::join::tests` (checks, plan, RaidSpares change, order and stop, one at a time, policy), `hotplug::tests::a_drive_the_install_left_out_is_marked_so`, `serve::api::tests::a_join_is_the_admins`.
 - **fix:** #674: an fstemplate record of an install's rollback copy (`<class>.golden@previous[.N]`, `@<release>`) whose sealed volume is gone is dropped, not minted again.
   - The volume going was #565's prune after a good boot. Minting it again gave the node a record and a fresh volume at every boot (server8 12.94: five `…golden@previous.3` on a warm reset).
   - Test: `fs::template::tests::a_rollback_copy_is_told_from_a_class`.
