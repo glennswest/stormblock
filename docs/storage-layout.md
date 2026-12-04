@@ -666,9 +666,11 @@ minute, for every drive the card lists (not one a format job is formatting).
 - **The rates:** per minute between samples, by kind; defects per day (a 24 h
   window of the grown list, and SATA's pending).
 - **The level:** `settling` (one sample); `ok` (nothing that matters moving:
-  corrected-on-the-fly ECC never counts); `degraded` (a retry-corrected,
-  non-medium, recovered or hardware error, a medium error or PI check
-  failure, a defect grown in the last day); `failing` (an uncorrected error;
+  corrected-on-the-fly ECC never counts; a retry-corrected error is said
+  with how near it is, `read_corrected_delayed 1.0/min (corrected by retry,
+  in 1 of 3 samples an hour)`, #730); `degraded` (retry-corrected errors in
+  3 samples within an hour, a non-medium, recovered or hardware error, a
+  medium error or PI check failure, a defect grown in the last day); `failing` (an uncorrected error;
   a PI check failure or medium error in 2 samples running; 10 defects grown
   in a day). A change is logged at WARN: `storage: drive 0x… (bay 3): errors
   ok -> degraded: pi_guard 1.0/min (#648)`.

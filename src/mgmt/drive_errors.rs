@@ -21,9 +21,9 @@
 //! - `settling`: one sample so far;
 //! - `ok`: nothing that matters moving (corrected-on-the-fly ECC is a
 //!   disk's ordinary life and never counts);
-//! - `degraded`: a retry-corrected error, a non-medium, recovered or
-//!   hardware error, a medium error or a PI check failure once, a defect
-//!   grown in the last day;
+//! - `degraded`: retry-corrected errors in [`RETRIED_DEGRADING`] samples
+//!   within an hour, a non-medium, recovered or hardware error, a medium
+//!   error or a PI check failure once, a defect grown in the last day;
 //! - `failing`: an uncorrected error, a PI check failure or medium error in
 //!   [`FAILING_AFTER`] samples running, or [`DEFECTS_FAILING_PER_DAY`]
 //!   defects grown in a day.
@@ -47,6 +47,14 @@ pub const FAILING_AFTER: u32 = 2;
 pub const DEFECTS_FAILING_PER_DAY: u64 = 10;
 /// The defect window.
 pub const DAY_SECS: u64 = 86_400;
+/// Samples within [`RETRIED_WINDOW_SECS`] in which a retry-corrected
+/// (`*_corrected_delayed`) counter moved before the drive is `degraded`
+/// (#730). One such error is the drive recovering the data by retry: said,
+/// never a level on its own (forge1's bay 1 went `degraded` on one, two
+/// minutes after a fresh install).
+pub const RETRIED_DEGRADING: usize = 3;
+/// The retry window.
+pub const RETRIED_WINDOW_SECS: u64 = 3600;
 
 pub use super::link::{Labels, Level};
 
@@ -119,6 +127,9 @@ pub struct Errors {
     /// The grown list's (and pending's) history for the day: (at, grown, pending).
     #[serde(skip)]
     pub window: VecDeque<Mark>,
+    /// When a retry-corrected counter moved, in the last hour (#730).
+    #[serde(skip)]
+    pub retried: VecDeque<u64>,
 }
 
 /// A day-window mark: when, the grown list's length, SATA's pending count.
@@ -132,7 +143,8 @@ fn grew(w: &VecDeque<Mark>, f: fn(&Mark) -> Option<u64>) -> Option<u64> {
 
 const PI: [&str; 6] = ["pi_guard", "pi_app_tag", "pi_ref_tag", "eedp_guard", "eedp_app_tag", "eedp_ref_tag"];
 const UNCORRECTED: [&str; 3] = ["read_uncorrected", "write_uncorrected", "verify_uncorrected"];
-const DEGRADING: [&str; 7] = ["read_corrected_delayed", "write_corrected_delayed", "verify_corrected_delayed", "non_medium", "recovered_error", "hardware_error", "medium_error"];
+const RETRIED: [&str; 3] = ["read_corrected_delayed", "write_corrected_delayed", "verify_corrected_delayed"];
+const DEGRADING: [&str; 4] = ["non_medium", "recovered_error", "hardware_error", "medium_error"];
 
 /// The next state of a drive's errors from its last and a new sample.
 pub fn next(prev: Option<&Errors>, sas: &str, drive: ErrorCounters, sense: SenseCounts, at: u64) -> Errors {
@@ -157,6 +169,7 @@ pub fn next(prev: Option<&Errors>, sas: &str, drive: ErrorCounters, sense: Sense
             streak: 0,
             why: vec![],
             window,
+            retried: VecDeque::new(),
         };
     };
     let minutes = at.saturating_sub(p.at) as f64 / 60.0;
@@ -169,11 +182,26 @@ pub fn next(prev: Option<&Errors>, sas: &str, drive: ErrorCounters, sense: Sense
         })
         .collect();
     let moving = |k: &str| per_min.iter().any(|(n, r)| n == k && *r > 0.0);
-    // What is said: what decides the level, never the corrected counts.
+    let mut retried = p.retried.clone();
+    if RETRIED.iter().any(|k| moving(k)) {
+        retried.push_back(at);
+    }
+    while retried.front().is_some_and(|t| at.saturating_sub(*t) >= RETRIED_WINDOW_SECS) {
+        retried.pop_front();
+    }
+    let retries_degrade = retried.len() >= RETRIED_DEGRADING;
+    // What is said: what decides the level, never the on-the-fly counts; a
+    // retry-corrected error with how near it is to a level (#730).
     let mut why: Vec<String> = per_min
         .iter()
-        .filter(|(k, r)| *r > 0.0 && (PI.contains(&k.as_str()) || UNCORRECTED.contains(&k.as_str()) || DEGRADING.contains(&k.as_str())))
-        .map(|(k, r)| format!("{k} {r:.1}/min"))
+        .filter(|(k, r)| *r > 0.0 && (PI.contains(&k.as_str()) || UNCORRECTED.contains(&k.as_str()) || DEGRADING.contains(&k.as_str()) || RETRIED.contains(&k.as_str())))
+        .map(|(k, r)| {
+            if RETRIED.contains(&k.as_str()) {
+                format!("{k} {r:.1}/min (corrected by retry, in {} of {RETRIED_DEGRADING} samples an hour)", retried.len())
+            } else {
+                format!("{k} {r:.1}/min")
+            }
+        })
         .collect();
     let checks = PI.iter().any(|k| moving(k)) || moving("medium_error");
     let streak = if checks { p.streak + 1 } else { 0 };
@@ -182,7 +210,7 @@ pub fn next(prev: Option<&Errors>, sas: &str, drive: ErrorCounters, sense: Sense
         why.push(format!("{defects} defect(s) grown in the last day"));
     }
     let failing = UNCORRECTED.iter().any(|k| moving(k)) || streak >= FAILING_AFTER || defects >= DEFECTS_FAILING_PER_DAY;
-    let degraded = checks || DEGRADING.iter().any(|k| moving(k)) || defects > 0;
+    let degraded = checks || DEGRADING.iter().any(|k| moving(k)) || retries_degrade || defects > 0;
     let level = if failing {
         Level::Failing
     } else if degraded {
@@ -203,6 +231,7 @@ pub fn next(prev: Option<&Errors>, sas: &str, drive: ErrorCounters, sense: Sense
         streak,
         why,
         window,
+        retried,
     }
 }
 
@@ -348,11 +377,22 @@ mod tests {
         let s2 = SenseCounts { pi_guard: 2, ..Default::default() };
         let e3 = next(Some(&e2), sas, counters(0, 0, 4), s2, 1180);
         assert_eq!((e3.level, e3.streak), (Level::Failing, 2));
-        // Quiet: ok; then a retry-corrected read: degraded; uncorrected: failing.
+        // Quiet: ok; then a retry-corrected read: said, still ok (#730),
+        // and in a third sample within the hour: degraded; uncorrected: failing.
         let e4 = next(Some(&e3), sas, counters(0, 0, 4), s2, 1240);
         assert_eq!(e4.level, Level::Ok);
-        let e5 = next(Some(&e4), sas, counters(0, 3, 4), s2, 1300);
-        assert_eq!(e5.level, Level::Degraded);
+        let r1 = next(Some(&e4), sas, counters(0, 1, 4), s2, 1250);
+        assert_eq!(r1.level, Level::Ok, "one retry is the drive recovering: {:?}", r1.why);
+        assert_eq!(said(&r1), "ok: read_corrected_delayed 6.0/min (corrected by retry, in 1 of 3 samples an hour)");
+        let r2 = next(Some(&r1), sas, counters(0, 2, 4), s2, 1270);
+        assert_eq!(r2.level, Level::Ok);
+        let e5 = next(Some(&r2), sas, counters(0, 3, 4), s2, 1300);
+        assert_eq!(e5.level, Level::Degraded, "{:?}", e5.why);
+        // An hour after the first, the window has moved on.
+        let late = next(Some(&e5), sas, counters(0, 4, 4), s2, 1250 + RETRIED_WINDOW_SECS);
+        assert_eq!(late.level, Level::Degraded, "1270, 1300 and this one: three in the hour");
+        let later = next(Some(&late), sas, counters(0, 5, 4), s2, 1300 + RETRIED_WINDOW_SECS + 1);
+        assert_eq!((later.level, later.retried.len()), (Level::Ok, 2), "{:?}", later.why);
         let e6 = next(Some(&e5), sas, counters(1, 3, 4), s2, 1360);
         assert_eq!(e6.level, Level::Failing);
         assert!(e6.why.contains(&"read_uncorrected 1.0/min".to_string()), "{:?}", e6.why);

@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #730: a single retry-corrected error (`*_corrected_delayed`) no longer makes a drive `degraded`. That is the drive recovering its data.
+  - It is said with the level kept: `ok: read_corrected_delayed 1.0/min (corrected by retry, in 1 of 3 samples an hour)`.
+  - Retry-corrected errors in 3 samples within an hour do make the drive `degraded`.
+  - forge1's bay 1 went `degraded` on one such error two minutes after a fresh install (12.97). Test: `mgmt::drive_errors::tests::levels_by_what_moves`.
 - **feat:** #734: the node's slabs are published as `Slab` objects on the cluster's apiserver, read-only.
   - Named by uuid and labelled `storm.io/node`; spec and status as the engine's own port renders them, plus `status.health`.
   - `slabs.storage.storm.io` is added to `deploy/crds.yaml`: cluster-scoped, `slab`, `categories: [storage]`, columns Node/Tier/Role/Size/Free/Health. Its verbs are in the engine's ClusterRole, along with #728's `raidbenches` (get/list/watch/patch) and `raidsets` (get/list/watch).
