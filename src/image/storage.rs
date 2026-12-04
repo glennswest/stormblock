@@ -51,9 +51,14 @@ struct Line {
 fn strip_comment(s: &str) -> &str {
     let b = s.as_bytes();
     let mut q: Option<u8> = None;
+    let mut escaped = false;
     for i in 0..b.len() {
         let c = b[i];
         match q {
+            // `\"` inside double quotes does not end them (#624); `''`
+            // inside single quotes closes and opens again, which is the same.
+            Some(b'"') if escaped => escaped = false,
+            Some(b'"') if c == b'\\' => escaped = true,
             Some(qc) if c == qc => q = None,
             Some(_) => {}
             None if c == b'"' || c == b'\'' => q = Some(c),
@@ -79,11 +84,13 @@ fn lines_of(text: &str) -> Vec<Line> {
 
 /// `key: rest` → (key, rest), when the line is a mapping entry.
 fn split_key(t: &str) -> Option<(String, String)> {
-    let (key, rest) = if let Some(q) = t.chars().next().filter(|c| *c == '"' || *c == '\'') {
-        let end = t[1..].find(q)? + 1;
-        let after = &t[end + 1..];
-        let rest = after.strip_prefix(':')?;
-        (t[1..end].to_string(), rest)
+    let (key, rest) = if t.starts_with('"') || t.starts_with('\'') {
+        let c: Vec<char> = t.chars().collect();
+        let mut i = 0;
+        let key = quoted(&c, &mut i).ok()?;
+        let after: String = c[i..].iter().collect();
+        let rest = after.strip_prefix(':')?.to_string();
+        return (rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')).then(|| (key, rest.trim().to_string()));
     } else {
         let i = t.find(':')?;
         let key = &t[..i];
@@ -119,24 +126,63 @@ fn skip_ws(c: &[char], i: &mut usize) {
 fn flow_scalar(c: &[char], i: &mut usize, stops: &[char]) -> Result<String, String> {
     skip_ws(c, i);
     if *i < c.len() && (c[*i] == '"' || c[*i] == '\'') {
-        let q = c[*i];
-        *i += 1;
-        let start = *i;
-        while *i < c.len() && c[*i] != q {
-            *i += 1;
-        }
-        if *i >= c.len() {
-            return Err("an unclosed quote".into());
-        }
-        let s: String = c[start..*i].iter().collect();
-        *i += 1;
-        return Ok(s);
+        return quoted(c, i);
     }
     let start = *i;
     while *i < c.len() && !stops.contains(&c[*i]) {
         *i += 1;
     }
     Ok(c[start..*i].iter().collect::<String>().trim().to_string())
+}
+
+/// A quoted scalar at `c[*i]` (#624), as YAML reads it: in single quotes
+/// `''` is one `'` and nothing else is special; in double quotes the
+/// backslash escapes (`\"`, `\\`, `\/`, `\n`, `\t`, `\r`, `\0`, `\xXX`,
+/// `\uXXXX`, `\UXXXXXXXX`, a backslash and a space, tab or newline).
+fn quoted(c: &[char], i: &mut usize) -> Result<String, String> {
+    let q = c[*i];
+    *i += 1;
+    let mut out = String::new();
+    loop {
+        let Some(&ch) = c.get(*i) else { return Err("an unclosed quote".into()) };
+        *i += 1;
+        if ch == q {
+            if q == '\'' && c.get(*i) == Some(&'\'') {
+                out.push('\'');
+                *i += 1;
+                continue;
+            }
+            return Ok(out);
+        }
+        if q == '"' && ch == '\\' {
+            let Some(&e) = c.get(*i) else { return Err("an unclosed quote".into()) };
+            *i += 1;
+            let hex = |n: usize, i: &mut usize| -> Result<char, String> {
+                let h: String = c.get(*i..*i + n).ok_or("a short escape")?.iter().collect();
+                *i += n;
+                u32::from_str_radix(&h, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| format!("'\\{e}{h}' is not a character"))
+            };
+            out.push(match e {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'n' => '\n',
+                't' | '\t' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                ' ' => ' ',
+                'x' => hex(2, i)?,
+                'u' => hex(4, i)?,
+                'U' => hex(8, i)?,
+                o => return Err(format!("'\\{o}' is not an escape YAML knows")),
+            });
+            continue;
+        }
+        out.push(ch);
+    }
 }
 
 fn flow_value(c: &[char], i: &mut usize) -> Result<Yaml, String> {
@@ -236,7 +282,8 @@ fn parse_block(lines: &mut Vec<Line>, i: &mut usize, indent: usize) -> Result<Ya
         };
         *i += 1;
         let v = if !rest.is_empty() {
-            parse_flow(&rest)?
+            // Which key could not be read (#624).
+            parse_flow(&rest).map_err(|e| format!("{k}: {e}"))?
         } else if *i < lines.len() && lines[*i].indent > indent {
             let ind = lines[*i].indent;
             parse_block(lines, i, ind)?
@@ -285,7 +332,7 @@ pub fn top_level(doc: &str, key: &str) -> Result<Option<Yaml>, String> {
         }
     }
     if let Some(rest) = inline {
-        return parse_flow(&rest).map(Some);
+        return parse_flow(&rest).map(Some).map_err(|e| format!("{key}: {e}"));
     }
     let Some(mut lines) = block else { return Ok(None) };
     if lines.is_empty() {
@@ -1226,6 +1273,41 @@ impl StoragePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #624: forge1 12.87's install-config, `storage.wipe.why` a
+    /// single-quoted note with YAML's `''` (one apostrophe). It read as
+    /// "unexpected ''s formats completed…" and cost the install every drive.
+    #[test]
+    fn a_quoted_value_reads_as_yaml_reads_it() {
+        let why = "owner 2026-11-15: all four drives formatted 4096+PI type 1 and the 3+1 set; the first run's formats completed, this run lays them (sdc holds only the one-drive 12.86 test install)";
+        let doc = "storage:\n  drives: all\n  wipe:\n    by: owner\n    why: 'owner 2026-11-15: all four drives formatted 4096+PI type 1 and the 3+1 set; the first run''s formats completed, this run lays them (sdc holds only the one-drive 12.86 test install)'\n  format:\n    block_size: 4096\n";
+        let st = top_level(doc, "storage").unwrap().unwrap();
+        let spec = StorageSpec::from_yaml(&st).unwrap();
+        assert!(spec.wipe.is_some());
+        let Yaml::Map(m) = &st else { panic!() };
+        let Some((_, Yaml::Map(w))) = m.iter().find(|(k, _)| k == "wipe") else { panic!() };
+        assert_eq!(w.iter().find(|(k, _)| k == "why").unwrap().1, Yaml::Str(why.into()));
+
+        // Single quotes: `''` alone is special; a `#` inside is no comment.
+        let v = |d: &str| top_level(d, "a").unwrap().unwrap();
+        assert_eq!(v("a: 'it''s'\n"), Yaml::Str("it's".into()));
+        assert_eq!(v("a: ''''\n"), Yaml::Str("'".into()));
+        assert_eq!(v("a: ''\n"), Yaml::Str("".into()));
+        assert_eq!(v("a: 'x # y \\n'  # a comment\n"), Yaml::Str("x # y \\n".into()));
+        // Double quotes: the escapes; `\"` does not end them.
+        assert_eq!(v("a: \"say \\\"hi\\\" # not a comment\"\n"), Yaml::Str("say \"hi\" # not a comment".into()));
+        assert_eq!(v("a: \"a\\\\b\\tc\\nd\\u00e9\\x41\"\n"), Yaml::Str("a\\b\tc\nd\u{e9}A".into()));
+        assert_eq!(v("a: \"it's\"\n"), Yaml::Str("it's".into()));
+        // In flow collections and as keys.
+        assert_eq!(v("a: ['it''s', \"x,y\"]\n"), Yaml::List(vec![Yaml::Str("it's".into()), Yaml::Str("x,y".into())]));
+        assert_eq!(v("a: {'k''s': \"v\"}\n"), Yaml::Map(vec![("k's".into(), Yaml::Str("v".into()))]));
+        assert_eq!(top_level("'it''s': 1\n", "it's").unwrap(), Some(Yaml::Str("1".into())));
+        // What cannot be read names its key.
+        let e = top_level("storage:\n  wipe:\n    why: 'unclosed\n", "storage").unwrap_err();
+        assert!(e.contains("why") && e.contains("unclosed"), "{e}");
+        let e = top_level("a: \"\\q\"\n", "a").unwrap_err();
+        assert!(e.starts_with("a: ") && e.contains("\\q"), "{e}");
+    }
 
     /// #623: what the running node keeps of an install-config: mode,
     /// system_drive and storage, never the wipe word or anything else.
