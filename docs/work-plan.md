@@ -6,7 +6,7 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 ## #771 — a claim with no run in docs/protocol-overhead.md (2026-12-03)
 
-The headline "iSCSI costs about 2.6× more — but it is 91 ms versus 35 ms" is taken out, and so is "the 91 ms figure" further down. The 2026-08-11 measurement (6ab34abc) ran on two 2-vCPU Proxmox VMs and recorded no run, and the sweep's run pattern (stormcentral `src/stubs.rs` `RUN_REF`) does not accept a commit. The tables stay, marked at the top as that one VM measurement with no run, kept as history. A doc change only: check.sh on the commit.
+The headline "iSCSI costs about 2.6× more — but it is 91 ms versus 35 ms" is taken out, and so is "the 91 ms figure" further down. The 2026-08-11 measurement (6ab34abc) ran on two 2-vCPU Proxmox VMs and recorded no run, and the sweep's run pattern (stormcentral `src/stubs.rs` `RUN_REF`) does not accept a commit. The tables stay, marked at the top as that one VM measurement with no run, kept as history. A doc change only: check.sh ALL PASS at 54b5750e (1679 tests). Closed 2026-12-03.
 
 ## #770 — a claim with no run in docs/history/linuxboot-iscsi-spec.md (2026-12-03)
 
