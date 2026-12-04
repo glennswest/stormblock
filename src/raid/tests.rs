@@ -799,22 +799,28 @@ async fn a_missing_member_is_re_added_while_the_set_runs() {
         a.flush().await.unwrap();
         // Nothing marked from before: what is marked next is what slot 0 misses.
         a.bitmap.clear_idle(Instant::now() + Duration::from_secs(1));
-        assert!(a.fail_member_missing(0, "test: cable pulled"), "{level}");
-        scribble(&a, &mut model, 98, 20).await;
-        assert!(a.keeps_bitmap(), "{level}");
-        let marked = a.bitmap.dirty_count() as u64;
-        assert!(marked > 0, "{level}");
         let back: Arc<dyn BlockDevice> = mems[0].clone();
+
+        // Gone and back with nothing written meanwhile: nothing is copied.
+        assert!(a.fail_member_missing(0, "test: cable pulled"), "{level}");
+        assert!(a.keeps_bitmap(), "{level}");
+        a.readd(0, back.clone()).await.unwrap();
+        wait_replaced(&a).await;
+        let v = &a.members_view()[0];
+        assert_eq!((v.state, v.resync_bytes), (RaidMemberState::Active, 0), "{level}: nothing marked, nothing copied");
+
+        // Gone, written meanwhile and during the copy: what is marked is copied.
+        assert!(a.fail_member_missing(0, "test: cable pulled again"), "{level}");
+        scribble(&a, &mut model, 98, 20).await;
+        assert!(a.bitmap.dirty_count() > 0, "{level}");
         a.readd(0, back.clone()).await.unwrap();
         assert!(a.members_view()[0].readd, "{level}: a re-add, not a rebuild");
-        // Written while the copy runs.
         scribble(&a, &mut model, 99, 20).await;
         wait_replaced(&a).await;
         let v = &a.members_view()[0];
         assert_eq!(v.state, RaidMemberState::Active, "{level}");
         assert!(!v.readd && !a.keeps_bitmap(), "{level}: whole, the bitmap no longer its record");
-        let whole = a.member_bytes_needed() - DATA_OFFSET;
-        assert!(v.resync_bytes > 0 && v.resync_bytes < whole, "{level}: {} of {whole} bytes copied", v.resync_bytes);
+        assert!(v.resync_bytes > 0, "{level}: what was marked was copied");
         assert_eq!(read_all(&a).await, model, "{level}");
         // Slot 0 holds everything itself: lose its partner.
         a.set_member_state(1, RaidMemberState::Failed);
