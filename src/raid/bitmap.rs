@@ -204,6 +204,26 @@ impl IntentBitmap {
         n
     }
 
+    /// Whether any chunk of a range is marked in memory (#657: a re-added
+    /// member is copied only where a write may have missed it).
+    pub fn is_wanted(&self, r: RangeInclusive<u64>) -> bool {
+        let st = self.state.lock().unwrap();
+        r.into_iter().any(|c| st.wanted.get(c as usize).is_some_and(|b| *b))
+    }
+
+    /// Take in chunks a bitmap read from disk marks (#657): wanted, and
+    /// already durable, so a later page write keeps them rather than
+    /// writing the page from an empty memory over them.
+    pub fn load(&self, chunks: &[u64]) {
+        let mut st = self.state.lock().unwrap();
+        for &c in chunks {
+            if (c as usize) < st.wanted.len() {
+                st.wanted.set(c as usize, true);
+                st.durable.set(c as usize, true);
+            }
+        }
+    }
+
     /// Bits set in memory.
     pub fn dirty_count(&self) -> usize {
         self.state.lock().unwrap().wanted.count_ones()

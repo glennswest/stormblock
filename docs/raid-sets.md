@@ -200,9 +200,9 @@ any. Metrics: `stormblock_raid_state{array,name}` (0 clean, 1 rebuilding,
   grows only into larger legs (#318).
 - **`degraded`** on a drive is reported, not acted on (`failing` is replaced,
   `failed` and `missing` are failed: see above).
-- **A member that comes back while the set is running** is re-added at the
-  next assembly (`POST /api/v1/arrays/assemble`, or a restart), not on its
-  own.
+- **A member that comes back while the set is running** is not re-added on
+  its own: the caller asks, with `POST /api/v1/arrays/{id}/members/{slot}/readd
+  {"drive_uuid"}` (#657), or the next assembly does it.
 - **Discard** is passed down by RAID-1 only.
 - **Version-1 superblocks** (before this, never reassembled) are not read. A
   drive carrying one counts as blank.
@@ -210,3 +210,26 @@ any. Metrics: `stormblock_raid_state{array,name}` (0 clean, 1 rebuilding,
   daemon's start when no set of that name was assembled, only from drives
   that hold nothing (no slab, no set). No spares or pools from the file: those
   are the API's (`/api/v1/spares`).
+
+## Re-adding a returning drive while the set runs (#657)
+
+`POST /api/v1/arrays/{id}/members/{slot}/readd {"drive_uuid": "…"}` puts a
+drive that went missing back in its own slot without stopping the set, as
+assembly does (#256). The checks are assembly's: the drive carries this set's
+superblock for the slot's member, written no earlier than when it went
+missing; the slot is still failed as *missing* (no spare took it, and it did
+not fail on I/O or mid-rebuild). Otherwise the answer is 409 with why, and
+the caller replaces the slot instead (a whole rebuild).
+
+The slot is then `rebuilding` with `readd: true` in its member view. The
+background rebuild walks it as usual, but copies a lock unit onto it only
+where the write-intent bitmap marks a chunk. The bitmap has been kept since
+the drive went missing, and a write marks its chunk before it writes, under
+the unit's lock. Writes below the walk reach the drive; writes above it mark
+the bitmap, and the walk copies them when it gets there. The member's
+`resync_bytes` says what was copied. When the walk ends the slot is `active`,
+and the bitmap clears as usual. A re-add that goes missing again can be
+re-added again, since its bitmap was never cleared. A set restarted while a
+member is out, or mid-re-add, takes the bitmap on disk back into memory, so
+a page write never clears what the member missed.
+

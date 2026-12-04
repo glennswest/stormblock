@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -784,6 +784,52 @@ async fn a_returned_member_is_re_added_from_the_bitmap() {
         let partner = 1;
         c.set_member_state(partner, RaidMemberState::Failed);
         assert_eq!(read_all(&c).await, model, "{level}: drive 0 serves what it missed");
+    }
+}
+
+/// #657: a drive that went missing is re-added while the set runs: only
+/// what the bitmap marks is copied onto it, writes made during the copy
+/// reach it, and it serves the data alone after. A slot failed on I/O, or a
+/// drive of another set, is refused with why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_member_is_re_added_while_the_set_runs() {
+    for (level, n) in [(RaidLevel::Raid1, 2), (RaidLevel::Raid5, 4), (RaidLevel::Raid6, 5), (RaidLevel::Raid10, 4)] {
+        let (a, mems) = make(level, n).await;
+        let mut model = fill(&a, 97).await;
+        a.flush().await.unwrap();
+        // Nothing marked from before: what is marked next is what slot 0 misses.
+        a.bitmap.clear_idle(Instant::now() + Duration::from_secs(1));
+        assert!(a.fail_member_missing(0, "test: cable pulled"), "{level}");
+        scribble(&a, &mut model, 98, 20).await;
+        assert!(a.keeps_bitmap(), "{level}");
+        let marked = a.bitmap.dirty_count() as u64;
+        assert!(marked > 0, "{level}");
+        let back: Arc<dyn BlockDevice> = mems[0].clone();
+        a.readd(0, back.clone()).await.unwrap();
+        assert!(a.members_view()[0].readd, "{level}: a re-add, not a rebuild");
+        // Written while the copy runs.
+        scribble(&a, &mut model, 99, 20).await;
+        wait_replaced(&a).await;
+        let v = &a.members_view()[0];
+        assert_eq!(v.state, RaidMemberState::Active, "{level}");
+        assert!(!v.readd && !a.keeps_bitmap(), "{level}: whole, the bitmap no longer its record");
+        let whole = a.member_bytes_needed() - DATA_OFFSET;
+        assert!(v.resync_bytes > 0 && v.resync_bytes < whole, "{level}: {} of {whole} bytes copied", v.resync_bytes);
+        assert_eq!(read_all(&a).await, model, "{level}");
+        // Slot 0 holds everything itself: lose its partner.
+        a.set_member_state(1, RaidMemberState::Failed);
+        assert_eq!(read_all(&a).await, model, "{level}: slot 0 serves what it missed");
+        a.set_member_state(1, RaidMemberState::Active);
+
+        // A slot failed on I/O has no record of what it lacks.
+        assert!(a.fail_member(0, "test: I/O error"));
+        let e = a.readd(0, back.clone()).await.unwrap_err();
+        assert!(matches!(e, RaidError::Readd(_)), "{level}: {e}");
+        // Another set's drive is not this slot's.
+        let (_other, theirs) = make(level, n).await;
+        let theirs: Arc<dyn BlockDevice> = theirs[0].clone();
+        let e = a.readd(0, theirs).await.unwrap_err();
+        assert!(e.to_string().contains("not re-added"), "{level}: {e}");
     }
 }
 

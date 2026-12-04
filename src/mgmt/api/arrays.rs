@@ -762,6 +762,41 @@ async fn replace_member(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ReaddRequest {
+    pub drive_uuid: Uuid,
+}
+
+/// `POST /api/v1/arrays/{id}/members/{slot}/readd` (#657) — a drive that
+/// went missing is back: it takes its own slot again while the set runs,
+/// and only the chunks the write-intent bitmap marks are copied onto it.
+/// 409 with why when it cannot be (a spare took the slot, it failed on I/O,
+/// its superblock is another's or older): replace it then.
+async fn readd_member(
+    State(state): State<Arc<AppState>>,
+    Path((id, slot)): Path<(String, usize)>,
+    Json(req): Json<ReaddRequest>,
+) -> Response {
+    let (array_id, info) = match array_of(&state, &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if slot >= info.array.member_count() {
+        return ApiError::not_found(format!("array {array_id} has no slot {slot}"));
+    }
+    let device = match drives_by_uuid(&state, &[req.drive_uuid]).await {
+        Ok(mut d) => d.remove(0),
+        Err(r) => return r,
+    };
+    match info.array.readd(slot, device).await {
+        Ok(_) => (axum::http::StatusCode::ACCEPTED, Json(full_response(&state, array_id, &info).await)).into_response(),
+        Err(e @ (crate::raid::RaidError::Readd(_) | crate::raid::RaidError::Releasing(_))) => {
+            ApiError::conflict(format!("slot {slot}: {e}"))
+        }
+        Err(e) => ApiError::internal(format!("cannot re-add slot {slot}: {e}")),
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct ScrubRequest {
     /// Rewrite parity (or the other mirror legs) where they disagree.
@@ -846,6 +881,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/{id}/members/{m}", axum::routing::delete(remove_member))
         .route("/{id}/members/{m}/fail", post(fail_member))
         .route("/{id}/members/{m}/replace", post(replace_member))
+        .route("/{id}/members/{m}/readd", post(readd_member))
         .route("/{id}/scrub", get(get_scrub).post(start_scrub).delete(cancel_scrub))
         .route("/{id}/rebuild", axum::routing::put(set_rebuild))
         .with_state(state)

@@ -185,6 +185,8 @@ pub enum RaidError {
     /// A release holds the set, or it was released (#727): no rebuild,
     /// replacement or scrub starts.
     Releasing(String),
+    /// A drive that cannot be re-added from the bitmap (#657): why.
+    Readd(String),
 }
 
 impl fmt::Display for RaidError {
@@ -203,6 +205,7 @@ impl fmt::Display for RaidError {
             RaidError::CannotRemoveMember(msg) => write!(f, "cannot remove member: {msg}"),
             RaidError::CannotGrow(msg) => write!(f, "cannot grow: {msg}"),
             RaidError::Releasing(msg) => write!(f, "{msg}"),
+            RaidError::Readd(msg) => write!(f, "not re-added: {msg}"),
         }
     }
 }
@@ -320,6 +323,12 @@ pub struct MemberView {
     pub drive: Option<DeviceId>,
     /// For a rebuilding member: bytes of its data rebuilt.
     pub rebuilt_to: u64,
+    /// A member re-added from the bitmap (#657): `true` while only the
+    /// chunks written while it was gone are copied onto it.
+    pub readd: bool,
+    /// Bytes copied onto it by its last rebuild or re-add (#657), since
+    /// this engine started.
+    pub resync_bytes: u64,
 }
 
 /// How to make an array.
@@ -358,6 +367,8 @@ pub struct RaidArray {
     failures: Arc<tokio::sync::Notify>,
     spares: std::sync::RwLock<Option<Arc<SparePool>>>,
     rebuild_running: AtomicBool,
+    /// Bytes each member's rebuild or re-add copied onto it (#657).
+    resync_bytes: std::sync::Mutex<std::collections::HashMap<Uuid, u64>>,
     /// The slot being replaced proactively (#256), if one is.
     replacing: std::sync::Mutex<Option<usize>>,
     rebuild_progress: std::sync::Mutex<Option<Arc<RebuildProgress>>>,
@@ -536,6 +547,7 @@ impl RaidArray {
             failures: Arc::new(tokio::sync::Notify::new()),
             spares: std::sync::RwLock::new(None),
             rebuild_running: AtomicBool::new(false),
+            resync_bytes: std::sync::Mutex::new(std::collections::HashMap::new()),
             replacing: std::sync::Mutex::new(None),
             rebuild_progress: std::sync::Mutex::new(None),
             scrub_progress: std::sync::Mutex::new(None),
@@ -644,6 +656,12 @@ impl RaidArray {
             }
         }
         let dirty = bitmap::dirty_chunks(&images, array.bitmap.bits());
+        // A member still out, or a re-add under way (#657): what is marked
+        // on disk is what it missed, held in memory too, so neither a page
+        // write nor a re-add's copy takes it as clear.
+        if array.keeps_bitmap() {
+            array.bitmap.load(&dirty);
+        }
         if !dirty.is_empty() {
             tracing::warn!(
                 "array {} ({}): {} chunk(s) were being written when it stopped — resyncing them",
@@ -804,6 +822,8 @@ impl RaidArray {
                 state: m.state,
                 drive: m.device.as_ref().map(|d| d.drive_id()),
                 rebuilt_to: m.rebuilt_to,
+                readd: m.state == RaidMemberState::Rebuilding && m.missing,
+                resync_bytes: self.resync_bytes.lock().unwrap().get(&m.uuid).copied().unwrap_or(0),
             })
             .collect()
     }
@@ -936,9 +956,15 @@ impl RaidArray {
                 );
                 return false;
             }
+            // A re-add (#657) that goes missing again keeps what it missed in
+            // the bitmap, which was never cleared: it can be re-added again,
+            // from when it first went. A rebuild onto a new drive cannot.
+            let readd = was_rebuilding && members[idx].missing;
             members[idx].state = RaidMemberState::Failed;
-            members[idx].missing = missing && !was_rebuilding;
-            members[idx].missing_at = self.events.load(Ordering::SeqCst) + 1;
+            members[idx].missing = missing && (!was_rebuilding || readd);
+            if !readd {
+                members[idx].missing_at = self.events.load(Ordering::SeqCst) + 1;
+            }
             let path = members[idx].device.as_ref().map(|d| d.drive_id().path).unwrap_or_default();
             (members[idx].uuid, path)
         };
@@ -968,7 +994,13 @@ impl RaidArray {
     /// member is out because its drive went missing, so the bitmap is the
     /// record of what that drive missed. Cleared again once it is back.
     pub fn keeps_bitmap(&self) -> bool {
-        self.members.read().unwrap().iter().any(|m| m.state == RaidMemberState::Failed && m.missing)
+        // A re-add under way (#657) is `Rebuilding` and still `missing`: the
+        // bitmap is what it copies from, so it is kept until it is done.
+        self.members
+            .read()
+            .unwrap()
+            .iter()
+            .any(|m| m.missing && matches!(m.state, RaidMemberState::Failed | RaidMemberState::Rebuilding))
     }
 
     // --- superblocks and the bitmap on disk ---
@@ -1804,6 +1836,79 @@ impl RaidArray {
         Ok(uuid)
     }
 
+    /// Re-add a drive that went missing to its own slot while the set runs
+    /// (#657), as assembly does (#256): only the chunks the write-intent
+    /// bitmap marks are copied onto it, in the background, while the set
+    /// serves. The drive must carry this set's superblock for this slot's
+    /// member, written no earlier than when it went missing; the slot must
+    /// still be failed as missing (no spare took it, it did not fail on
+    /// I/O). Otherwise [`RaidError::Readd`] says why, and the caller falls
+    /// back to [`replace`](Self::replace), a whole rebuild.
+    pub async fn readd(self: &Arc<Self>, slot: usize, device: Arc<dyn BlockDevice>) -> Result<Uuid, RaidError> {
+        let sb = read_superblock(&device)
+            .await?
+            .ok_or_else(|| RaidError::Readd(format!("{} carries no array superblock", device.id().path)))?;
+        if sb.array_uuid != self.id.0 {
+            return Err(RaidError::Readd(format!("{} is a member of array {}, not {}", device.id().path, sb.array_uuid, self.id)));
+        }
+        if device.capacity_bytes() < self.member_bytes_needed() {
+            return Err(RaidError::Readd(format!(
+                "{} holds {} bytes; a slot of this array needs {}",
+                device.id().path,
+                device.capacity_bytes(),
+                self.member_bytes_needed()
+            )));
+        }
+        let uuid = {
+            let _l = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(why) = self.start_refused() {
+                return Err(RaidError::Releasing(format!("slot {slot} not re-added: {why}")));
+            }
+            let mut members = self.members.write().unwrap();
+            let Some(m) = members.get_mut(slot) else {
+                return Err(RaidError::Readd(format!("no slot {slot}")));
+            };
+            if sb.member_uuid != m.uuid {
+                return Err(RaidError::Readd(format!(
+                    "{} was member {}, and slot {slot} is member {} now",
+                    device.id().path, sb.member_uuid, m.uuid
+                )));
+            }
+            if m.state != RaidMemberState::Failed {
+                return Err(RaidError::Readd(format!("slot {slot} is {}, not failed", m.state)));
+            }
+            if !m.missing {
+                return Err(RaidError::Readd(format!(
+                    "slot {slot} failed on I/O or during a rebuild, not by going missing: the bitmap is no record of what it lacks"
+                )));
+            }
+            if sb.events + 1 < m.missing_at {
+                return Err(RaidError::Readd(format!(
+                    "{}'s superblock (events {}) is older than when it went missing ({})",
+                    device.id().path, sb.events, m.missing_at
+                )));
+            }
+            // Still `missing`: the bitmap is kept, and the rebuild copies only
+            // what it marks, until the slot is whole.
+            m.device = Some(device);
+            m.state = RaidMemberState::Rebuilding;
+            m.rebuilt_to = 0;
+            m.uuid
+        };
+        self.resync_bytes.lock().unwrap().insert(uuid, 0);
+        self.events.fetch_add(1, Ordering::SeqCst);
+        self.write_superblocks().await?;
+        tracing::warn!(
+            "{} {} ({}): slot {slot}'s drive is back — re-added while the set runs, {} chunk(s) marked to copy (#657)",
+            self.level,
+            self.id,
+            self.name(),
+            self.bitmap.dirty_count()
+        );
+        self.spawn_rebuild();
+        Ok(uuid)
+    }
+
     /// Replace a member that still serves, before it fails (#256): a drive
     /// reported `failing`, or one an operator wants out.
     ///
@@ -2171,6 +2276,9 @@ impl RaidArray {
                 if members[*t].state == RaidMemberState::Rebuilding {
                     members[*t].state = RaidMemberState::Active;
                     members[*t].rebuilt_to = 0;
+                    // A re-add is whole (#657): the bitmap is no longer its record.
+                    members[*t].missing = false;
+                    members[*t].missing_at = 0;
                     finished.push(*t);
                 }
             }
@@ -2196,11 +2304,17 @@ impl RaidArray {
         let lu = self.lock_unit();
         let moff = key * lu;
         let len = lu.min(self.data_size() - moff) as usize;
+        // A re-added member (#657) holds every chunk no write touched while
+        // it was gone: it is copied only where the bitmap marks one. Writes
+        // into the unit wait on its lock, which the caller holds, and mark
+        // their chunk before they write.
+        let clean = !self.bitmap.is_wanted(self.bitmap.chunks(moff, len as u64));
         let live_targets: Vec<(usize, Arc<dyn BlockDevice>)> = {
             let m = self.members.read().unwrap();
             targets
                 .iter()
                 .filter(|t| m[**t].state == RaidMemberState::Rebuilding && m[**t].rebuilt_to <= moff)
+                .filter(|t| !(clean && m[**t].missing))
                 .filter_map(|t| m[*t].device.clone().map(|d| (*t, d)))
                 .collect()
         };
@@ -2245,7 +2359,10 @@ impl RaidArray {
         for (t, d, bytes) in writes {
             if let Err(e) = d.write(DATA_OFFSET + moff, &bytes).await {
                 self.fail_member(t, &format!("rebuild write at {moff}: {e}"));
+                continue;
             }
+            let uuid = self.members.read().unwrap()[t].uuid;
+            *self.resync_bytes.lock().unwrap().entry(uuid).or_insert(0) += bytes.len() as u64;
         }
         Ok(())
     }
