@@ -1361,6 +1361,14 @@ volume that fails, and `Synced` or `ItemsFailed` when the pass ends (`Failed`
 when the pass cannot run at all). The engine needs `create` on `events`
 (`deploy/crds.yaml`'s ClusterRole).
 
+A closed peer is reached with `from.credentialSecret` and `from.caSecret`
+(#660). Each names a Secret, as `name` in kube-system or `namespace/name`.
+The credential Secret holds `token` (sent as a bearer), or `tls.crt` and
+`tls.key` (a client certificate). The CA Secret's `ca.crt` is trusted instead
+of the node CA. The engine reads them from the apiserver on each pass
+(`deploy/crds.yaml`'s Role grants `get` on Secrets in kube-system only). A
+Secret it cannot read fails the pass and says why.
+
 **Verified by sha** (owner, 2026-11-18: "each has a sha, we can verify by
 sha"). A volume's answer carries `seal`, its seal digest (#384): the
 `sha256` of its content in the `sb-seal-1` scheme, which hashes the

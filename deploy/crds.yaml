@@ -323,3 +323,32 @@ roleRef:
   name: stormcos:stormblock-objects
 subjects:
   - { kind: ServiceAccount, name: stormblock, namespace: kube-system }
+---
+# A Replication's credentialSecret / caSecret (stormblock#660): read in the
+# engine's own namespace only. A Secret elsewhere needs a Role like this one
+# there.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: stormcos:stormblock-replication-secrets
+  namespace: kube-system
+  labels:
+    addonmanager.kubernetes.io/mode: Reconcile
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: stormcos:stormblock-replication-secrets
+  namespace: kube-system
+  labels:
+    addonmanager.kubernetes.io/mode: Reconcile
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: stormcos:stormblock-replication-secrets
+subjects:
+  - { kind: ServiceAccount, name: stormblock, namespace: kube-system }

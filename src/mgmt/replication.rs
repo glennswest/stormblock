@@ -52,9 +52,13 @@ pub struct Peer {
     /// The peer registry (stage 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
-    /// A credential for a closed peer (stage 2: an open peer only).
+    /// A Secret (`name` in kube-system, or `namespace/name`) holding a
+    /// closed peer's credential (#660): `token` (a bearer), or `tls.crt`
+    /// and `tls.key` (a client certificate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_secret: Option<String>,
+    /// A Secret whose `ca.crt` is the peer's CA, trusted instead of the
+    /// node CA (#660).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_secret: Option<String>,
 }
@@ -531,6 +535,83 @@ pub fn client(state: &AppState) -> Result<crate::http::Client, String> {
     crate::mgmt::peers::client(state).map_err(|e| e.message)
 }
 
+/// `name` or `namespace/name` (#660): the namespace defaults to the
+/// engine's own, kube-system.
+pub fn secret_ref(s: &str) -> Result<(String, String), String> {
+    let (ns, name) = match s.split_once('/') {
+        Some((ns, n)) => (ns, n),
+        None => ("kube-system", s),
+    };
+    let ok = |x: &str| !x.is_empty() && x.len() <= 253 && x.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
+    if !ok(ns) || !ok(name) {
+        return Err(format!("{s:?} names no Secret (name, or namespace/name)"));
+    }
+    Ok((ns.to_string(), name.to_string()))
+}
+
+/// A Secret's `data` key, decoded.
+pub fn secret_key(secret: &Value, key: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    secret["data"][key].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+}
+
+/// What a pass presents to a closed peer (#660): a bearer, a client
+/// certificate, and the CA to check it by.
+#[derive(Debug, Default, PartialEq)]
+pub struct PeerCredential {
+    pub bearer: Option<String>,
+    pub identity: Option<(Vec<u8>, Vec<u8>)>,
+    pub ca: Option<Vec<u8>>,
+}
+
+pub fn credential_of(cred: Option<&Value>, ca: Option<&Value>) -> Result<PeerCredential, String> {
+    let mut p = PeerCredential::default();
+    if let Some(s) = cred {
+        p.bearer = secret_key(s, "token").map(|t| String::from_utf8_lossy(&t).trim().to_string()).filter(|t| !t.is_empty());
+        if let (Some(c), Some(k)) = (secret_key(s, "tls.crt"), secret_key(s, "tls.key")) {
+            p.identity = Some((c, k));
+        }
+        if p.bearer.is_none() && p.identity.is_none() {
+            return Err("credentialSecret holds neither `token` nor `tls.crt` and `tls.key`".into());
+        }
+    }
+    if let Some(s) = ca {
+        p.ca = Some(secret_key(s, "ca.crt").ok_or("caSecret holds no `ca.crt`")?);
+    }
+    Ok(p)
+}
+
+/// The client a pass asks its peer with: the fabric's, or with the
+/// Replication's Secrets (#660) read from the apiserver.
+pub async fn client_for(state: &AppState, from: &Peer) -> Result<crate::http::Client, String> {
+    if from.credential_secret.is_none() && from.ca_secret.is_none() {
+        return client(state);
+    }
+    let get = |r: String| async move {
+        let (ns, name) = secret_ref(&r)?;
+        crate::mgmt::kube_publish::call(state, "GET", &format!("/api/v1/namespaces/{ns}/secrets/{name}"), None)
+            .await
+            .map_err(|(_, e)| format!("Secret {ns}/{name}: {e}"))
+    };
+    let cred = match from.credential_secret.clone() {
+        Some(r) => Some(get(r).await?),
+        None => None,
+    };
+    let ca = match from.ca_secret.clone() {
+        Some(r) => Some(get(r).await?),
+        None => None,
+    };
+    let p = credential_of(cred.as_ref(), ca.as_ref())?;
+    let mut b = crate::mgmt::peers::builder(state, p.ca.is_none()).map_err(|e| e.message)?;
+    if let Some(pem) = p.ca {
+        b = b.add_root_certificate_pem(pem);
+    }
+    if let Some((c, k)) = p.identity {
+        b = b.identity_pem(c, k);
+    }
+    b.bearer(p.bearer).build().map_err(|e| format!("peer client: {e}"))
+}
+
 pub async fn get_json(c: &crate::http::Client, url: &str) -> Result<Value, String> {
     let r = c.get(url).send().await.map_err(|e| format!("{url}: {e}"))?;
     if !r.status().is_success() {
@@ -925,7 +1006,7 @@ async fn copy_into(
 /// One pass over the peer.
 async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -> Result<(), String> {
     let base = spec.from.engine.clone().unwrap_or_default().trim_end_matches('/').to_string();
-    let c = client(state)?;
+    let c = client_for(state, &spec.from).await?;
     set_status(state, name, generation, |s, _| {
         s.phase = "Listing".into();
         s.started = Some(now());
@@ -933,9 +1014,6 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
         s.notes.clear();
         if spec.what.iter().any(|w| w == "images") {
             s.notes.push("images: the registry's references are stage 2 of #656, not synced yet".into());
-        }
-        if spec.from.credential_secret.is_some() || spec.from.ca_secret.is_some() {
-            s.notes.push("credentialSecret / caSecret: stage 2 of #656; the peer is reached as an open one".into());
         }
     });
     let mut kinds: Vec<&str> = ENGINE_KINDS.iter().filter(|(w, _)| spec.what.iter().any(|x| x == w)).map(|(_, k)| *k).collect();
@@ -1212,6 +1290,23 @@ mod tests {
         assert_eq!(one(item(json!({"sha256": sha, "scheme": "sb-seal-2"}))), None, "another scheme is no digest to check against");
         assert_eq!(one(item(json!({"sha256": "abc", "scheme": "sb-seal-1"}))), None);
         assert_eq!(one(json!({"id": "i", "name": "golden-x", "virtual_size_bytes": 4096})), None, "a peer before digests");
+    }
+
+    #[test]
+    fn a_closed_peers_credential_from_its_secrets() {
+        use base64::Engine as _;
+        let b = |x: &str| base64::engine::general_purpose::STANDARD.encode(x);
+        assert_eq!(secret_ref("peer-cred").unwrap(), ("kube-system".into(), "peer-cred".into()));
+        assert_eq!(secret_ref("storm/peer-cred").unwrap(), ("storm".into(), "peer-cred".into()));
+        assert!(secret_ref("../x").is_err() && secret_ref("a/b/c").is_err() && secret_ref("").is_err());
+        let tok = serde_json::json!({"data": {"token": b("s3cret\n")}});
+        let ca = serde_json::json!({"data": {"ca.crt": b("PEM")}});
+        let p = credential_of(Some(&tok), Some(&ca)).unwrap();
+        assert_eq!((p.bearer.as_deref(), p.ca.as_deref()), (Some("s3cret"), Some(&b"PEM"[..])));
+        let tls = serde_json::json!({"data": {"tls.crt": b("C"), "tls.key": b("K")}});
+        assert_eq!(credential_of(Some(&tls), None).unwrap().identity, Some((b"C".to_vec(), b"K".to_vec())));
+        assert!(credential_of(Some(&serde_json::json!({"data": {}})), None).is_err());
+        assert!(credential_of(None, Some(&tok)).is_err(), "a CA secret without ca.crt");
     }
 
     #[test]

@@ -249,6 +249,12 @@ pub async fn host_nqn(state: &AppState) -> String {
 /// The client a peer is asked with: this node's certificate when it has
 /// one, and the node CA to check the peer's.
 pub fn client(state: &AppState) -> Result<crate::http::Client, PeerError> {
+    builder(state, true)?.build().map_err(|e| PeerError::new(500, format!("fabric client: {e}")))
+}
+
+/// The fabric's client, not yet built (#660): `node_ca` false leaves the
+/// node CA out, for a peer whose own CA is given.
+pub fn builder(state: &AppState, node_ca: bool) -> Result<crate::http::ClientBuilder, PeerError> {
     let (f, m) = (&state.config.fabric, &state.config.management);
     let mut b = crate::http::Client::builder().timeout(std::time::Duration::from_secs(30));
     // These default to the management pair and CA, which on a node appear after
@@ -263,7 +269,7 @@ pub fn client(state: &AppState) -> Result<crate::http::Client, PeerError> {
         }
         Err(e) => Err(PeerError::new(500, format!("fabric {what} {path}: {e}"))),
     };
-    if let Some(ca) = f.ca(m) {
+    if let Some(ca) = f.ca(m).filter(|_| node_ca) {
         if let Some(pem) = read(ca, "CA")? {
             b = b.add_root_certificate_pem(pem);
         }
@@ -276,7 +282,7 @@ pub fn client(state: &AppState) -> Result<crate::http::Client, PeerError> {
         }
         _ => tracing::debug!("fabric: no client certificate; a peer sees no credential"),
     }
-    b.build().map_err(|e| PeerError::new(500, format!("fabric client: {e}")))
+    Ok(b)
 }
 
 fn base(peer: &str) -> &str {
