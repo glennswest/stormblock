@@ -3270,6 +3270,21 @@ memory available; `rd.stormblock.readahead=off` turns it off. A ublk device this
 engine creates has 1 MiB of read-ahead (`STORMBLOCK_UBLK_READ_AHEAD_KB`, 0 leaves
 the kernel's 128).
 
+**The engine's read cache** (#673) keeps what is read of a sealed volume, or
+of an extent a clone shares with another volume, by where it is on the slab (a
+slot's 64 KiB chunk), so every clone of a golden reads one RAM copy, whether
+through ublk, NVMe/TCP or the boot's read-ahead. A volume's own unshared
+extents are not kept. A slot's chunks are forgotten when the slab gives it out
+again and around its volume's in-place write; a read in flight across either
+keeps nothing. `[read_cache] percent` (default 25 % of the node's memory, none
+under 8 GiB) or `max_bytes` sizes it. While less than 10 % of the node's
+memory is available, its budget is halved every 5 s, and it grows back once
+over 25 % is. Health's `read_cache` (budget, bytes, slots, hits, misses,
+`hit_ratio`, `bytes_served`, `evicted_bytes`, `shrunk_for_memory`) and
+`/metrics` (`stormblock_read_cache_bytes`, `_budget_bytes`, `_hit_ratio`,
+`_hits_total`, `_misses_total`, `_served_bytes_total`) say how it does.
+stormraid's members are another process and not served by it.
+
 **A volume the kernel refuses** (#532) is repaired and mounted again:
 `stormblock ext4-repair <device>`, as `e2fsck -fy` (the journal, the passes, and
 the orphan file blocks a mount reads, which mkfs-ext4's own check does not:

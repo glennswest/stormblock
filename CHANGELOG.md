@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #673: a content read cache below the clones. One RAM copy of a golden serves every clone's reads.
+  - Kept by slab, slot and 64 KiB chunk, for reads of a sealed volume or of an extent shared with another volume. A slot is forgotten when the slab gives it out again and around its volume's in-place write; a generation per slot keeps a read in flight from caching stale bytes.
+  - `[read_cache] percent` (default 25 % of memory, none under 8 GiB) or `max_bytes`. A clock evicts. Under 10 % of memory available the budget halves every 5 s, and grows back over 25 %.
+  - Health's `read_cache`; `/metrics` `stormblock_read_cache_{bytes,budget_bytes,hit_ratio,hits_total,misses_total,served_bytes_total}`.
+  - Tests: `volume::read_cache::tests`, `integration_read_cache::a_golden_is_one_copy_for_its_clones_and_never_stale`.
 - **feat:** #599: a drive offered for the node's `storage:` layout joins it, as a replacement, a spare or a system leg.
   - `POST /api/v1/storage/candidates/{name}/join {as, confirm: serial}` (admin) runs a job in /init's order: check, format to the install's `asked`, find by serial, lay at its `regions`, the data region a host spare in the engine's `RaidSpares` object `stormblock-<node>`, the system slab a leg (handover record, legs mend, local boot). `GET /api/v1/storage/joins` follows it.
   - `[storage] hotplug = "offer"` (default) or `"replace"` (a replacement joins by itself). A drive the install's plan left out is `left_out: true` and refused unless `join_left_out = true`.
