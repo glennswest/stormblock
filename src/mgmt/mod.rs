@@ -852,7 +852,10 @@ pub async fn serve_tls(
                 .unwrap_or_default();
             let was = cert.clone();
             let holds: Box<dyn Fn() -> bool + Send> =
-                Box::new(move || rejudge.acceptor().is_some_and(|(_, cl)| cl.classify(&chain) == was));
+                // No certificate in its handshake (none was asked, or none
+                // given): nothing to judge again, and the new files may ask
+                // for one now: it ends, as before (#483).
+                Box::new(move || !chain.is_empty() && rejudge.acceptor().is_some_and(|(_, cl)| cl.classify(&chain) == was));
             let io = hyper_util::rt::TokioIo::new(tls_stream);
             serve_connection(io, app, peer, cert, None, until, Some(holds)).await;
         });

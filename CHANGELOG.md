@@ -10,7 +10,7 @@
   - Test: `fs::template::tests::a_rollback_copy_is_told_from_a_class`.
 - **fix:** #667: /init's read test runs the CLI at `RUST_LOG=warn`. Its `StormBlock starting` and `Config file not found` INFO lines no longer reach the console as `WARNING: storage:`. The `no SAS address` error was already gone: since #661, a drive with no SAS address is read through its own block device.
 - **fix:** #666: a reload of the TLS files (client CA, CRL, forge trust) no longer ends every open management connection.
-  - A TLS connection whose client certificate proves the same under the new files is kept. One whose standing changed (newly trusted, revoked, no longer verified) and every plain one still ends after its request in flight (#483).
+  - A TLS connection whose client certificate proves the same under the new files is kept. One whose standing changed (newly trusted, revoked, no longer verified), one that gave no certificate, and every plain one still end after its request in flight (#483).
   - Both cases are said at debug.
   - stormcert's PUT of forge trust rewrites `client-ca.crt`, and its next request on the pooled connection met a reset with no close_notify.
   - The #483 tests cover the ending; the kept connection is proven on a node by stormcert#148's PUT going through with no retry.
