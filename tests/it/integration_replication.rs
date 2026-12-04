@@ -167,3 +167,114 @@ async fn a_writable_volume_replicated_through_a_snapshot_on_the_peer() {
     ph.abort();
     hh.abort();
 }
+
+/// `what: [images]` (#660 item 2): the node's registry is asked to sync the
+/// peer registry (`POST /v1/sync`, stormblock-registry#178) and the sync is
+/// followed to its end, its totals in `status.images`; a sync that fails
+/// is the pass's failed item. The registry is a stand-in here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn images_are_synced_through_the_node_registry() {
+    use axum::routing::{get, post};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Fake {
+        asked: Mutex<Vec<serde_json::Value>>,
+        reads: AtomicU32,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    let fake = Arc::new(Fake::default());
+    let f1 = fake.clone();
+    let f2 = fake.clone();
+    let router = axum::Router::new()
+        .route(
+            "/v1/sync",
+            post(move |axum::Json(b): axum::Json<serde_json::Value>| {
+                let f = f1.clone();
+                async move {
+                    f.asked.lock().unwrap().push(b);
+                    f.reads.store(0, Ordering::SeqCst);
+                    (axum::http::StatusCode::ACCEPTED, axum::Json(serde_json::json!({"sync": {"id": "sync-7", "status": "scanning"}, "url": "/v1/replications/sync-7"})))
+                }
+            }),
+        )
+        .route(
+            "/v1/replications/{id}",
+            get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                let f = f2.clone();
+                async move {
+                    let n = f.reads.fetch_add(1, Ordering::SeqCst);
+                    let failing = f.fail.load(Ordering::SeqCst);
+                    let status = match n { 0 => "scanning", 1 => "running", _ if failing => "failed", _ => "done" };
+                    let errors: Vec<&str> = if failing && n >= 2 { vec!["apps/x@sha256:ab: the peer answered 404"] } else { vec![] };
+                    axum::Json(serde_json::json!({"id": id, "peer": "forge-g16-lo-5443", "status": status, "errors": errors,
+                        "totals": {"references": 3, "done": if n >= 2 { 3 - u64::from(failing) } else { 1 }, "failed": u64::from(failing && n >= 2), "pending": 0, "bytes": 300, "bytes_done": 300}}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raddr = listener.local_addr().unwrap();
+    let rh = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    // The node registry is this stand-in; nextest runs each test in its own process.
+    std::env::set_var("STORMBLOCK_REGISTRY_URL", format!("http://{raddr}"));
+
+    let db = TempDir::new().unwrap();
+    let here = engine(&db, false).await;
+    let (hurl, hh) = serve(here.clone()).await;
+    let c = reqwest::Client::new();
+    let wait = |name: &'static str| {
+        let (c, hurl) = (c.clone(), hurl.clone());
+        async move {
+            let mut last = String::new();
+            for _ in 0..200 {
+                last = c.get(format!("{hurl}/apis/storage.storm.io/v1/replications/{name}")).send().await.unwrap().text().await.unwrap();
+                if last.contains(r#""phase":"Synced""#) || last.contains(r#""phase":"Failed""#) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            last
+        }
+    };
+    let made = c
+        .post(format!("{hurl}/apis/storage.storm.io/v1/replications"))
+        .json(&serde_json::json!({ "metadata": { "name": "imgs" }, "spec": { "from": { "registry": "https://forge.g16.lo:5443" }, "what": ["images"], "select": { "repos": ["stormcos/*"] } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201, "{}", made.text().await.unwrap());
+    let last = wait("imgs").await;
+    assert!(last.contains(r#""phase":"Synced","items":{"total":1,"done":1,"failed":0}"#), "{last}");
+    let v: serde_json::Value = serde_json::from_str(&last).unwrap();
+    assert_eq!(v["status"]["images"]["sync"], "sync-7", "{v}");
+    assert_eq!(v["status"]["images"]["status"], "done");
+    assert_eq!((v["status"]["images"]["references"].as_u64(), v["status"]["images"]["done"].as_u64()), (Some(3), Some(3)));
+    assert_eq!(fake.asked.lock().unwrap()[0], serde_json::json!({"peer": {"url": "https://forge.g16.lo:5443"}, "repos": ["stormcos/*"], "mode": "once"}));
+
+    // A sync that fails: the pass's one failed item, named `images`.
+    fake.fail.store(true, Ordering::SeqCst);
+    let again = c
+        .put(format!("{hurl}/apis/storage.storm.io/v1/replications/imgs"))
+        .json(&serde_json::json!({ "spec": { "from": { "registry": "forge" }, "what": ["images"] } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 200);
+    let mut last = String::new();
+    for _ in 0..200 {
+        last = wait("imgs").await;
+        if last.contains(r#""observedGeneration":2"#) && last.contains(r#""phase":"Failed""#) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(last.contains(r#""phase":"Failed","items":{"total":1,"done":0,"failed":1}"#), "{last}");
+    assert!(last.contains(r#""reference":"images""#) && last.contains("apps/x@sha256:ab"), "{last}");
+    assert_eq!(fake.asked.lock().unwrap().len(), 2, "a new generation is a new sync");
+    assert_eq!(fake.asked.lock().unwrap()[1]["peer"], "forge", "a peer the registry knows, by name");
+    rh.abort();
+    hh.abort();
+}

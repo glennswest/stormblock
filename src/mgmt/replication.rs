@@ -49,7 +49,10 @@ pub struct Peer {
     /// The peer engine's management API (`http://host:9090`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
-    /// The peer registry (stage 2).
+    /// The peer registry for `what: [images]` (#660): its URL
+    /// (`https://forge.g16.lo:5443`, reached anonymously), or the name of a
+    /// peer the node's registry already knows (`forge`, with the credential
+    /// its policy holds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
     /// A Secret (`name` in kube-system, or `namespace/name`) holding a
@@ -235,8 +238,182 @@ pub struct Status {
     /// What the spec asked that this engine does not do yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// `what: [images]` (#660): the node registry's sync from the peer
+    /// registry, as it last said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<ImagesStatus>,
     pub conditions: Vec<Condition>,
     pub observed_generation: u64,
+}
+
+/// The node registry's sync of the peer registry's references (#660),
+/// read from its `GET /v1/replications/{sync}` (stormblock-registry#178).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagesStatus {
+    /// The registry's sync id (`sync-<unix>`).
+    pub sync: String,
+    /// The peer's name in the registry's policy.
+    pub peer: String,
+    /// `scanning`, `running`, `held`, `done`, `failed`, `cancelling`,
+    /// `cancelled`.
+    pub status: String,
+    /// Manifests the peer holds that the selection covers.
+    pub references: u64,
+    /// Here: already held, or fetched.
+    pub done: u64,
+    pub failed: u64,
+    pub pending: u64,
+    pub bytes: Bytes,
+    /// Why its next job waits (space, the builder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    /// The Replication's generation that started it.
+    pub generation: u64,
+}
+
+impl ImagesStatus {
+    /// From the registry's view of a sync.
+    pub fn from_view(v: &Value, generation: u64) -> Option<ImagesStatus> {
+        let t = &v["totals"];
+        let n = |x: &Value| x.as_u64().unwrap_or(0);
+        Some(ImagesStatus {
+            sync: v["id"].as_str()?.to_string(),
+            peer: v["peer"].as_str().unwrap_or_default().to_string(),
+            status: v["status"].as_str().unwrap_or("running").to_string(),
+            references: n(&t["references"]),
+            done: n(&t["done"]),
+            failed: n(&t["failed"]),
+            pending: n(&t["pending"]),
+            bytes: Bytes { total: n(&t["bytes"]), done: n(&t["bytes_done"]) },
+            hold: v["hold"].as_str().map(str::to_string),
+            errors: v["errors"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).take(10).map(str::to_string).collect()).unwrap_or_default(),
+            generation,
+        })
+    }
+
+    pub fn ended(&self) -> bool {
+        matches!(self.status.as_str(), "done" | "failed" | "cancelled")
+    }
+
+    /// Why it did not end well, or `None` when it did.
+    pub fn failure(&self) -> Option<String> {
+        if self.status == "done" {
+            return None;
+        }
+        let mut why = format!("the registry's sync {} from {} ended {}: {} of {} here, {} failed", self.sync, self.peer, self.status, self.done, self.references, self.failed);
+        if !self.errors.is_empty() {
+            why.push_str(&format!("; {}", self.errors.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+        }
+        Some(why)
+    }
+}
+
+/// The node's registry, where the kubelet and vmimages reach it.
+pub const LOCAL_REGISTRY: &str = "http://127.0.0.1:5100";
+
+/// The node registry's URL: `$STORMBLOCK_REGISTRY_URL`, else
+/// [`LOCAL_REGISTRY`].
+pub fn local_registry() -> String {
+    std::env::var("STORMBLOCK_REGISTRY_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| LOCAL_REGISTRY.into()).trim_end_matches('/').to_string()
+}
+
+/// The `POST /v1/sync` body for the spec: the peer by URL or by name, the
+/// selection's repository patterns, and `mirror` when the Replication
+/// follows its peer (the registry's own mirror rule then keeps it in step).
+pub fn sync_request(spec: &Spec) -> Result<Value, String> {
+    let r = spec.from.registry.as_deref().map(str::trim).filter(|r| !r.is_empty()).ok_or("spec.from.registry: the peer registry's URL or its name in the node registry's policy")?;
+    let peer = if r.starts_with("http://") || r.starts_with("https://") {
+        serde_json::json!({ "url": r.trim_end_matches('/') })
+    } else {
+        Value::String(r.to_string())
+    };
+    Ok(serde_json::json!({
+        "peer": peer,
+        "repos": spec.select.repos,
+        "mode": if spec.mode == "mirror" { "mirror" } else { "once" },
+    }))
+}
+
+/// Ask the node's registry to sync from the peer registry; the sync's id.
+/// A sync of that peer already scanning is followed rather than refused.
+async fn start_images(c: &crate::http::Client, base: &str, spec: &Spec) -> Result<String, String> {
+    let url = format!("{base}/v1/sync");
+    let body = sync_request(spec)?;
+    let r = c.post(&url).json(&body).send().await.map_err(|e| format!("{url}: {e}"))?;
+    let code = r.status().as_u16();
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    match code {
+        200..=299 | 409 => v["sync"]["id"].as_str().map(str::to_string).ok_or_else(|| format!("{url}: HTTP {code}: {}", v["error"].as_str().unwrap_or("the answer names no sync"))),
+        _ => Err(format!("{url}: HTTP {code}: {}", v["error"].as_str().unwrap_or("refused"))),
+    }
+}
+
+/// The node registry syncs the peer registry's references (#660 item 2),
+/// followed until it ends, its totals in `status.images`. A sync this
+/// generation started already (a mirror's later pass, a restart) is
+/// followed again, not started twice.
+async fn sync_images(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -> Result<(), String> {
+    let base = local_registry();
+    let c = crate::http::Client::new();
+    let prior = with(state, |m| m.get(name).and_then(|r| r.status.images.clone())).filter(|i| i.generation == generation);
+    let mut id = match &prior {
+        Some(p) => p.sync.clone(),
+        None => start_images(&c, &base, spec).await?,
+    };
+    tracing::info!("replication {name}: images from {} through the node's registry ({base}), sync {id} (#660)", spec.from.registry.as_deref().unwrap_or_default());
+    let mut misses = 0u32;
+    let mut started_again = prior.is_none();
+    loop {
+        if !current(state, name, generation) {
+            return Ok(());
+        }
+        let url = format!("{base}/v1/replications/{id}");
+        let got = match c.get(&url).send().await {
+            Ok(r) if r.status().as_u16() == 404 && !started_again => {
+                // The registry no longer keeps it (trimmed, or its state
+                // lost): once more from the start.
+                started_again = true;
+                id = start_images(&c, &base, spec).await?;
+                continue;
+            }
+            Ok(r) if r.status().is_success() => r.json::<Value>().await.map_err(|e| format!("{url}: {e}")),
+            Ok(r) => Err(format!("{url}: HTTP {}", r.status().as_u16())),
+            Err(e) => Err(format!("{url}: {e}")),
+        };
+        match got.map(|v| ImagesStatus::from_view(&v, generation)) {
+            Ok(Some(i)) => {
+                misses = 0;
+                let ended = i.ended();
+                set_status(state, name, generation, |s, _| s.images = Some(i.clone()));
+                if ended {
+                    return match i.failure() {
+                        None => Ok(()),
+                        Some(why) => Err(why),
+                    };
+                }
+            }
+            Ok(None) => return Err(format!("{url}: the answer is no sync")),
+            Err(e) => {
+                misses += 1;
+                if misses >= 30 {
+                    return Err(format!("the node's registry stopped answering: {e}"));
+                }
+            }
+        }
+        tokio::time::sleep(images_every()).await;
+    }
+}
+
+/// How often a sync is read.
+fn images_every() -> std::time::Duration {
+    if cfg!(test) || std::env::var_os("STORMBLOCK_REGISTRY_URL").is_some() {
+        std::time::Duration::from_millis(200)
+    } else {
+        std::time::Duration::from_secs(5)
+    }
 }
 
 /// One Replication as kept.
@@ -356,6 +533,9 @@ pub fn check(spec: &Spec) -> Result<(), String> {
     }
     if !matches!(spec.mode.as_str(), "once" | "mirror") {
         return Err(format!("spec.mode: {}: once or mirror", spec.mode));
+    }
+    if spec.what.iter().any(|w| w == "images") {
+        sync_request(spec)?;
     }
     if let Some(w) = spec.writable.as_deref().filter(|w| *w != WRITABLE_SNAPSHOT) {
         return Err(format!("spec.writable: {w}: {WRITABLE_SNAPSHOT}, or unset"));
@@ -1101,20 +1281,34 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
         s.started = Some(now());
         s.errors.clear();
         s.notes.clear();
-        if spec.what.iter().any(|w| w == "images") {
-            s.notes.push("images: the registry's references are stage 2 of #656, not synced yet".into());
-        }
     });
     let mut kinds: Vec<&str> = ENGINE_KINDS.iter().filter(|(w, _)| spec.what.iter().any(|x| x == w)).map(|(_, k)| *k).collect();
     if spec.what.is_empty() {
         kinds = vec!["golden", "media", "blank"];
     }
-    if kinds.is_empty() {
-        set_status(state, name, generation, |s, _| s.phase = "Synced".into());
-        return Ok(());
-    }
-    let listing = get_json(&c, &format!("{base}/api/v1/volumes?kind={}", kinds.join(","))).await?;
-    let all = parse_listing(&listing);
+    // The registry's references first (#660 item 2): one item of the pass.
+    let images = if spec.what.iter().any(|w| w == "images") {
+        set_status(state, name, generation, |s, _| {
+            s.phase = "Syncing".into();
+            s.current = Some("images".into());
+        });
+        let r = sync_images(state, name, generation, spec).await;
+        if !current(state, name, generation) {
+            return Ok(());
+        }
+        if let Err(e) = &r {
+            tracing::warn!("replication {name}: images: {e} (#660)");
+            crate::mgmt::kube_publish::emit_replication_event(state, name, "Warning", "ItemFailed", &format!("images: {e}"));
+        }
+        Some(r)
+    } else {
+        None
+    };
+    let all = if kinds.is_empty() {
+        Vec::new()
+    } else {
+        parse_listing(&get_json(&c, &format!("{base}/api/v1/volumes?kind={}", kinds.join(","))).await?)
+    };
     let chosen = selected(spec, &all);
     let total_bytes: u64 = chosen.iter().map(|v| v.allocated).sum();
     tracing::info!("replication {name}: {} volume(s) of {} at {base} selected, {} allocated (#656)", chosen.len(), all.len(), crate::mgmt::config::human_size(total_bytes));
@@ -1127,8 +1321,16 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     );
     set_status(state, name, generation, |s, _| {
         s.phase = "Syncing".into();
-        s.items = Items { total: chosen.len() as u64, ..Default::default() };
+        s.items = Items { total: chosen.len() as u64 + u64::from(images.is_some()), ..Default::default() };
         s.bytes = Bytes { total: total_bytes, done: 0 };
+        match &images {
+            Some(Ok(())) => s.items.done += 1,
+            Some(Err(e)) => {
+                s.items.failed += 1;
+                s.errors.push(ItemError { reference: "images".into(), reason: e.clone() });
+            }
+            None => {}
+        }
     });
     let started = std::time::Instant::now();
     let mut pace = Pace { start: started, bytes: 0, limit: spec.bandwidth_mi_bps };
@@ -1483,7 +1685,30 @@ mod tests {
         assert!(check(&r.spec).is_ok());
         assert!(check(&Spec { mode: "sometimes".into(), ..r.spec.clone() }).is_err());
         assert!(check(&Spec { from: Peer::default(), ..r.spec.clone() }).is_err(), "an engine kind needs the engine");
-        assert!(check(&Spec { from: Peer::default(), what: vec!["images".into()], ..r.spec.clone() }).is_ok());
+        assert!(check(&Spec { from: Peer { registry: Some("forge".into()), ..Default::default() }, what: vec!["images".into()], ..r.spec.clone() }).is_ok());
+    }
+
+    #[test]
+    fn images_are_the_node_registrys_sync_of_the_peer_registry() {
+        let base = Spec { from: Peer::default(), what: vec!["images".into()], select: Select::default(), mode: "once".into(), every: 600, bandwidth_mi_bps: 0, writable: None };
+        assert!(check(&base).unwrap_err().contains("spec.from.registry"), "images need the peer registry");
+        let by_url = Spec { from: Peer { registry: Some("https://forge.g16.lo:5443/".into()), ..Default::default() }, select: Select { repos: vec!["stormcos/*".into()], ..Default::default() }, ..base.clone() };
+        assert!(check(&by_url).is_ok(), "no engine needed for images alone");
+        assert_eq!(sync_request(&by_url).unwrap(), json!({"peer": {"url": "https://forge.g16.lo:5443"}, "repos": ["stormcos/*"], "mode": "once"}));
+        let by_name = Spec { from: Peer { registry: Some("forge".into()), ..Default::default() }, mode: "mirror".into(), ..base.clone() };
+        assert_eq!(sync_request(&by_name).unwrap(), json!({"peer": "forge", "repos": [], "mode": "mirror"}));
+        // The registry's view of a sync (stormblock-registry's SyncRec::view).
+        let view = json!({"id": "sync-1765000000", "peer": "forge", "status": "running", "scanning": false, "errors": [],
+            "totals": {"references": 40, "done": 31, "failed": 1, "pending": 8, "bytes": 1000, "bytes_done": 600, "rate_bytes_per_sec": 10, "eta_secs": 40}});
+        let i = ImagesStatus::from_view(&view, 3).unwrap();
+        assert_eq!((i.sync.as_str(), i.references, i.done, i.failed, i.pending, i.bytes.done, i.generation), ("sync-1765000000", 40, 31, 1, 8, 600, 3));
+        assert!(!i.ended());
+        let failed = ImagesStatus { status: "failed".into(), errors: vec!["apps/x@sha256:ab: 404".into()], ..i.clone() };
+        assert!(failed.ended());
+        let why = failed.failure().unwrap();
+        assert!(why.contains("sync-1765000000") && why.contains("31 of 40 here, 1 failed") && why.contains("apps/x"), "{why}");
+        assert_eq!(ImagesStatus { status: "done".into(), ..i.clone() }.failure(), None);
+        assert!(ImagesStatus::from_view(&json!({"error": "no sync"}), 1).is_none());
     }
 
     #[test]

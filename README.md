@@ -1460,8 +1460,22 @@ volume read-only to this node's host NQN for the read.
 - Without the word such a volume is listed in `errors` and not copied. A
   volume that must follow its writes moves by the live mirror (#295).
 
-**Not yet:** the registry's references (`images`, stormblock-registry#175's
-peer and `/v1/replicate`).
+**Images** (`what: [images]`, #660). The registry's references are the
+node's registry's to bring, so the engine only asks it to and follows:
+- `from.registry` is the peer registry's URL (reached anonymously), or the
+  name of a peer the node's registry already knows (`forge`, with the
+  credential in its policy). `select.repos` are its repository patterns.
+- The engine calls the node registry's `POST /v1/sync` (stormblock-registry#178)
+  at `127.0.0.1:5100` (`$STORMBLOCK_REGISTRY_URL` overrides it), with
+  `mode: mirror` when the Replication is a mirror. The registry's own mirror
+  rule then keeps it in step.
+- It reads `GET /v1/replications/{sync}` until the sync ends. `status.images`
+  has the sync id, its status, `references`, `done`, `failed`, `pending`,
+  bytes, the hold and the first errors.
+- The images are one item of the pass. A sync that ends `failed` or
+  `cancelled` is a failed item named `images`, with the registry's errors.
+- A later pass of the same generation (a mirror, a restart) follows the
+  same sync, and does not start another. A new generation starts a new one.
 
 ## On the cluster's apiserver
 
