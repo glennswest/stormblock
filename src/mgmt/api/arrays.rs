@@ -208,11 +208,31 @@ pub(crate) async fn full_response(state: &AppState, id: RaidArrayId, info: &Arra
         stripe_human: human_size(a.stripe_size()),
         member_data_bytes: a.data_size(),
         events: a.events(),
-        status: a.status(),
+        status: with_kept(state, a),
         members,
         slab,
         volumes,
     }
+}
+
+/// The array's last runs before this engine started, when it keeps them
+/// (#588).
+fn kept_runs(state: &AppState, id: RaidArrayId) -> Option<crate::mgmt::recovery_runs::KeptRuns> {
+    crate::mgmt::recovery_runs::kept(state.data_dir.as_deref()?, &id.0.to_string())
+}
+
+/// The array's status, each run this engine has not had filled in from
+/// the one kept before it started (#588).
+fn with_kept(state: &AppState, a: &RaidArray) -> crate::raid::ArrayStatus {
+    let mut s = a.status();
+    if s.rebuild.is_none() || s.scrub.is_none() || s.resync.is_none() {
+        if let Some(k) = kept_runs(state, a.array_id()) {
+            s.rebuild = s.rebuild.or(k.rebuild);
+            s.scrub = s.scrub.or(k.scrub);
+            s.resync = s.resync.or(k.resync);
+        }
+    }
+    s
 }
 
 async fn list_arrays(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -618,6 +638,9 @@ async fn release_array(
     }
     let members: Vec<Uuid> = info.array.members_view().iter().filter_map(|m| m.drive.as_ref().map(|d| d.uuid)).collect();
     state.arrays.write().await.remove(&array_id);
+    if let Some(dir) = state.data_dir.as_deref() {
+        crate::mgmt::recovery_runs::forget(dir, &array_id.0.to_string());
+    }
     let mut closed = Vec::new();
     {
         let mut drives = state.drives.write().await;
@@ -833,7 +856,11 @@ async fn get_scrub(State(state): State<Arc<AppState>>, Path(id): Path<String>) -
     };
     match info.array.scrub_progress() {
         Some(p) => Json(p.status()).into_response(),
-        None => ApiError::not_found("no scrub has run on this array since the engine started"),
+        // The last one before a restart (#588).
+        None => match kept_runs(&state, info.array.array_id()).and_then(|k| k.scrub) {
+            Some(s) => Json(s).into_response(),
+            None => ApiError::not_found("no scrub has run on this array"),
+        },
     }
 }
 

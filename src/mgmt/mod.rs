@@ -35,6 +35,7 @@ pub mod tls;
 pub mod plain;
 pub mod boot_listen;
 pub mod raid_sets;
+pub mod recovery_runs;
 pub mod nvme_hosts;
 pub mod ana;
 pub mod forge;

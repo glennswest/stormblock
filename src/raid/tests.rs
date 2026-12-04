@@ -506,6 +506,12 @@ async fn a_dirty_chunk_is_resynced_at_assembly() {
     let b = RaidArray::assemble(scan_of(&dyns).await).await.unwrap();
     assert_eq!(b.dirty_chunks(), 0);
     assert_eq!(mems[0].peek(bitmap::BITMAP_OFFSET, 1), vec![0], "the bitmap is cleared once resynced");
+    // The resync is a run of its own (#588): one chunk, done, the torn
+    // stripe found and put right.
+    let r = b.status().resync.expect("the resync after the cut is a run");
+    assert!(!r.running && r.repair && r.finished_at.is_some() && r.error.is_none());
+    assert_eq!((r.done_bytes, r.total_bytes), (r.total_bytes, r.total_bytes));
+    assert!(r.total_bytes > 0 && r.mismatches >= 1 && r.repaired == r.mismatches, "{r:?}");
     b.set_member_state(0, RaidMemberState::Failed);
     assert_eq!(read_all(&b).await, model, "parity was not repaired");
 }

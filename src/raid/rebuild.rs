@@ -21,7 +21,7 @@ fn eta(done: u64, total: u64, rate: u64, running: bool) -> Option<u64> {
 use serde::Serialize;
 
 /// A rebuild as the API shows it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 pub struct RebuildStatus {
     /// The slots being rebuilt.
     pub slots: Vec<usize>,
@@ -142,7 +142,7 @@ impl RebuildProgress {
 }
 
 /// A scrub as the API shows it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 pub struct ScrubStatus {
     pub done_bytes: u64,
     pub total_bytes: u64,

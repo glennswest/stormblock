@@ -40,6 +40,10 @@ pub async fn register(state: &Arc<AppState>, array: Arc<RaidArray>) {
         state.slab_registry.write().await.label_device(&array.id().path, domain);
     }
     array.start(Some(state.spares.clone()));
+    // Its last rebuild, scrub and resync kept across a restart (#588).
+    if let Some(dir) = state.data_dir.clone() {
+        crate::mgmt::recovery_runs::watch(dir, &array);
+    }
     let info = ArrayInfo {
         level: array.level(),
         member_count: array.member_count(),

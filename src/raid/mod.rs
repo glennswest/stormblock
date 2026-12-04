@@ -317,6 +317,11 @@ pub struct ArrayStatus {
     pub rebuild: Option<rebuild::RebuildStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scrub: Option<rebuild::ScrubStatus>,
+    /// The resync of the chunks a cut left half written, at assembly
+    /// (#588): `total_bytes` is the dirty chunks' span, `mismatches` the
+    /// units whose members disagreed and were put right.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resync: Option<rebuild::ScrubStatus>,
 }
 
 /// One member as the API shows it.
@@ -379,6 +384,8 @@ pub struct RaidArray {
     replacing: std::sync::Mutex<Option<usize>>,
     rebuild_progress: std::sync::Mutex<Option<Arc<RebuildProgress>>>,
     scrub_progress: std::sync::Mutex<Option<Arc<ScrubProgress>>>,
+    /// The resync after a cut, at assembly (#588).
+    resync_progress: std::sync::Mutex<Option<Arc<ScrubProgress>>>,
     rebuild_config: std::sync::Mutex<RebuildConfig>,
     stopped: AtomicBool,
     /// Handed to another engine (#296): nothing is written to a member from
@@ -557,6 +564,7 @@ impl RaidArray {
             replacing: std::sync::Mutex::new(None),
             rebuild_progress: std::sync::Mutex::new(None),
             scrub_progress: std::sync::Mutex::new(None),
+            resync_progress: std::sync::Mutex::new(None),
             rebuild_config: std::sync::Mutex::new(RebuildConfig::default()),
             stopped: AtomicBool::new(false),
             released: AtomicBool::new(false),
@@ -673,11 +681,27 @@ impl RaidArray {
                 "array {} ({}): {} chunk(s) were being written when it stopped — resyncing them",
                 array.id, newest.name, dirty.len()
             );
-            for c in &dirty {
+            // A run of its own with progress (#588), read from the
+            // array's status like a scrub's.
+            let span = |c: &u64| {
                 let start = c * array.bitmap.chunk;
-                let end = (start + array.bitmap.chunk).min(array.data_size());
-                array.resync_range(start, end, true, None).await?;
+                (start, (start + array.bitmap.chunk).min(array.data_size()))
+            };
+            let total: u64 = dirty.iter().map(|c| span(c).1.saturating_sub(span(c).0)).sum();
+            let p = ScrubProgress::new(total, true);
+            *array.resync_progress.lock().unwrap() = Some(p.clone());
+            for c in &dirty {
+                let (start, end) = span(c);
+                if let Err(e) = array.resync_range(start, end, true, false, Some(&p)).await {
+                    p.finish(Some(e.to_string()));
+                    return Err(e);
+                }
             }
+            p.finish(None);
+            tracing::info!(
+                "array {} ({}): resync after the cut done: {} unit(s) of {} chunk(s) put right",
+                array.id, newest.name, p.found(), dirty.len()
+            );
         }
         // A drive that went missing and is back (#256): only the chunks the
         // bitmap names were written while it was gone, so only those are
@@ -907,6 +931,7 @@ impl RaidArray {
             dirty_chunks: self.bitmap.dirty_count(),
             rebuild: self.rebuild_progress.lock().unwrap().as_ref().map(|p| p.status()),
             scrub: self.scrub_progress.lock().unwrap().as_ref().map(|p| p.status()),
+            resync: self.resync_progress.lock().unwrap().as_ref().map(|p| p.status()),
         }
     }
 
@@ -1597,7 +1622,9 @@ impl RaidArray {
     /// recomputed from the data, mirrors copied from the first member that
     /// holds the range. With `repair` false, only count. Returns the units
     /// that disagreed. Takes the locks itself.
-    async fn resync_range(&self, start: u64, end: u64, repair: bool, progress: Option<&ScrubProgress>) -> Result<u64, RaidError> {
+    /// `locate` is a scrub's (#390); a resync after a cut recomputes
+    /// parity from the data whether or not it reports progress.
+    async fn resync_range(&self, start: u64, end: u64, repair: bool, locate: bool, progress: Option<&ScrubProgress>) -> Result<u64, RaidError> {
         let lu = self.lock_unit();
         let mut found = 0u64;
         let mut key = start / lu;
@@ -1613,7 +1640,7 @@ impl RaidArray {
             // recomputes parity from the data (a write cut off between its
             // data and its parity is consistent either way, and the data may
             // already be acknowledged by a later flush).
-            let (differ, repaired) = self.resync_unit(key, moff, len, repair, progress.is_some()).await?;
+            let (differ, repaired) = self.resync_unit(key, moff, len, repair, locate).await?;
             if differ {
                 found += 1;
                 if let Some(p) = progress {
@@ -1786,7 +1813,7 @@ impl RaidArray {
                     break;
                 }
                 let end = (pos + batch).min(array.data_size());
-                if let Err(e) = array.resync_range(pos, end, config.repair, Some(&p)).await {
+                if let Err(e) = array.resync_range(pos, end, config.repair, true, Some(&p)).await {
                     err = Some(e.to_string());
                     break;
                 }
@@ -1800,6 +1827,16 @@ impl RaidArray {
             );
         });
         Ok(progress)
+    }
+
+    /// The resync after a cut this assembly ran, if one did (#588).
+    pub fn resync_progress(&self) -> Option<Arc<ScrubProgress>> {
+        self.resync_progress.lock().unwrap().clone()
+    }
+
+    /// Stopped (or released): nothing runs on it any more.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     pub fn scrub_progress(&self) -> Option<Arc<ScrubProgress>> {
