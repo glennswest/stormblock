@@ -571,6 +571,34 @@ async fn nvme_details(axum::extract::Path(name): axum::extract::Path<String>) ->
     }
 }
 
+/// `GET /api/v1/storage/enclosures/slots` (#612): every enclosure slot the
+/// kernel's `ses` driver lists, with its status, LEDs and the drive in it.
+async fn enclosure_slots() -> Response {
+    match tokio::task::spawn_blocking(crate::drive::ses::slots).await {
+        Ok(s) => Json(serde_json::json!({"slots": s})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LocateRequest {
+    on: bool,
+}
+
+/// `POST /api/v1/storage/enclosures/{id}/slots/{component}/locate {on}`
+/// (#612): the slot's locate LED, lit or put out.
+async fn enclosure_locate(
+    axum::extract::Path((id, component)): axum::extract::Path<(String, String)>,
+    Json(req): Json<LocateRequest>,
+) -> Response {
+    tracing::info!(enclosure = %id, slot = %component, on = req.on, "locate LED (#612)");
+    match tokio::task::spawn_blocking(move || crate::drive::ses::set_locate(&id, &component, req.on)).await {
+        Ok(Ok(s)) => Json(s).into_response(),
+        Ok(Err(e)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct HbaActionRequest {
     action: String,
@@ -969,6 +997,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/storage/hba", axum::routing::get(hba_rows))
         .route("/api/v1/storage/hba/{sas}/details", axum::routing::get(hba_details))
         .route("/api/v1/storage/nvme/{name}/details", axum::routing::get(nvme_details))
+        .route("/api/v1/storage/enclosures/slots", axum::routing::get(enclosure_slots))
+        .route("/api/v1/storage/enclosures/{id}/slots/{component}/locate", axum::routing::post(enclosure_locate))
         .route("/api/v1/storage/hba/{sas}/action", axum::routing::post(hba_action).with_state(state.clone()))
         .route("/api/v1/storage/hba/{sas}/format", axum::routing::post(hba_format).with_state(state.clone()))
         .route(

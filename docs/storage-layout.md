@@ -582,6 +582,13 @@ ready (#611)`). The API:
   the one in use, the PI type), the SMART / health log (warnings decoded,
   temperature, spare, wear, hours, media errors), the error log (newest
   first) and the self-test log. It changes nothing on the drive.
+- `GET /api/v1/storage/enclosures/slots` (#612): every slot the kernel's
+  `ses` driver lists (`/sys/class/enclosure`). Each has its enclosure's id,
+  the slot number, its type and status, the `locate`, `fault` and `active`
+  LEDs, and the block devices of the drive in it.
+  `POST /api/v1/storage/enclosures/{id}/slots/{component}/locate {"on": true}`
+  lights the slot's locate LED; `false` puts it out. The shelf's temperature,
+  fan, PSU and voltage elements are not in sysfs and are not read yet.
 - `POST /api/v1/storage/hba/{sas}/action` (admin token, #274): `spin_up`,
   `spin_down`, `self_test`, `self_test_extended`, or `format` with
   `block_size` (512 or 4096), `pi` (`none` or `type1`) and `confirm` = the

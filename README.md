@@ -735,7 +735,10 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
     caching; a SATA drive's ATA IDENTIFY and SMART table, #612), cached
     with `read_at` (`?fresh=1` reads again). `GET
     /api/v1/storage/nvme/{name}/details` is an NVMe drive's Identify,
-    health, error and self-test logs (#612). `POST
+    health, error and self-test logs (#612). `GET
+    /api/v1/storage/enclosures/slots` lists the enclosure slots and their
+    drives, and `POST …/enclosures/{id}/slots/{component}/locate` lights a
+    slot's locate LED (#612). `POST
     …/hba/{sas}/action` (admin) runs `spin_up`, `spin_down`, `self_test`,
     `self_test_extended` or `format` (`block_size`, `pi`, `confirm` = the SAS
     address); a format runs as a format job (below). `POST …/hba/{sas}/write-test` (admin, `confirm`, #627) runs the

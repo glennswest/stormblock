@@ -2011,6 +2011,7 @@ mod tests {
         assert_eq!(classify(&Method::POST, "/api/v1/storage/hba/0x5000cca26801b649/action", None), Class::Destructive);
         assert_eq!(classify(&Method::GET, "/api/v1/storage/hba/0x5000cca26801b649/details", None), Class::Ordinary);
         assert_eq!(classify(&Method::GET, "/api/v1/storage/nvme/nvme0n1/details", None), Class::Ordinary);
+        assert_eq!(classify(&Method::POST, "/api/v1/storage/enclosures/0x500a098012345678/slots/Slot%2001/locate", None), Class::Ordinary);
         assert_eq!(classify(&Method::POST, "/api/v1/storage/hba/0x5000cca26a819e69/write-test", None), Class::Destructive);
         assert_eq!(classify(&Method::GET, "/api/v1/storage/hba/0x5000cca26a819e69/write-test", None), Class::Ordinary);
         // #400: a ship sends a snapshot's bytes off the engine: the admin's.

@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #612 (enclosure): `GET /api/v1/storage/enclosures/slots` lists every slot the `ses` driver lists: status, LEDs, the drive in it. `POST /api/v1/storage/enclosures/{id}/slots/{component}/locate {on}` lights or puts out a slot's locate LED. Tests: `drive::ses::tests::*`.
 - **feat:** #612 (format state): a drive's details carry `format`: FORMAT UNIT's support and CDB usage mask (REPORT SUPPORTED OPERATION CODES), and the format status log 0x08. Test: `drive::scsi::tests::format_unit_support_and_the_format_status_log`.
 - **feat:** #612 (NVMe): `GET /api/v1/storage/nvme/{name}/details` reads an NVMe drive's admin queue, read only. It gives Identify Controller and Namespace (the LBA formats and PI type), the SMART / health log with its warnings decoded, the error log and the self-test log. Tests: `drive::nvme_admin::tests::*`.
 - **feat:** #660 (item 3): a Replication posts Events on its object: `Started`, `ItemFailed` for each failed volume, then `Synced` or `ItemsFailed` at the end (`Failed` when the pass cannot run). The ClusterRole grants `create` on events. Test: `mgmt::kube_publish::tests::a_replications_event_names_it_and_is_kept_short`.
