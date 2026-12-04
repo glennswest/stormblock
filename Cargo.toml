@@ -265,3 +265,11 @@ codegen-units = 1
 # for `mkfs-iso` points to the same source").
 [patch."https://github.com/glennswest/mkfs.iso.rs"]
 mkfs-iso = { git = "https://www.github.com/glennswest/mkfs.iso.rs", rev = "0ac298a53cd0e31eef88f733d97f869b0ef73416" }
+
+# mkfs-ext4 at our pin under fio-ext4 too (#703): fio.ext4.rs bbae2185 still
+# takes e009cf40 (v4.1.3's tag commit), ten commits behind c01d8ab3 (the mmp
+# lease fix). Two copies would not agree on the BlockDevice trait the two
+# crates share. Spelt www.github.com for the reason the mkfs-iso patch above
+# gives. Drop it once fio.ext4.rs pins c01d8ab3 or later.
+[patch."https://github.com/glennswest/mkfs.ext4.rs"]
+mkfs-ext4 = { git = "https://www.github.com/glennswest/mkfs.ext4.rs", rev = "c01d8ab3fba8bac449b53a27c7b9aaa9ba823e53" }
