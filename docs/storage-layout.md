@@ -582,6 +582,12 @@ ready (#611)`). The API:
   the one in use, the PI type), the SMART / health log (warnings decoded,
   temperature, spare, wear, hours, media errors), the error log (newest
   first) and the self-test log. It changes nothing on the drive.
+- `GET /api/v1/storage/nvme` and `GET /api/v1/storage/ata` (#612): the
+  drive rows outside the mpt card, from sysfs. NVMe gives each controller's
+  model, serial, firmware, transport, address, state and namespaces. ATA
+  gives each libata (AHCI) port's SCSI host, link speed and limit, and the
+  block devices behind it. smartpqi and aacraid cards need their own ioctls
+  and are not read.
 - `GET /api/v1/storage/enclosures/slots` (#612): every slot the kernel's
   `ses` driver lists (`/sys/class/enclosure`). Each has its enclosure's id,
   the slot number, its type and status, the `locate`, `fault` and `active`

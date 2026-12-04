@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #612 (rows): `GET /api/v1/storage/nvme` (every NVMe controller and its namespaces) and `GET /api/v1/storage/ata` (every libata port, its link speed and drive), from sysfs. Tests: `drive::rows::tests::*`.
 - **feat:** #612 (raw SCSI): `POST /api/v1/storage/hba/{sas}/scsi {cdb, alloc}` (admin) sends one raw SCSI command from an allowlist of commands that only read, and answers status, sense and data. Test: `drive::scsi::tests::a_raw_command_only_reads`.
 - **feat:** #612 (SANITIZE): `sanitize_block` and `sanitize_crypto` on `POST /api/v1/storage/hba/{sas}/action` start the drive's own SANITIZE (IMMED). Like a format, they need the SAS address as `confirm` and are refused on a drive in use. Test: `drive::scsi::tests::actions_parse`.
 - **feat:** #612 (enclosure): `GET /api/v1/storage/enclosures/slots` lists every slot the `ses` driver lists: status, LEDs, the drive in it. `POST /api/v1/storage/enclosures/{id}/slots/{component}/locate {on}` lights or puts out a slot's locate LED. Tests: `drive::ses::tests::*`.

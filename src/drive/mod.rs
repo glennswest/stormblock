@@ -19,6 +19,7 @@ pub mod mpt;
 pub mod nvme_admin;
 pub mod scsi;
 pub mod ses;
+pub mod rows;
 pub mod read_test;
 pub mod designation;
 pub mod handover;

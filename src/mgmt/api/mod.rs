@@ -600,6 +600,15 @@ async fn hba_scsi(axum::extract::Path(sas): axum::extract::Path<String>, Json(re
     }
 }
 
+/// `GET /api/v1/storage/nvme` and `GET /api/v1/storage/ata` (#612): the
+/// drive rows outside the mpt card, from sysfs.
+async fn nvme_rows() -> Response {
+    Json(serde_json::json!({"controllers": crate::drive::rows::nvme_rows()})).into_response()
+}
+async fn ata_rows() -> Response {
+    Json(serde_json::json!({"ports": crate::drive::rows::ata_rows()})).into_response()
+}
+
 /// `GET /api/v1/storage/enclosures/slots` (#612): every enclosure slot the
 /// kernel's `ses` driver lists, with its status, LEDs and the drive in it.
 async fn enclosure_slots() -> Response {
@@ -1027,6 +1036,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/storage/hba/{sas}/details", axum::routing::get(hba_details))
         .route("/api/v1/storage/nvme/{name}/details", axum::routing::get(nvme_details))
         .route("/api/v1/storage/enclosures/slots", axum::routing::get(enclosure_slots))
+        .route("/api/v1/storage/nvme", axum::routing::get(nvme_rows))
+        .route("/api/v1/storage/ata", axum::routing::get(ata_rows))
         .route("/api/v1/storage/hba/{sas}/scsi", axum::routing::post(hba_scsi))
         .route("/api/v1/storage/enclosures/{id}/slots/{component}/locate", axum::routing::post(enclosure_locate))
         .route("/api/v1/storage/hba/{sas}/action", axum::routing::post(hba_action).with_state(state.clone()))
