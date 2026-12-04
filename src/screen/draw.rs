@@ -365,28 +365,54 @@ pub fn render(c: &mut Canvas, rec: &Value, info: &Info) {
             }
             c.text(xf(260.0), yf(850.0), p(26.0), if nf > 0 { RED } else { GREY }, Align::Left, &c.fit(&line, p(26.0), p(1620.0)));
         }
-        // The health strip (stormipmi#111): values when the record has them.
+        // The health strip (#632, stormipmi#111): the record's `health.strip`,
+        // each temperature against its upper critical.
         let hv = rec.get("health").cloned().unwrap_or(Value::Null);
-        let read = |k: &str, unit: &str| -> String {
-            match hv.get(k) {
-                Some(Value::Number(n)) => format!("{n}{unit}"),
-                Some(Value::String(t)) => t.clone(),
-                _ => "—".into(),
+        let strip = hv.get("strip").cloned().unwrap_or(Value::Null);
+        let num = |v: Option<&Value>| v.and_then(Value::as_f64);
+        let temp = |k: &str| -> (String, bool) {
+            let t = strip.get(k);
+            match num(t.and_then(|t| t.get("celsius"))) {
+                Some(c) => {
+                    let hot = num(t.and_then(|t| t.get("upperCritical"))).is_some_and(|u| c >= u)
+                        || t.and_then(|t| t.get("status")).and_then(Value::as_str).is_some_and(|s| s != "ok");
+                    (format!("{c:.0}°C"), hot)
+                }
+                None => ("—".into(), false),
             }
         };
+        let fans = match (num(strip.get("fanMin")), num(strip.get("fanMax"))) {
+            (Some(a), Some(b)) if a != b => format!("{a:.0}–{b:.0}"),
+            (Some(a), _) => format!("{a:.0}"),
+            _ => "—".into(),
+        };
+        let watts = num(strip.get("watts")).map(|w| format!("{w:.0} W")).unwrap_or_else(|| "—".into());
+        let (inlet, inlet_hot) = temp("inlet");
+        let (exhaust, exhaust_hot) = temp("exhaust");
+        let (cpu, cpu_hot) = temp("cpu");
         let cells = [
-            ("INLET", read("inlet_c", "°C")),
-            ("EXHAUST", read("exhaust_c", "°C")),
-            ("FANS", read("fans", "")),
-            ("POWER", read("power_w", " W")),
+            ("INLET", inlet, inlet_hot),
+            ("EXHAUST", exhaust, exhaust_hot),
+            ("CPU", cpu, cpu_hot),
+            ("FANS RPM", fans, false),
+            ("POWER", watts, false),
         ];
-        for (i, (label, val)) in cells.iter().enumerate() {
+        for (i, (label, val, hot)) in cells.iter().enumerate() {
             let cx = 260.0 + i as f32 * 300.0;
             c.text(xf(cx), yf(904.0), p(24.0), GREY, Align::Left, label);
-            c.text(xf(cx), yf(966.0), p(58.0), if val == "—" { TRACK } else { PEACH }, Align::Left, val);
+            let col = if *hot { RED } else if val == "—" { TRACK } else { PEACH };
+            c.text(xf(cx), yf(966.0), p(58.0), col, Align::Left, val);
+        }
+        let alerts: Vec<String> =
+            strip.get("alerts").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_uppercase)).collect()).unwrap_or_default();
+        if let Some(a) = alerts.first() {
+            c.text(xf(1880.0), yf(904.0), p(24.0), RED, Align::Right, &c.fit(a, p(24.0), p(300.0)));
         }
         if hv.is_null() {
-            c.text(xf(1880.0), yf(966.0), p(24.0), GREY, Align::Right, "SENSORS NOT READ YET");
+            c.text(xf(1880.0), yf(966.0), p(24.0), GREY, Align::Right, "SENSORS NOT READ");
+        } else if strip.is_null() {
+            let why = hv.get("error").and_then(Value::as_str).unwrap_or("NO READING").to_uppercase();
+            c.text(xf(1880.0), yf(966.0), p(24.0), GREY, Align::Right, &c.fit(&why, p(24.0), p(300.0)));
         }
     }
 }
@@ -423,6 +449,28 @@ mod tests {
 
     /// #629: a diagnostic boot says so in the title and the header's block,
     /// the word fitting the block (the spec's 200 px bar, 10 px each side).
+    #[test]
+    fn the_health_strip_is_drawn_from_stormipmis_answer() {
+        let i = Info { install: true, node: "forge1".into(), now: 1000, ..Default::default() };
+        let base = json!({"state": "formatting", "drives": [], "layout": [], "health": null});
+        let mut none = Canvas::new(1920, 1080, 0);
+        render(&mut none, &base, &i);
+        let mut with = Canvas::new(1920, 1080, 0);
+        let mut r = base.clone();
+        r["health"] = json!({"source": "ipmi-inband", "readAt": "t", "error": null, "strip": {
+            "inlet": {"celsius": 47.0, "upperCritical": 47.0, "status": "ok"},
+            "exhaust": {"celsius": 38.0, "upperCritical": 75.0, "status": "ok"},
+            "cpu": {"celsius": 61.0, "upperCritical": 95.0, "status": "ok"},
+            "fanMin": 5040.0, "fanMax": 6480.0, "watts": 266.0,
+            "alerts": ["Inlet Temp at 47 C, at or past its upper critical 47 C"]}});
+        render(&mut with, &r, &i);
+        assert_ne!(none.px, with.px, "the readings are drawn");
+        let mut err = Canvas::new(1920, 1080, 0);
+        r["health"] = json!({"strip": null, "error": "no /dev/ipmi0: load ipmi_si"});
+        render(&mut err, &r, &i);
+        assert_ne!(none.px, err.px, "why there is no reading is said");
+    }
+
     #[test]
     fn a_diagnostic_boot_says_so() {
         assert!(stormblock_screen_spec::font::text_width("DIAGNOSTIC", 30.0) < 180.0);

@@ -574,6 +574,31 @@ pub async fn node_health() -> Value {
     v
 }
 
+/// [`node_health`] for a caller with no runtime (the screen, #618): a plain
+/// HTTP/1.0 GET over a socket, 1.5 s to connect and to answer.
+pub fn node_health_blocking() -> Value {
+    use std::io::{Read, Write};
+    let url = std::env::var("STORMBLOCK_NODE_HEALTH_URL").unwrap_or_else(|_| NODE_HEALTH.to_string());
+    let Some(rest) = url.strip_prefix("http://") else { return Value::Null };
+    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
+    let Some(addr) = std::net::ToSocketAddrs::to_socket_addrs(host).ok().and_then(|mut a| a.next()) else { return Value::Null };
+    let t = std::time::Duration::from_millis(1500);
+    let Ok(mut sock) = std::net::TcpStream::connect_timeout(&addr, t) else { return Value::Null };
+    let _ = sock.set_read_timeout(Some(t));
+    let _ = sock.set_write_timeout(Some(t));
+    if sock.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\n\r\n").as_bytes()).is_err() {
+        return Value::Null;
+    }
+    let mut buf = Vec::new();
+    let _ = sock.take(1 << 20).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else { return Value::Null };
+    if !head.lines().next().is_some_and(|l| l.split_whitespace().nth(1) == Some("200")) {
+        return Value::Null;
+    }
+    serde_json::from_str::<Value>(body).map(|a| health_of(&a)).unwrap_or(Value::Null)
+}
+
 /// The page, a client of the record (`/install` and `/` on the node).
 pub const PAGE: &str = include_str!("install_progress.html");
 
@@ -638,7 +663,34 @@ mod tests {
     async fn nothing_answering_is_no_health() {
         std::env::set_var("STORMBLOCK_NODE_HEALTH_URL", "http://127.0.0.1:1/api/v1/node/health");
         assert_eq!(node_health().await, Value::Null);
+        assert_eq!(node_health_blocking(), Value::Null);
         std::env::remove_var("STORMBLOCK_NODE_HEALTH_URL");
+    }
+
+    /// The screen's fetch reads a plain answer from a socket.
+    #[test]
+    fn the_screen_reads_the_strip_over_a_socket() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut req = [0u8; 512];
+            let n = c.read(&mut req).unwrap();
+            assert!(String::from_utf8_lossy(&req[..n]).starts_with("GET /api/v1/node/health HTTP/1.0"));
+            let body = r#"{"source":"ipmi-inband","readAt":"t","strip":{"inlet":{"celsius":24.0}},"error":null}"#;
+            write!(c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let h = with_health_url(&format!("http://127.0.0.1:{port}/api/v1/node/health"), node_health_blocking);
+        srv.join().unwrap();
+        assert_eq!(h["strip"]["inlet"]["celsius"], json!(24.0));
+    }
+
+    fn with_health_url<T>(url: &str, f: impl FnOnce() -> T) -> T {
+        std::env::set_var("STORMBLOCK_NODE_HEALTH_URL", url);
+        let v = f();
+        std::env::remove_var("STORMBLOCK_NODE_HEALTH_URL");
+        v
     }
 
     /// forge1 12.91: `lay` and `raid-create` were drive rows.

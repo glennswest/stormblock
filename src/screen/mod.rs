@@ -207,6 +207,9 @@ pub fn run(o: &Opts) -> anyhow::Result<()> {
     // boot the engine puts the last install's record back (#616), and those
     // are not this boot's.
     let mut before: Vec<serde_json::Value> = Vec::new();
+    // stormipmi's strip on this node (#632), asked every 10 s.
+    let mut health = serde_json::Value::Null;
+    let mut health_at: Option<std::time::Instant> = None;
     while !STOP.load(Ordering::SeqCst) {
         // Follow /init's switch_root (#638).
         if matches!(root, Root::Initramfs) && FOLLOW.load(Ordering::SeqCst) {
@@ -291,6 +294,11 @@ pub fn run(o: &Opts) -> anyhow::Result<()> {
             }
             inf.now = crate::install_progress::now();
             let mut rec = crate::install_progress::record(&o.run, inf.now);
+            if health_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10)) {
+                health = crate::install_progress::node_health_blocking();
+                health_at = Some(std::time::Instant::now());
+            }
+            rec["health"] = health.clone();
             if matches!(root, Root::Node(_)) {
                 let b = boot::read_file(Path::new(boot::EVENTS));
                 let mine = if inf.install {
