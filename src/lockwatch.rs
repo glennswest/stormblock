@@ -229,8 +229,20 @@ impl LockState {
 
     fn wait(self: &Arc<Self>, write: bool, at: &'static Location<'static>) -> WaitMark {
         let e = Entry { id: NEXT.fetch_add(1, Ordering::Relaxed), who: current_name(), since: Instant::now(), write, task: tokio::task::try_id(), at };
-        self.waiters.lock().unwrap_or_else(|p| p.into_inner()).push(e.clone());
-        WaitMark { state: self.clone(), entry: e }
+        // Who it is behind (#793): the holders as it starts to wait, else
+        // the waiters queued ahead of it (a writer a read lines up behind).
+        let behind = {
+            let h = self.holders.lock().unwrap_or_else(|p| p.into_inner());
+            if h.is_empty() {
+                None
+            } else {
+                Some(h.clone())
+            }
+        };
+        let mut w = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
+        let behind = behind.unwrap_or_else(|| w.clone());
+        w.push(e.clone());
+        WaitMark { state: self.clone(), entry: e, behind }
     }
 
     /// Whether the current task already holds this lock (#752): asking for
@@ -306,6 +318,8 @@ fn mode(write: bool, rw: bool) -> &'static str {
 struct WaitMark {
     state: Arc<LockState>,
     entry: Entry,
+    /// The holders (or the waiters ahead) when the wait began.
+    behind: Vec<Entry>,
 }
 
 impl WaitMark {
@@ -314,15 +328,32 @@ impl WaitMark {
         add_wait(waited);
         if waited >= HOLD_LOG {
             tracing::info!(
-                "lock: {} waited {:.1}s for the {}{} at {}",
+                "lock: {} waited {:.1}s for the {}{} at {}{}",
                 self.entry.who,
                 waited.as_secs_f64(),
                 self.state.name,
                 mode(self.entry.write, rw),
-                site(self.entry.at)
+                site(self.entry.at),
+                behind_said(&self.behind, rw)
             );
         }
     }
+}
+
+/// `; behind X at file:line (write)` for a wait's
+/// line (#793): who held the lock, or queued for it, as the wait began; at
+/// most three named.
+fn behind_said(behind: &[Entry], rw: bool) -> String {
+    if behind.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = behind
+        .iter()
+        .take(3)
+        .map(|e| format!("{} at {}{}", e.who, site(e.at), mode(e.write, rw)))
+        .collect();
+    let more = behind.len().saturating_sub(3);
+    format!("; behind {}{}", named.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
 }
 
 impl Drop for WaitMark {
@@ -735,6 +766,21 @@ pub fn line(v: &LockView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #793: a long wait names who it was behind, three at most.
+    #[test]
+    fn a_wait_names_the_holders_it_was_behind() {
+        let at = Location::caller();
+        let e = |n: u64, who: &str, write: bool| Entry { id: n, who: Arc::from(who), since: Instant::now(), write, task: None, at };
+        assert_eq!(behind_said(&[], true), "");
+        let line = behind_said(&[e(1, "POST /api/v1/volumes/{id}/fsck (req 7)", true)], true);
+        assert!(line.starts_with("; behind POST /api/v1/volumes/{id}/fsck (req 7) at src/lockwatch.rs:"), "{line}");
+        assert!(line.ends_with(" (write)"), "{line}");
+        let four: Vec<Entry> = (1..=4).map(|n| e(n, "task", false)).collect();
+        let line = behind_said(&four, false);
+        assert!(line.ends_with(" and 1 more"), "{line}");
+        assert!(!line.contains("(read)"), "a mutex says no mode: {line}");
+    }
 
     // Each test its own lock type: `snapshot()` is every lock in the
     // process, and other tests' real volume managers are in it too (#585).

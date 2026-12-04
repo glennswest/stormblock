@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #793: a copy-on-write, relocate, trim or parity release no longer writes or discards a freed slot while holding the slab registry's write lock.
+  - pvetest3's log named the holder: `the slab registry (write) was held 2.6s … at src/volume/thin.rs:2103`, the copy-on-write's `dec_ref`. Dozens of I/O tasks, fsck, `GET /api/v1/slabs`, health and the serve reconciler waited behind it.
+  - The share now drops in memory under the lock (`dec_ref_batch_deferred`, #761's path for deletes), and the table write and DISCARD run after it is released (`ThinVolumeHandle::release_held` / `finish_frees`). Every single-slot release in `volume/thin.rs` goes this way.
+  - A lock wait of 1 s or more now names who it was behind: `lock: GET … waited 2.6s for the slab registry (read) at …; behind task 134029 at src/volume/thin.rs:2128 (write)`.
 - **fix:** #730: a single retry-corrected error (`*_corrected_delayed`) no longer makes a drive `degraded`. That is the drive recovering its data.
   - It is said with the level kept: `ok: read_corrected_delayed 1.0/min (corrected by retry, in 1 of 3 samples an hour)`.
   - Retry-corrected errors in 3 samples within an hour do make the drive `degraded`.

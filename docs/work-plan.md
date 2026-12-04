@@ -324,12 +324,14 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
   - The contract is posted on stormbootx#260. Booting it (El Torito, several BlockIO handles) is stormbootx's work.
 - Check at 2f90d180: clippy `unnecessary_cast` in #682's test, fixed in ada640dd. Check at ada640dd running.
 
+- **#793:** freed slots written after the registry is let go; long lock waits name who they were behind.
+  - Proof needed: pvetest3 running the same fsck/clone workload has no registry write hold over 1 s at thin.rs.
 - **#734:** Slab objects on the apiserver.
   - Proof: `sc get slabs` on a node once stormcos has re-copied `deploy/crds.yaml`.
 - **#728:** the RaidBench scratch controller.
   - Proof needed: a pvetest RaidBench `{set: node-data, mode: write, destroyData: true}` reaches `Succeeded` with no volume left behind. That needs stormcos's RBAC.
 
-Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749, #688, #787, #767, pins, #739, #728, #734, #730). The test round waits on pvetest1/3 (stormcentral#2066).
+Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682, #725, #698, #683, #749, #688, #787, #767, pins, #739, #728, #734, #730, #793). The test round waits on pvetest1/3 (stormcentral#2066).
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 

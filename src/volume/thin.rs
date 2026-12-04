@@ -2031,24 +2031,11 @@ impl ThinVolumeHandle {
         // Let go of the original. Shared, it stays for the other holder;
         // exclusive, this was the last reference and the slot is freed.
         self.prefetch(loc.legs()).await;
-        let mut synced = Vec::new();
-        {
+        let (synced, fins) = {
             let mut reg = self.registry.write().await;
-            for leg in loc.legs() {
-                if let Some(slab) = reg.get_mut(&leg.slab_id) {
-                    match slab.dec_ref(leg.slot_idx).await {
-                        Ok(_) => synced.push((
-                            leg,
-                            slab.shares(leg.slot_idx).await, slab.owner(leg.slot_idx).await,
-                        )),
-                        Err(e) => tracing::warn!(
-                            volume = %self.id, slot = leg.slot_idx,
-                            "relocate could not release the old extent: {e}"
-                        ),
-                    }
-                }
-            }
-        }
+            self.release_held(&mut reg, loc.legs(), "relocate").await
+        };
+        self.finish_frees(fins).await;
         self.sync_refs(&synced).await;
 
         Ok(if shared { Relocated::Copied } else { Relocated::Moved })
@@ -2123,25 +2110,15 @@ impl ThinVolumeHandle {
 
         // Dec ref on old slot(s)
         self.prefetch(old_loc.legs()).await;
-        let mut synced = Vec::new();
-        {
+        let (synced, fins) = {
             let mut reg = self.registry.write().await;
             // The new slots are mapped now, so they no longer need protecting.
             for l in &good {
                 reg.commit(l.slab_id, l.slot_idx);
             }
-            for leg in old_loc.legs() {
-                if let Some(slab) = reg.get_mut(&leg.slab_id) {
-                    match slab.dec_ref(leg.slot_idx).await {
-                        Ok(_) => synced.push((leg, slab.shares(leg.slot_idx).await, slab.owner(leg.slot_idx).await)),
-                        Err(e) => tracing::warn!(
-                            volume = %self.id, slot = leg.slot_idx,
-                            "copy-on-write could not release the shared extent: {e}"
-                        ),
-                    }
-                }
-            }
-        }
+            self.release_held(&mut reg, old_loc.legs(), "copy-on-write").await
+        };
+        self.finish_frees(fins).await;
         self.sync_refs(&synced).await;
 
         Ok(())
@@ -2166,6 +2143,54 @@ impl ThinVolumeHandle {
         };
         for (t, idx) in tables {
             t.prefetch(idx).await;
+        }
+    }
+
+    /// Let each of `legs` go by one share with the registry held, writing
+    /// and discarding nothing (#793): the counts and states change in
+    /// memory, and what the device must be told comes back as finishers for
+    /// [`finish_frees`](Self::finish_frees) once the registry is let go.
+    /// pvetest3 (2026-12-04): a copy-on-write's last share freed its slot
+    /// with a table write and a DISCARD under the registry's write lock, and
+    /// every volume's I/O, fsck, list and health waited on it 2.6 s. The
+    /// shares and owners after are returned for [`sync_refs`](Self::sync_refs).
+    async fn release_held(
+        &self,
+        reg: &mut SlabRegistry,
+        legs: impl IntoIterator<Item = Leg>,
+        what: &str,
+    ) -> (Vec<(Leg, u32, Option<(VolumeId, u64)>)>, Vec<crate::drive::slab::FreeFinisher>) {
+        let mut synced = Vec::new();
+        let mut fins = Vec::new();
+        for leg in legs {
+            let Some(slab) = reg.get_mut(&leg.slab_id) else { continue };
+            match slab.dec_ref_batch_deferred(&[leg.slot_idx], None).await {
+                Ok((out, fin)) => {
+                    if !fin.is_empty() {
+                        fins.push(fin);
+                    }
+                    if out.rejected.is_empty() {
+                        synced.push((leg, slab.shares(leg.slot_idx).await, slab.owner(leg.slot_idx).await));
+                    } else {
+                        tracing::warn!(volume = %self.id, slot = leg.slot_idx, "{what} could not release the extent: {:?}", out.rejected);
+                    }
+                }
+                Err(e) => tracing::warn!(volume = %self.id, slot = leg.slot_idx, "{what} could not release the extent: {e}"),
+            }
+        }
+        (synced, fins)
+    }
+
+    /// What [`release_held`](Self::release_held) left for the device, with
+    /// no lock held: the freed entries written, the slots discarded and
+    /// made reusable. A failed write keeps them out of every free map until
+    /// the next start recounts.
+    async fn finish_frees(&self, fins: Vec<crate::drive::slab::FreeFinisher>) {
+        for fin in fins {
+            let slab = fin.slab();
+            if let Err(e) = fin.finish().await {
+                tracing::warn!(volume = %self.id, slab = %slab, "freed slots not written: {e}; they are reused after the next start's recount");
+            }
         }
     }
 
@@ -2201,19 +2226,13 @@ impl ThinVolumeHandle {
             gem.remove(self.id, vext_idx);
         }
         self.prefetch(loc.legs()).await;
-        let mut reg = self.registry.write().await;
-        for leg in loc.legs() {
-            if let Some(slab) = reg.get_mut(&leg.slab_id) {
-                if let Err(e) = slab.dec_ref(leg.slot_idx).await {
-                    // The mapping is already gone, so a failure here
-                    // strands the slot with no owner. Say so.
-                    tracing::warn!(
-                        volume = %self.id, slot = leg.slot_idx, extent = vext_idx,
-                        "discard could not release extent: {e}"
-                    );
-                }
-            }
-        }
+        // The mapping is already gone, so a failure here strands the slot
+        // with no owner: release_held says so.
+        let (_, fins) = {
+            let mut reg = self.registry.write().await;
+            self.release_held(&mut reg, loc.legs(), "discard").await
+        };
+        self.finish_frees(fins).await;
         Ok(())
     }
 
@@ -2352,23 +2371,17 @@ impl ThinVolumeHandle {
             g.generation = generation;
             gem.insert_parity(self.id, stripe, g);
         }
-        let mut synced = Vec::new();
-        {
+        let (synced, fins) = {
             let mut reg = self.registry.write().await;
             for l in &legs {
                 reg.commit(l.slab_id, l.slot_idx);
             }
-            if let Some(old) = old {
-                for leg in &old.legs {
-                    if let Some(slab) = reg.get_mut(&leg.slab_id) {
-                        match slab.dec_ref(leg.slot_idx).await {
-                            Ok(_) => synced.push((*leg, slab.shares(leg.slot_idx).await, slab.owner(leg.slot_idx).await)),
-                            Err(e) => tracing::warn!(volume = %self.id, slot = leg.slot_idx, "could not release shared parity: {e}"),
-                        }
-                    }
-                }
+            match old {
+                Some(old) => self.release_held(&mut reg, old.legs.iter().copied(), "shared parity").await,
+                None => (Vec::new(), Vec::new()),
             }
-        }
+        };
+        self.finish_frees(fins).await;
         self.sync_refs(&synced).await;
         Ok(())
     }
@@ -2554,19 +2567,12 @@ impl ThinVolumeHandle {
             gem.insert(self.id, vext, loc.clone());
         }
         self.prefetch(old.legs()).await;
-        let mut synced = Vec::new();
-        {
+        let (synced, fins) = {
             let mut reg = self.registry.write().await;
             reg.commit(leg.slab_id, leg.slot_idx);
-            for l in old.legs() {
-                if let Some(slab) = reg.get_mut(&l.slab_id) {
-                    match slab.dec_ref(l.slot_idx).await {
-                        Ok(_) => synced.push((l, slab.shares(l.slot_idx).await, slab.owner(l.slot_idx).await)),
-                        Err(e) => tracing::warn!(volume = %self.id, slot = l.slot_idx, "could not release replaced member: {e}"),
-                    }
-                }
-            }
-        }
+            self.release_held(&mut reg, old.legs(), "replaced member").await
+        };
+        self.finish_frees(fins).await;
         self.sync_refs(&synced).await;
         Ok(loc)
     }
@@ -2594,16 +2600,11 @@ impl ThinVolumeHandle {
             gem.remove(self.id, vext);
         }
         self.prefetch(loc.legs()).await;
-        {
+        let (_, fins) = {
             let mut reg = self.registry.write().await;
-            for leg in loc.legs() {
-                if let Some(slab) = reg.get_mut(&leg.slab_id) {
-                    if let Err(e) = slab.dec_ref(leg.slot_idx).await {
-                        tracing::warn!(volume = %self.id, slot = leg.slot_idx, extent = vext, "discard could not release extent: {e}");
-                    }
-                }
-            }
-        }
+            self.release_held(&mut reg, loc.legs(), "discard").await
+        };
+        self.finish_frees(fins).await;
 
         let any_left = {
             let gem = self.gem.read().await;
@@ -2616,14 +2617,11 @@ impl ThinVolumeHandle {
                     let mut gem = self.gem.write().await;
                     gem.remove_parity(self.id, stripe);
                 }
-                let mut reg = self.registry.write().await;
-                for leg in &g.legs {
-                    if let Some(slab) = reg.get_mut(&leg.slab_id) {
-                        if let Err(e) = slab.dec_ref(leg.slot_idx).await {
-                            tracing::warn!(volume = %self.id, slot = leg.slot_idx, "could not release parity of an empty stripe: {e}");
-                        }
-                    }
-                }
+                let (_, fins) = {
+                    let mut reg = self.registry.write().await;
+                    self.release_held(&mut reg, g.legs.iter().copied(), "an empty stripe's parity").await
+                };
+                self.finish_frees(fins).await;
                 Ok(())
             }
             Some(g) if g.ref_count == 1 => self.update_parity(&g, member_idx, 0, &old).await,
