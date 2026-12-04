@@ -1482,6 +1482,12 @@ Every 15 s (`mgmt::kube_publish`):
   label is made nowhere, and is said once. Who may ask is the apiserver's
   RBAC: `create` and `get` on `goldens`. `kubectl get goldens` (`gold`)
   lists them. `mgmt::kube_goldens`.
+- **RaidBench** (#728, stormraid's CRD, `v1alpha1`).
+  - Which benches: a bench of this node's set (its `spec.node`, else the RaidSet's) with `set`, `mode: write` and `destroyData: true`, not yet run (`Pending` or no status), and no `scratchDevice`.
+  - What it gets: a 2 GiB scratch volume, `raidbench-<bench>`, with every extent on the slab the set backs (the RaidSet's `status.device`). It's exposed over ublk, and its path is merge-patched into `spec.scratchDevice`, which stormraid then writes.
+  - When it goes: when the bench is `Succeeded`, `Failed` or `Refused`, or gone. Scratch volumes are found by name, so a restart leaves none behind.
+  - No stormraid CRDs on the cluster: nothing is done.
+  - RBAC is stormcos's: `get/list/watch` on raidbenches and raidsets, `patch` on raidbenches. `mgmt::kube_raidbench`.
 - **Volume.** One object a volume, named by its uuid and labelled
   `storm.io/node` with this node, as the engine's own port renders it. A
   missing one is created; labels, spec and `status` are merge-patched where

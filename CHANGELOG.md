@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #728 (stormraid#81): scratch volumes for stormraid's write benches.
+  - A `RaidBench` of this node's set (`mode: write`, `destroyData: true`, not run, no `scratchDevice`) gets `raidbench-<bench>`: 2 GiB, pinned to the set's slab, exposed over ublk. Its path is patched into `spec.scratchDevice`.
+  - The volume is deleted once the bench ends (`Succeeded`, `Failed`, `Refused`) or is gone. Volumes are found by name, so a restart orphans none.
+  - `mgmt::kube_raidbench`, run in the apiserver pass. Tests: `mgmt::kube_raidbench::tests`.
 - **feat:** #739 (stormbootx#260, vmcloud-image-operator#68): a boot claim can name a media golden as its image, by synonym key or volume id.
   - The host's own subsystem gets, in order:
     - a read-only clone of the medium;

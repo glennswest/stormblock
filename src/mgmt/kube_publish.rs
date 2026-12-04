@@ -94,6 +94,10 @@ pub struct Publisher {
     goldens: crate::mgmt::kube_goldens::Goldens,
     /// The Golden pass's last error, said when it changes (#743).
     golden_error: Option<String>,
+    /// stormraid's write benches' scratch volumes (#728), and that pass's
+    /// last error.
+    raidbenches: crate::mgmt::kube_raidbench::Benches,
+    raidbench_error: Option<String>,
 }
 
 impl Publisher {
@@ -333,6 +337,20 @@ pub async fn pass(state: &Arc<AppState>, p: &mut Publisher) -> Result<Summary, S
             if p.golden_error.as_deref() != Some(e.as_str()) {
                 tracing::warn!("kubernetes: reading Golden objects: {e} (#743)");
                 p.golden_error = Some(e);
+            }
+        }
+    }
+    // stormraid's write benches (#728): scratch volumes made and deleted.
+    match crate::mgmt::kube_raidbench::pass(state, &mut p.raidbenches, &mut s).await {
+        Ok(()) => {
+            if p.raidbench_error.take().is_some() {
+                tracing::info!("kubernetes: RaidBench objects are read again (#728)");
+            }
+        }
+        Err(e) => {
+            if p.raidbench_error.as_deref() != Some(e.as_str()) {
+                tracing::warn!("kubernetes: RaidBench scratch volumes: {e} (#728)");
+                p.raidbench_error = Some(e);
             }
         }
     }
