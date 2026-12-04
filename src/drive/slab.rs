@@ -855,26 +855,56 @@ impl SlabSyncHandle {
         F: std::future::Future<Output = DriveResult<bool>>,
     {
         use std::sync::atomic::Ordering::SeqCst;
+        let asked = std::time::Instant::now();
         let ticket = self.syncs.asked.fetch_add(1, SeqCst) + 1;
         let _running = self.syncs.running.lock().await;
         if self.syncs.done.load(SeqCst) >= ticket {
             return Ok(());
         }
+        let waited = asked.elapsed();
         let covers = self.syncs.asked.load(SeqCst);
         // Free entries written before this flush are durable after it.
         let freeing = std::mem::take(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()).freeing);
+        let t = std::time::Instant::now();
         if let Err(e) = self.device.flush().await {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).freeing.extend(freeing);
             return Err(e);
         }
+        let data = t.elapsed();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).released.extend(freeing);
-        if publish().await? {
+        let t = std::time::Instant::now();
+        let wrote = publish().await?;
+        let entries = t.elapsed();
+        let t = std::time::Instant::now();
+        if wrote {
             self.device.flush().await?;
         }
+        let after = t.elapsed();
         self.syncs.done.fetch_max(covers, SeqCst);
+        // Where a slow sync's time went (#582: an ext4 unmount on an SMR X9
+        // took 5-22 s in its flush): queued behind the slab's last sync, the
+        // device's cache flush before the entries, writing them, the flush
+        // after them. Said past 2 s, on the console an install shows.
+        let total = asked.elapsed();
+        if total >= SLOW_SYNC {
+            tracing::warn!(
+                "slab sync on {} took {:.1} s: {:.1} s waiting for the slab's previous sync, {:.1} s flushing the data, \
+                 {:.1} s writing slot entries, {:.1} s flushing them; {} caller(s) covered (#582)",
+                self.device.id().path,
+                total.as_secs_f64(),
+                waited.as_secs_f64(),
+                data.as_secs_f64(),
+                entries.as_secs_f64(),
+                after.as_secs_f64(),
+                covers + 1 - ticket
+            );
+        }
         Ok(())
     }
 }
+
+/// A slab sync this long says where its time went (#582).
+const SLOW_SYNC: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Frees slots the eraser overwrote (#286), with no slab or registry lock
 /// held (#521).
