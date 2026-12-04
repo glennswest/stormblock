@@ -669,9 +669,10 @@ pub fn start(_state: Arc<AppState>) {
                     if said_stuck.insert(id) {
                         let blocked = blocked_threads(8);
                         tracing::error!(
-                            "lock: STUCK: {l}: a write hold past {}s, everything behind it waits (#752); threads in D: {}",
+                            "lock: STUCK: {l}: a write hold past {}s, everything behind it waits (#752); threads in D: {}; drive I/O unanswered 30s or more: {}",
                             crate::lockwatch::WRITE_STUCK.as_secs(),
-                            if blocked.is_empty() { " none (the holder waits on no syscall: an await that is never woken)".to_string() } else { blocked }
+                            if blocked.is_empty() { " none (no syscall in D: an await never woken, or an io_uring request never completed)".to_string() } else { blocked },
+                            crate::drive::direct::waiting_line(Duration::from_secs(30))
                         );
                     }
                 }
@@ -703,9 +704,10 @@ pub fn start(_state: Arc<AppState>) {
                 // kernel has blocked, and health says degraded.
                 if hung > 0 {
                     tracing::error!(
-                        "ublk: HUNG: {hung} request(s) unanswered for {}s or more; health is degraded (#764). {line}; threads in D: {}",
+                        "ublk: HUNG: {hung} request(s) unanswered for {}s or more; health is degraded (#764). {line}; threads in D: {}; drive I/O unanswered 30s or more: {}",
                         crate::mgmt::api::UBLK_HUNG_AFTER.as_secs(),
-                        { let b = blocked_threads(8); if b.is_empty() { " none".to_string() } else { b } }
+                        { let b = blocked_threads(8); if b.is_empty() { " none".to_string() } else { b } },
+                        crate::drive::direct::waiting_line(Duration::from_secs(30))
                     );
                 } else {
                     tracing::warn!("{line}");

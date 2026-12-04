@@ -288,6 +288,36 @@ Plan (the issue's asks):
 cause of the 90 min hold, from the next `lock: STUCK:` line (its site and
 the D-state stacks).
 
+**The cause (2026-12-03).** The next STUCK line came on #764's 13:31Z (pvetest3
+14.12, 2026-11-30): `the slab registry: held 60.1s by task 3477061 (write) at
+src/volume/thin.rs:2068`, no thread in D. At that build, line 2068 is the
+copy-on-write's `registry.write()`. Under it are `dec_ref`, `shares` and `owner`:
+slot table reads through `page_io`, and on a last share `free`'s table write
+and discard. All of it is drive I/O on `direct.rs`'s ring. A request waiting
+on io_uring is no thread in D, so "none in D" did not rule out the drive.
+
+`direct::ring_thread` had a lost wake:
+- the eventfd read's re-arm was `let _ = push(..)`, ignored when the SQ was full;
+- requests in flight were unbounded against the CQ (256 SQ, 512 CQ): an
+  overflow, and a partial submit after it, leaves the SQ full at the re-arm.
+
+Unarmed, the thread sleeps in `io_uring_enter` once its requests in flight
+finish. Every later I/O to that drive waits for ever, with no thread in D.
+That is both occurrences: one queue's writes stop first, then whatever holds
+a lock across a table I/O.
+
+Fix:
+1. The wake is armed first each pass (a failed push flushes the SQ and tries
+   again, said at ERROR).
+2. In flight ≤ CQ − 1.
+3. `submit_with_args(1, 1 s)`: a lost wake costs a second.
+4. The ublk queue rings (same pattern, already logged): a failed re-arm is
+   retried each wait, and a timed-out wait takes the list's answers.
+5. `direct::waiting`: each drive's unanswered requests, counted on the
+   callers' side, named on `lock: STUCK` and `ublk: HUNG`.
+
+Check: check.sh, and a test round.
+
 ## #757 — boot-helper rows demanded into the node registry every 10 s (2026-11-26, P1) — NOT IN THIS REPO
 
 Asked: the engine reconciles only the row kinds it runs. Read at 5f0c3c11:

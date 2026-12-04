@@ -2490,19 +2490,31 @@ fn queue_worker(
     let mut lost_here = false;
     // Requests on their way to the drive in place (#505), by tag.
     let mut in_place: Vec<Option<InPlaceIo>> = (0..queue_depth).map(|_| None).collect();
+    // Whether the completion eventfd's read is on the ring (#752): a re-arm
+    // the SQ had no room for is tried again each time round, and answers
+    // waiting in the list are taken on a timed-out wait too, so a lost wake
+    // delays a commit by the wait, never for ever.
+    let mut wake_armed = true;
     while running.load(Ordering::Relaxed) {
         if lost_here {
             break;
         }
+        if !wake_armed {
+            wake_armed = arm_wake(&mut ring, completions.efd.as_raw_fd(), wake_buf);
+        }
+        let mut timed_out = false;
         match ring.submitter().submit_with_args(1, &wait_args) {
             Ok(_) => {}
             // The wait expired with nothing to do: go round, which is where
-            // `running` is looked at.
+            // `running` is looked at, unless answers wait to be committed.
             Err(ref e) if e.raw_os_error() == Some(libc::ETIME) => {
                 if !running.load(Ordering::Relaxed) {
                     break;
                 }
-                continue;
+                if completions.list.lock().unwrap().is_empty() {
+                    continue;
+                }
+                timed_out = true;
             }
             Err(ref e) if e.raw_os_error() == Some(libc::EINTR) => continue,
             Err(e) => {
@@ -2532,8 +2544,9 @@ fn queue_worker(
                     tracing::warn!("ublk queue {}: completion eventfd read: {}", queue_id, res);
                 }
                 done_now.extend(std::mem::take(&mut *completions.list.lock().unwrap()));
-                if !arm_wake(&mut ring, completions.efd.as_raw_fd(), wake_buf) {
-                    tracing::error!("ublk queue {}: SQ full re-arming the eventfd", queue_id);
+                wake_armed = arm_wake(&mut ring, completions.efd.as_raw_fd(), wake_buf);
+                if !wake_armed {
+                    tracing::error!("ublk queue {}: SQ full re-arming the eventfd; tried again each wait (#752)", queue_id);
                 }
                 continue;
             }
@@ -2680,6 +2693,12 @@ fn queue_worker(
                 track.end(tag);
                 completions.post(Done { tag, result, buf: Some(buf) });
             });
+        }
+
+        // A wait that timed out with answers in the list: their wake was
+        // lost (#752). Take them here; the wake, when it comes, finds none.
+        if timed_out {
+            done_now.extend(std::mem::take(&mut *completions.list.lock().unwrap()));
         }
 
         // Answer what finished: one COMMIT_IO_CMDS for all of it (#505), or a

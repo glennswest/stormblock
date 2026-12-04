@@ -62,7 +62,10 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
 - **Drives** are raw block devices opened `O_DIRECT` — an io_uring on a thread
   of its own, or `pread`/`pwrite` on the blocking pool where io_uring is
   unavailable (RouterOS) — plus `nvme-tcp://` and `iscsi://` initiators, and
-  files (tests and development only). Like the `O_DIRECT` device, the
+  files (tests and development only). The ring's thread keeps its eventfd
+  read armed before any request takes a slot, keeps the requests in flight
+  under its completion queue's size, and never waits more than 1 s, so a lost
+  wake costs a second, never the drive (#752). Like the `O_DIRECT` device, the
   `nvme-tcp://` initiator takes I/O that is not whole blocks: it reads the
   covering blocks, and read-modify-writes them under one hold of its
   connection (#301). Every NVMe/TCP command and connect is bounded
@@ -887,9 +890,12 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   holders among them). Every holder and waiter also says **where it took the
   lock**, `file:line` (#752): a holder in no named activity is `task N` and
   was nothing more (pvetest3: `held 5384.1s by task 528007 (write)`). A write
-  hold past 60 s is said once at ERROR, `lock: STUCK: …`, with that line and
+  hold past 60 s is said once at ERROR, `lock: STUCK: …`, with that line,
   the kernel stacks of the engine's threads in uninterruptible sleep (at most
-  8). It is not released: its holder is mid-change of a slot table and the
+  8), and each drive with an I/O unanswered for 30 s or more (`drive I/O
+  unanswered 30s or more: /dev/sdb 3 unanswered, oldest 61s`), which a
+  request waiting on io_uring is, though no thread is in D (#752). `ublk:
+  HUNG` carries the same drive list. It is not released: its holder is mid-change of a slot table and the
   extent map. **Lock order (#571):** the `/v1` state and the ublk
   exports are taken before the volume manager, never under it; a task that
   does otherwise is said (`lock: the volume manager is held by … across taking

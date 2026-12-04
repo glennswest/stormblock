@@ -5,6 +5,12 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-03
+- **fix:** #752 (and #764's spread): a drive's io_uring thread could stop seeing new requests for ever.
+  - A new request wakes the thread through an eventfd read on the ring. Its re-arm was a push whose failure was ignored, and nothing kept the requests in flight under the completion queue's size. Unarmed, the thread slept in `io_uring_enter` once its requests in flight had finished: state S, no thread in D. Every later I/O to the drive waited for ever, and whatever held a lock across a slot table read or write held it with them. pvetest3's slab registry was held 90 min (2026-11-26), and again for #764's copy-on-write at thin.rs:2068 (2026-11-30), with no thread in D both times.
+  - Now the wake is re-armed before any request takes a slot (and a failed push is said), requests in flight stay under the completion queue's size, and the wait ends after 1 s at most.
+  - The ublk queue rings try a failed re-arm again each wait, and take the answers waiting in their list when a wait times out, so a lost wake there delays a commit by 100 ms instead of for ever.
+  - `lock: STUCK` and `ublk: HUNG` name each drive with an I/O unanswered for 30 s or more, counted on the callers' side so a sleeping ring is seen.
+  - Tests: `drive::direct::tests::many_more_requests_than_the_ring_holds_are_all_served` (300 requests on a ring of 4), `…::a_request_with_its_wake_lost_is_served_within_the_backstop`, `…::an_unanswered_request_is_named_by_its_drive`.
 - **docs:** #771: `docs/protocol-overhead.md` no longer states "iSCSI costs about 2.6× more … 91 ms versus 35 ms" as a claim: the 2026-08-11 measurement ran on two 2-vCPU VMs with no run recorded. Its tables stay, marked as that one unrecorded VM measurement, kept as history.
 - **docs:** #770: `docs/history/linuxboot-iscsi-spec.md` no longer says the ROM could be flashed "via BMC if the board supports IPMI firmware update": nothing was built or run for it (the "No stubs" rule). The "BMC flash | If supported" row of its update table is gone for the same reason.
 - **perf:** #776 (forge → forge1, a copy 13 days and counting).
