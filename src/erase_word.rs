@@ -202,18 +202,17 @@ pub async fn run(mgr: crate::volume::VolumeManager, staged: &[&str]) -> anyhow::
         println!("ERASE: word {id} ({}) was run at {} ({}): not again (#788)", o.volume, o.at, o.state);
         return Ok((mgr, Ran::AlreadyDone));
     }
-    if prior.is_none() {
-        if serves_boot_claims(store.get("synonyms.json").await.as_deref())
-            && w.appliance.as_deref() != Some(APPLIANCE_ALLOWED)
-        {
-            return refuse(
-                mgr,
-                format!(
-                    "this node is an appliance (it serves other machines' boot claims) and the word has no \
-                     'appliance: {APPLIANCE_ALLOWED}', the owner's word; erasing {VOLUME} here loses its CA"
-                ),
-            );
-        }
+    if prior.is_none()
+        && serves_boot_claims(store.get("synonyms.json").await.as_deref())
+        && w.appliance.as_deref() != Some(APPLIANCE_ALLOWED)
+    {
+        return refuse(
+            mgr,
+            format!(
+                "this node is an appliance (it serves other machines' boot claims) and the word has no \
+                 'appliance: {APPLIANCE_ALLOWED}', the owner's word; erasing {VOLUME} here loses its CA"
+            ),
+        );
     }
 
     let vm = Arc::new(crate::fs::template::VmLock::new(mgr));
