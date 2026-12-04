@@ -152,7 +152,17 @@ async fn volumes_and_replications_on_the_apiserver() {
     let mut p = Publisher::new();
 
     let s = pass(&state, &mut p).await.unwrap();
-    assert_eq!(s.created, 1, "{s:?}");
+    assert_eq!(s.created, 2, "the volume and the slab: {s:?}");
+    // #734: the node's slab, read-only, with the columns' fields.
+    let slabs: Vec<Value> = store.lock().unwrap().iter().filter(|((p, _), _)| p == "slabs").map(|(_, v)| v.clone()).collect();
+    assert_eq!(slabs.len(), 1, "{slabs:?}");
+    let sl = &slabs[0];
+    assert_eq!(sl["kind"], "Slab");
+    assert_eq!(sl["metadata"]["labels"]["storm.io/node"], "forge1", "{sl}");
+    assert!(sl["metadata"]["labels"]["storm.io/tier"].is_string(), "{sl}");
+    assert!(sl["spec"]["role"].is_string(), "{sl}");
+    assert!(sl["status"]["capacityBytes"].as_u64().unwrap() > 0, "{sl}");
+    assert_eq!(sl["status"]["health"], "ok", "{sl}");
     let v = obj(&store, "volumes", &name).expect("published");
     assert_eq!(v["kind"], "Volume");
     assert_eq!(v["metadata"]["labels"]["storm.io/name"], "registry-data");

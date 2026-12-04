@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #734: the node's slabs are published as `Slab` objects on the cluster's apiserver, read-only.
+  - Named by uuid and labelled `storm.io/node`; spec and status as the engine's own port renders them, plus `status.health`.
+  - `slabs.storage.storm.io` is added to `deploy/crds.yaml`: cluster-scoped, `slab`, `categories: [storage]`, columns Node/Tier/Role/Size/Free/Health. Its verbs are in the engine's ClusterRole, along with #728's `raidbenches` (get/list/watch/patch) and `raidsets` (get/list/watch).
+  - stormcos re-copies the file.
 - **feat:** #728 (stormraid#81): scratch volumes for stormraid's write benches.
   - A `RaidBench` of this node's set (`mode: write`, `destroyData: true`, not run, no `scratchDevice`) gets `raidbench-<bench>`: 2 GiB, pinned to the set's slab, exposed over ublk. Its path is patched into `spec.scratchDevice`.
   - The volume is deleted once the bench ends (`Succeeded`, `Failed`, `Refused`) or is gone. Volumes are found by name, so a restart orphans none.

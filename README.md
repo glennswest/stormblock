@@ -1482,6 +1482,7 @@ Every 15 s (`mgmt::kube_publish`):
   label is made nowhere, and is said once. Who may ask is the apiserver's
   RBAC: `create` and `get` on `goldens`. `kubectl get goldens` (`gold`)
   lists them. `mgmt::kube_goldens`.
+- **Slab** (#734). One object a slab, named by its uuid, labelled `storm.io/node`, `storm.io/tier`, `storm.io/slab-role` and `storm.io/drive`, with spec and status as this port's `/apis/storage.storm.io/v1/slabs` renders them (`status.health`: ok, full or quarantined). Read-only: nothing is taken back from the spec, and an object deleted there is written again. A slab gone here has its object deleted. No CRD on the cluster: said once, nothing published. `kubectl get slabs` lists Node, Tier, Role, Size, Free and Health.
 - **RaidBench** (#728, stormraid's CRD, `v1alpha1`).
   - Which benches: a bench of this node's set (its `spec.node`, else the RaidSet's) with `set`, `mode: write` and `destroyData: true`, not yet run (`Pending` or no status), and no `scratchDevice`.
   - What it gets: a 2 GiB scratch volume, `raidbench-<bench>`, with every extent on the slab the set backs (the RaidSet's `status.device`). It's exposed over ublk, and its path is merge-patched into `spec.scratchDevice`, which stormraid then writes.

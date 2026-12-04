@@ -42,6 +42,7 @@
 #   contentsBase64} | {path, error}], error {code, message}}. Acted on once
 #   a spec: again when the spec changes. Deleting it deletes no golden. A
 #   caller needs create (and get) on goldens.
+# - Slab (#734): one per engine slab, read-only (see its CRD below).
 #
 # The engine writes them with its own token (kube-system/stormblock, the one
 # it reviews bearers with): the ClusterRole and binding at the end.
@@ -238,6 +239,49 @@ spec:
               type: object
               x-kubernetes-preserve-unknown-fields: true
 ---
+# Slab (#734): one per engine slab, named by its uuid, labelled
+# storm.io/node, storm.io/tier and storm.io/slab-role. Read-only: the engine
+# writes spec and status as its own port renders them and takes nothing back.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: slabs.storage.storm.io
+  labels:
+    addonmanager.kubernetes.io/mode: Reconcile
+spec:
+  group: storage.storm.io
+  scope: Cluster
+  names:
+    kind: Slab
+    plural: slabs
+    singular: slab
+    shortNames: [slab]
+    categories: [storage]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - { name: Node, type: string, jsonPath: '.metadata.labels.storm\.io/node' }
+        - { name: Tier, type: string, jsonPath: .spec.tier }
+        - { name: Role, type: string, jsonPath: .spec.role }
+        - { name: Size, type: integer, jsonPath: .status.capacityBytes }
+        - { name: Free, type: integer, jsonPath: .status.freeBytes }
+        - { name: Health, type: string, jsonPath: .status.health }
+        - { name: Drive, type: string, jsonPath: .spec.drive.path, priority: 1 }
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -246,8 +290,16 @@ metadata:
     addonmanager.kubernetes.io/mode: Reconcile
 rules:
   - apiGroups: ["storage.storm.io"]
-    resources: ["volumes", "volumes/status", "replications", "replications/status", "nodeinstalls", "nodeinstalls/status", "goldens", "goldens/status"]
+    resources: ["volumes", "volumes/status", "replications", "replications/status", "nodeinstalls", "nodeinstalls/status", "goldens", "goldens/status", "slabs", "slabs/status"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # stormraid's write benches (#728): a scratch volume patched into a
+  # RaidBench's spec.scratchDevice; its RaidSet read for the device.
+  - apiGroups: ["storage.storm.io"]
+    resources: ["raidbenches"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["storage.storm.io"]
+    resources: ["raidsets"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

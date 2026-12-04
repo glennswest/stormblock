@@ -586,7 +586,9 @@ async fn delete_volume(State(state): State<Arc<AppState>>, Path(name): Path<Stri
 
 // ----------------------------------------------------------------- slabs
 
-async fn all_slabs(state: &AppState) -> Vec<Value> {
+/// Every slab as a `Slab` object: this port's list, and what the engine
+/// publishes on the cluster's apiserver (#734).
+pub(crate) async fn all_slabs(state: &AppState) -> Vec<Value> {
     // The manager alone, before the registry (#571): a hold of the registry
     // that waits on the manager inverts the order a persist takes them in.
     let meta: Vec<_> = state.volume_manager.lock().await.metadata_slabs().to_vec();
@@ -620,6 +622,8 @@ async fn all_slabs(state: &AppState) -> Vec<Value> {
                     "freeBytes": slab.free_slots() * slab.slot_size(),
                     "quarantined": reg.is_quarantined(id),
                     "holdsMetadata": meta.contains(id),
+                    // One word for a column (#734): quarantined, full, ok.
+                    "health": if reg.is_quarantined(id) { "quarantined" } else if slab.free_slots() == 0 { "full" } else { "ok" },
                 }),
             )
         })

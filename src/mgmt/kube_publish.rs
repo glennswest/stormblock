@@ -98,6 +98,8 @@ pub struct Publisher {
     /// last error.
     raidbenches: crate::mgmt::kube_raidbench::Benches,
     raidbench_error: Option<String>,
+    /// The Slab pass's last error (#734).
+    slab_error: Option<String>,
 }
 
 impl Publisher {
@@ -325,6 +327,21 @@ pub async fn pass(state: &Arc<AppState>, p: &mut Publisher) -> Result<Summary, S
     let mut s = Summary::default();
     volumes(state, p, &mut s).await?;
     replications(state, p, &mut s).await?;
+    // Slab objects (#734): read-only, their own errors said once (a cluster
+    // whose role does not have them yet stops nothing else).
+    match slabs(state, p, &mut s).await {
+        Ok(()) => {
+            if p.slab_error.take().is_some() {
+                tracing::info!("kubernetes: Slab objects published again (#734)");
+            }
+        }
+        Err(e) => {
+            if p.slab_error.as_deref() != Some(e.as_str()) {
+                tracing::warn!("kubernetes: publishing Slab objects: {e} (#734)");
+                p.slab_error = Some(e);
+            }
+        }
+    }
     // Golden objects (#743): their own errors (the CRD not on the cluster
     // yet) said once, never stopping the others.
     match crate::mgmt::kube_goldens::pass(state, &mut p.goldens, &mut s).await {
@@ -557,6 +574,53 @@ fn keep_seen(state: &AppState, p: &mut Publisher, now: BTreeSet<String>) {
         }
     }
     p.seen = Some(now);
+}
+
+/// The node's slabs as `Slab` objects (#734): written as its own port
+/// renders them, labelled with this node, nothing taken back. One gone here
+/// has its object deleted. A cluster without the CRD (404) is no error: the
+/// file stormcos carries brings it.
+async fn slabs(state: &Arc<AppState>, p: &mut Publisher, s: &mut Summary) -> Result<(), String> {
+    let node = state.local_node_name();
+    let there = match listed(state, "slabs").await {
+        Ok(t) => t,
+        Err(e) if e.contains("answered 404") => {
+            if p.said.insert("slabs/nocrd".into()) {
+                tracing::info!("kubernetes: no slabs.storage.storm.io CRD on the cluster: Slab objects are not published (#734)");
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let here = crate::mgmt::api::kube::all_slabs(state).await;
+    let mut names = BTreeSet::new();
+    for mut v in here {
+        let name = v["metadata"]["name"].as_str().unwrap_or_default().to_string();
+        let have = there.get(&name);
+        if let Some(h) = have.filter(|h| !mine(h, &node)) {
+            if p.said.insert(format!("slab/{name}")) {
+                tracing::warn!(
+                    "kubernetes: Slab {name} on the apiserver is node {:?}'s, not this node's ({node}): not written (#734)",
+                    h["metadata"]["labels"][NODE_LABEL]
+                );
+            }
+            continue;
+        }
+        v["metadata"]["labels"][NODE_LABEL] = json!(node);
+        names.insert(name);
+        let (c, pa) = write(state, "slabs", "Slab", &v, have).await?;
+        s.created += usize::from(c);
+        s.patched += usize::from(pa);
+    }
+    for (name, h) in &there {
+        if mine(h, &node) && !names.contains(name) {
+            match call(state, "DELETE", &format!("{GROUP_PATH}/slabs/{name}"), None).await {
+                Ok(_) | Err((404, _)) => s.deleted += 1,
+                Err((_, e)) => return Err(e),
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn replications(state: &Arc<AppState>, p: &mut Publisher, s: &mut Summary) -> Result<(), String> {
