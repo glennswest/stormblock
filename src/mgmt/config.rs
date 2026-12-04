@@ -283,6 +283,15 @@ pub struct StorageSection {
     /// these are left out. `$STORMBLOCK_PATH_SKIP` adds to them
     /// (`rd.stormblock.path-skip=` in the initramfs).
     pub path_skip: Vec<String>,
+    /// What a drive offered for this node's `storage:` layout does (#599):
+    /// `offer` (unset: the default) shows it and joins it only when a person
+    /// asks (`POST /api/v1/storage/candidates/{name}/join`); `replace` joins
+    /// one by itself when the node-data set misses a member. A spare or a
+    /// system leg is always a person's call.
+    pub hotplug: Option<String>,
+    /// A drive the install's own plan left out (`not_laid`) may be joined
+    /// (#599, forge1's sdb). Off: it is shown and refused.
+    pub join_left_out: bool,
     /// The address resolved at start (the first interface's). Not
     /// configuration.
     #[serde(skip)]

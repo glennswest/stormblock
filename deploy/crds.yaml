@@ -300,6 +300,12 @@ rules:
   - apiGroups: ["storage.storm.io"]
     resources: ["raidsets"]
     verbs: ["get", "list", "watch"]
+  # A drive joined to the node's layout (#599): its data region one of the
+  # node's host spares, in the engine's own RaidSpares object
+  # (stormblock-<node>), which stormraid's daemon reads under --kube.
+  - apiGroups: ["storage.storm.io"]
+    resources: ["raidspares"]
+    verbs: ["get", "list", "watch", "create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -9,6 +9,7 @@ pub mod kubeauth;
 pub mod kube_publish;
 pub mod kube_goldens;
 pub mod kube_raidbench;
+pub mod join;
 pub mod capacity;
 pub mod goldens;
 pub mod boot_override;

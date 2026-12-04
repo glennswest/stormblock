@@ -425,6 +425,69 @@ async fn storage_layout(axum::extract::State(state): axum::extract::State<Arc<Ap
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+struct JoinRequest {
+    #[serde(rename = "as")]
+    as_: Option<String>,
+    confirm: Option<String>,
+}
+
+/// `POST /api/v1/storage/candidates/{name}/join {"as", "confirm"}` (#599;
+/// admin only, #274): an offered drive joined to the node's layout as a
+/// `replacement`, `spare` or `system_leg` (`as`, default the first it is
+/// offered as): formatted to what the install asked, laid at its region
+/// sizes, its data region a host spare of the node-data set, its system
+/// slab a leg. `confirm`: the drive's serial. A job: 202, followed at
+/// `GET /api/v1/storage/joins`.
+async fn storage_join(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    body: Option<Json<JoinRequest>>,
+) -> Response {
+    use crate::mgmt::join;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let err = |code: u16, e: String| {
+        (StatusCode::from_u16(code).unwrap_or(StatusCode::CONFLICT), Json(serde_json::json!({"error": e}))).into_response()
+    };
+    let cands = crate::mgmt::hotplug::current();
+    let as_ = match req.as_.as_deref() {
+        Some(w) => match join::As::parse(w) {
+            Ok(a) => a,
+            Err(e) => return err(400, e),
+        },
+        None => match cands.iter().find(|c| c.device.trim_start_matches("/dev/") == name.trim_start_matches("/dev/")).and_then(|c| c.offered.first()) {
+            Some(w) => join::As::parse(w).unwrap_or(join::As::SystemLeg),
+            None => return err(404, format!("{name} is not offered for this node's layout (GET /api/v1/storage/layout: candidates)")),
+        },
+    };
+    let policy = join::Policy::from_config(&state.config.storage);
+    let c = match join::check(&cands, &name, as_, Some(req.confirm.as_deref()), &policy) {
+        Ok(c) => c,
+        Err((412, e)) => {
+            let want = cands.iter().find(|c| c.device.trim_start_matches("/dev/") == name.trim_start_matches("/dev/")).map(join::confirmation);
+            return (StatusCode::PRECONDITION_FAILED, Json(serde_json::json!({"error": e, "code": 412, "confirm": want}))).into_response();
+        }
+        Err((code, e)) => return err(code, e),
+    };
+    let Some(layout) = crate::mgmt::hotplug::layout_now() else {
+        return err(404, "this node was not laid by a storage: section (no storage-layout.json)".into());
+    };
+    let plan = match join::plan(&layout, &c, as_) {
+        Ok(p) => p,
+        Err(e) => return err(409, e),
+    };
+    let shown = serde_json::to_value(&plan).unwrap_or_default();
+    match join::start(&state, plan, "person") {
+        Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({"started": shown, "follow": "/api/v1/storage/joins"}))).into_response(),
+        Err(e) => err(409, e),
+    }
+}
+
+/// `GET /api/v1/storage/joins` (#599): every join, newest first.
+async fn storage_joins() -> Response {
+    Json(serde_json::json!({"joins": crate::mgmt::join::jobs()})).into_response()
+}
+
 /// `GET /api/v1/storage/hba` (#611): the card's rows, kept current.
 async fn hba_rows() -> Response {
     Json(super::hba::report()).into_response()
@@ -861,6 +924,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/health", axum::routing::get(health).with_state(state.clone()))
         .route("/api/v1/version", axum::routing::get(version))
         .route("/api/v1/storage/layout", axum::routing::get(storage_layout).with_state(state.clone()))
+        .route("/api/v1/storage/candidates/{name}/join", axum::routing::post(storage_join).with_state(state.clone()))
+        .route("/api/v1/storage/joins", axum::routing::get(storage_joins))
         .route("/api/v1/storage/hba", axum::routing::get(hba_rows))
         .route("/api/v1/storage/hba/{sas}/details", axum::routing::get(hba_details))
         .route("/api/v1/storage/hba/{sas}/action", axum::routing::post(hba_action).with_state(state.clone()))

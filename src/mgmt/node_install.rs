@@ -278,6 +278,70 @@ pub fn start(state: &std::sync::Arc<crate::mgmt::AppState>) {
     });
 }
 
+/// A drive's SAS address from sysfs: its block device's, or its sg node's
+/// (a NOT READY drive has only that, #595).
+pub fn sas_address(sys: &std::path::Path, dev: &str) -> Option<u64> {
+    let name = dev.trim_start_matches("/dev/");
+    let class = if name.starts_with("sg") { sys.join("class/scsi_generic").join(name) } else { sys.join("block").join(name) };
+    std::fs::read_to_string(class.join("device/sas_address"))
+        .ok()
+        .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+}
+
+/// `devs` brought to `want` (#623, #599): a drive on a SAS card through
+/// #621's format jobs (one already at it is skipped), followed to the end;
+/// a drive on no card taken at the format it has, which must be the block
+/// size asked. A line a drive.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub async fn format_to(
+    sys: &std::path::Path,
+    devs: &[String],
+    want: crate::mgmt::format_job::Want,
+    poll: std::time::Duration,
+) -> Result<Vec<String>, String> {
+    use crate::mgmt::format_job::{self, Opts, Want};
+    let mut sas = Vec::new();
+    let mut said = Vec::new();
+    for d in devs {
+        match sas_address(sys, d) {
+            Some(a) => sas.push((a, None, None)),
+            None => {
+                // Not on a SAS card: taken at the format it has, which
+                // must be the block size asked.
+                let name = d.trim_start_matches("/dev/");
+                let lbs: u32 = std::fs::read_to_string(sys.join("block").join(name).join("queue/logical_block_size"))
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                if lbs != 0 && lbs != want.block_size {
+                    return Err(format!("{d} is at {lbs}-byte blocks, not {}, and is on no SAS card to be formatted", want.block_size));
+                }
+                said.push(format!("{d}: at its format, no SAS card"));
+            }
+        }
+    }
+    if sas.is_empty() {
+        return Ok(said);
+    }
+    let fallback = if want.pi_type == 1 { vec![Want { block_size: want.block_size, pi_type: 0 }] } else { vec![] };
+    let keys = format_job::start(&format_job::Card, sas, Opts { want, fallback, test: true, canary: false })?;
+    // Every job to its end (a skipped drive ends at once).
+    loop {
+        let states: Vec<(String, String)> = keys
+            .iter()
+            .map(|k| (k.clone(), format_job::get(k).and_then(|j| j["state"].as_str().map(str::to_string)).unwrap_or_default()))
+            .collect();
+        if let Some((k, _)) = states.iter().find(|(_, s)| s == "failed") {
+            return Err(format!("drive {k}: its format failed (GET /api/v1/storage/formats)"));
+        }
+        if states.iter().all(|(_, s)| s == "ready") {
+            said.extend(states.iter().map(|(k, _)| format!("{k}: ready at {}", want.said())));
+            return Ok(said);
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 static SET_SERVER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
@@ -286,55 +350,12 @@ static SET_SERVER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mu
 impl Install for Live {
     async fn format(&self, plan: &StoragePlan) -> Result<Vec<String>, String> {
         use crate::image::storage::Protection;
-        use crate::mgmt::format_job::{self, Opts, Want};
-        let want = Want {
+        let want = crate::mgmt::format_job::Want {
             block_size: plan.spec.block_size,
             pi_type: if plan.spec.protection == Protection::Type1 { 1 } else { 0 },
         };
-        let mut sas = Vec::new();
-        let mut said = Vec::new();
-        for d in &plan.drives {
-            let name = d.dev.trim_start_matches("/dev/");
-            let dev = self.sys.join("block").join(name);
-            let addr = std::fs::read_to_string(dev.join("device/sas_address"))
-                .ok()
-                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok());
-            match addr {
-                Some(a) => sas.push((a, None, None)),
-                None => {
-                    // Not on a SAS card: taken at the format it has, which
-                    // must be the plan's block size.
-                    let lbs: u32 = std::fs::read_to_string(dev.join("queue/logical_block_size"))
-                        .ok()
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(0);
-                    if lbs != 0 && lbs != want.block_size {
-                        return Err(format!("{} is at {lbs}-byte blocks, not {}, and is on no SAS card to be formatted", d.dev, want.block_size));
-                    }
-                    said.push(format!("{}: at its format, no SAS card", d.dev));
-                }
-            }
-        }
-        if sas.is_empty() {
-            return Ok(said);
-        }
-        let fallback = if want.pi_type == 1 { vec![Want { block_size: want.block_size, pi_type: 0 }] } else { vec![] };
-        let keys = format_job::start(&format_job::Card, sas, Opts { want, fallback, test: true, canary: false })?;
-        // Every job to its end (a skipped drive ends at once).
-        loop {
-            let states: Vec<(String, String)> = keys
-                .iter()
-                .map(|k| (k.clone(), format_job::get(k).and_then(|j| j["state"].as_str().map(str::to_string)).unwrap_or_default()))
-                .collect();
-            if let Some((k, _)) = states.iter().find(|(_, s)| s == "failed") {
-                return Err(format!("drive {k}: its format failed (GET /api/v1/storage/formats)"));
-            }
-            if states.iter().all(|(_, s)| s == "ready") {
-                said.extend(states.iter().map(|(k, _)| format!("{k}: ready at {}", want.said())));
-                return Ok(said);
-            }
-            tokio::time::sleep(self.poll).await;
-        }
+        let devs: Vec<String> = plan.drives.iter().map(|d| d.dev.clone()).collect();
+        format_to(&self.sys, &devs, want, self.poll).await
     }
 
     async fn replan(&self, plan: &StoragePlan) -> Result<StoragePlan, String> {

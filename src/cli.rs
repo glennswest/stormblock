@@ -9640,6 +9640,23 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         }
     }
 
+    /// A leg a join added on the running node (#599): its ESP and boot
+    /// pallets laid as each leg's are at the start, from the disk the node
+    /// boots from and the record's other slabs. `Ok(false)`: no local boot
+    /// on this node (its record names none).
+    pub(crate) async fn leg_local_boot(leg: &str) -> anyhow::Result<bool> {
+        let record = crate::drive::handover::Record::read(std::path::Path::new(crate::drive::handover::DEFAULT_PATH));
+        let Some((first, sources)) = record.as_ref().and_then(|r| {
+            let disk = r.local_boot.clone()?;
+            Some((disk.clone(), r.slabs.iter().filter(|p| **p != disk).cloned().collect::<Vec<String>>()))
+        }) else {
+            return Ok(false);
+        };
+        let legs = vec![first.clone(), leg.to_string()];
+        lay_leg_boots(&legs, &first, &sources).await;
+        Ok(true)
+    }
+
     /// What making a pair did, on the console (#350).
     fn say_legs(r: &crate::pair::PairReport) {
         println!(

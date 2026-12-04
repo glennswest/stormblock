@@ -52,6 +52,10 @@ pub struct Candidate {
     pub holds: &'static str,
     /// What it could be, the first the one to do first.
     pub offered: Vec<&'static str>,
+    /// The install's own plan left it out (`not_laid`, #599: forge1's sdb,
+    /// left out and offered at every start): joined only when
+    /// `[storage] join_left_out` says so.
+    pub left_out: bool,
 }
 
 struct View {
@@ -117,6 +121,7 @@ pub fn candidates(
     let mut members = strs(set.and_then(|s| s.get("members")));
     members.extend(strs(layout.get("members")));
     laid.extend(members.iter().map(|m| disk_of(m)));
+    let left_out = strs(layout.get("not_laid"));
     let missing = set.and_then(|s| s.get("missing")).and_then(Value::as_array).is_some_and(|m| !m.is_empty())
         || set.and_then(|s| s.get("state")).and_then(Value::as_str).is_some_and(|s| s == "degraded");
     let mut offered: Vec<&'static str> = Vec::new();
@@ -145,6 +150,7 @@ pub fn candidates(
                 bytes: d.bytes,
                 holds,
                 offered: offered.clone(),
+                left_out: left_out.iter().any(|l| l == &d.device),
             })
         })
         .collect()
@@ -172,32 +178,74 @@ pub fn blank_on_disk(device: &str, bytes: u64) -> Option<bool> {
 
 fn said(c: &Candidate) -> String {
     format!(
-        "{} ({}{}{}) is {} and not in this node's layout: offered as {} (#593)",
+        "{} ({}{}{}) is {} and not in this node's layout{}: offered as {} (#593)",
         c.device,
         c.serial.as_deref().map(|s| format!("serial {s}")).unwrap_or_else(|| "no serial".into()),
         c.controller.as_deref().map(|s| format!(", on {s}")).unwrap_or_default(),
         c.bay.as_deref().map(|s| format!(", bay {s}")).unwrap_or_default(),
         if c.holds == "blank" { "blank" } else { "NOT READY (it needs a format)" },
+        if c.left_out { " (the install's plan left it out: joined only with [storage] join_left_out, #599)" } else { "" },
         c.offered.join(", ")
     )
 }
 
 /// The candidates again, from what is there now; each new one said.
-fn refresh(state: &crate::mgmt::AppState, present: &[DriveEvent]) {
+fn refresh(state: &std::sync::Arc<crate::mgmt::AppState>, present: &[DriveEvent]) {
     let slabs = crate::mgmt::slab_report::for_health(state);
     let devices: Vec<String> =
         slabs.as_ref().map(|r| r.items.iter().filter_map(|i| i.device.clone()).collect()).unwrap_or_default();
-    let layout = std::fs::read_to_string(crate::mgmt::storage_layout::path())
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let layout = layout_now();
     let now = candidates(present, layout.as_ref(), &devices, &|d| blank_on_disk(&d.device, d.bytes));
-    let mut w = view();
-    for c in &now {
-        if !w.candidates.iter().any(|o| o.device == c.device) {
-            tracing::warn!("{}", said(c));
+    let fresh: Vec<Candidate> = {
+        let mut w = view();
+        let fresh: Vec<Candidate> = now.iter().filter(|c| !w.candidates.iter().any(|o| o.device == c.device)).cloned().collect();
+        w.candidates = now;
+        fresh
+    };
+    for c in &fresh {
+        tracing::warn!("{}", said(c));
+    }
+    // `[storage] hotplug = "replace"` (#599): a replacement joins by itself.
+    for c in &fresh {
+        if let Some(why) = crate::mgmt::join::auto(state, c) {
+            tracing::info!("hotplug: {}: not joined by itself: {why} (#599)", c.device);
         }
     }
-    w.candidates = now;
+}
+
+/// The layout report as the initramfs wrote it, with the install's
+/// `not_laid`, `asked` and `regions` beside it on a later boot's (#599: the
+/// drives the install's own plan left out stay left out, and a join lays a
+/// drive as the install laid the others).
+pub fn layout_now() -> Option<Value> {
+    let mut v: Value = std::fs::read_to_string(crate::mgmt::storage_layout::path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
+    let inst = std::fs::read_to_string(crate::mgmt::storage_layout::install_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let (Some(i), Some(o)) = (inst.as_ref(), v.as_object_mut()) {
+        // The install's words (what it asked, the region sizes, what it
+        // left out) on a later boot's report, which has none of them.
+        for k in ["not_laid", "asked", "regions"] {
+            if !o.contains_key(k) {
+                if let Some(x) = i.get(k) {
+                    o.insert(k.into(), x.clone());
+                }
+            }
+        }
+    }
+    Some(v)
+}
+
+/// The candidates now (the API's join reads them).
+pub fn current() -> Vec<Candidate> {
+    view().candidates.clone()
+}
+
+/// A drive joined (#599): no longer offered.
+pub fn forget(device: &str) {
+    view().candidates.retain(|c| c.device != device);
 }
 
 fn record(ev: &DriveEvent) {
@@ -216,6 +264,8 @@ fn record(ev: &DriveEvent) {
 #[cfg(target_os = "linux")]
 pub fn spawn(state: std::sync::Arc<crate::mgmt::AppState>) {
     use crate::drive::uevent::{Listener, Sys, Tracker};
+    // The joins this thread starts run on the engine's runtime (#599).
+    crate::mgmt::join::runtime_here();
     let r = std::thread::Builder::new().name("hotplug".into()).spawn(move || {
         let listener = match Listener::open() {
             Ok(l) => {
@@ -343,6 +393,20 @@ mod tests {
         let present = [drive("/dev/sdc", true)];
         assert!(candidates(&present, Some(&laid(false)), &["/dev/sdc@1048576".into()], &|_| Some(true)).is_empty());
         assert!(candidates(&present, None, &[], &|_| Some(true)).is_empty());
+    }
+
+    /// #599: a drive the install's own plan left out is offered, marked so
+    /// (forge1's sdb), and one it did not leave out is not.
+    #[test]
+    fn a_drive_the_install_left_out_is_marked_so() {
+        let mut v = laid(false);
+        v["not_laid"] = serde_json::json!(["/dev/sdc"]);
+        let present = [drive("/dev/sdc", true), drive("/dev/sdd", true)];
+        let c = candidates(&present, Some(&v), &[], &|_| Some(true));
+        assert_eq!(c.len(), 2);
+        assert!(c.iter().find(|x| x.device == "/dev/sdc").unwrap().left_out);
+        assert!(!c.iter().find(|x| x.device == "/dev/sdd").unwrap().left_out);
+        assert!(said(&c[0]).contains("join_left_out"), "{}", said(&c[0]));
     }
 
     #[test]

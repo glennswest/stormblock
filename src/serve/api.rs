@@ -512,6 +512,11 @@ fn is_destructive_274(method: &Method, path: &str) -> bool {
     if *method == Method::POST && seg.len() == 7 && seg[3] == "storage" && seg[4] == "hba" && seg[6] == "write-test" {
         return true;
     }
+    // A join of an offered drive to the layout (#599): it is formatted and
+    // laid.
+    if *method == Method::POST && seg.len() == 7 && seg[3] == "storage" && seg[4] == "candidates" && seg[6] == "join" {
+        return true;
+    }
     // The runtime format and the firmware download (#621): a drive's or a
     // shelf's every byte, a drive's microcode.
     if *method == Method::POST && seg.len() == 7 && seg[3] == "storage" && matches!(seg[4], "hba" | "enclosures") && matches!(seg[6], "format" | "firmware") {
@@ -1920,6 +1925,14 @@ mod tests {
         assert!(!d(Method::GET, "/api/v1/releases/generations"));
         assert!(!d(Method::POST, "/api/v1/releases"));
         assert!(!d(Method::GET, "/api/v1/releases/11.91/image.img"));
+    }
+
+    /// #599: a join formats and lays a drive; the joins are ordinary.
+    #[test]
+    fn a_join_is_the_admins() {
+        let d = |m: Method, p: &str| matches!(classify(&m, p, None), Class::Destructive);
+        assert!(d(Method::POST, "/api/v1/storage/candidates/sdb/join"));
+        assert!(!d(Method::GET, "/api/v1/storage/joins"));
     }
 
     #[test]
