@@ -607,7 +607,7 @@ for a certificate and verifies it against that CA:
 |---|---|
 | a certificate the node CA issued to a named forge client (`CN=forge-client:<name>`, #772) | **its scopes' calls only**, each reviewed (below); never the node token's tier |
 | a certificate the node CA's CRL (`tls_client_crl`) revokes | **no credential** (401) |
-| a node-CA certificate on the live list `storage-system/stormblock-revoked-clients` (#773), or a credential certificate (`O=stormcentral:credential`) while the list cannot be read | **no credential** (401); see "The live revocation list" |
+| a node-CA certificate on the live list `storm-block/stormblock-revoked-clients` (#773), or a credential certificate (`O=stormcentral:credential`) while the list cannot be read | **no credential** (401); see "The live revocation list" |
 | a certificate the node CA issued | the **node token's tier**: every ordinary verb and attestation reads, with no token on the wire. A destructive verb still needs the admin token or a reviewed Kubernetes bearer (#274); with `admin_gate = audit` it is allowed and recorded. The audit log names it `client-cert:sha256:<16 hex>`. With `[management.kubernetes]` set and one subject CN, its destructive verb is **reviewed** instead (#731, below). |
 | a certificate forge's CA (`tls_admin_ca`) issued, whose one subject CN is in `tls_admin_subjects` (#453) or valid for a name in `tls_admin_names` (#379), not revoked by `tls_admin_crl` | the **admin token's tier**: every verb, destructive ones included. The audit log names it `client-cert-admin:<name>:sha256:<16 hex>`. |
 | a certificate forge's CA issued to any other name (an enrolled node's, stormcert#78) | **a forge node** (#383): it may read a sealed volume's content (`GET /api/v1/volumes/{id}/content`) and a release's manifest (`GET /api/v1/releases/{v}/manifest`), nothing else (401). What a node pulls its kernel's optional images with. The request log names it `forge-node:sha256:<16 hex>` |
@@ -683,18 +683,21 @@ a ConfigMap:
 ```yaml
 apiVersion: v1
 kind: ConfigMap
-metadata: {name: stormblock-revoked-clients, namespace: storage-system}
+metadata: {name: stormblock-revoked-clients, namespace: storm-block}
 data:
   3f2a…c901: "drive-tool, revoked 2026-12-03T22:10Z"   # key: the hex digest, any case
 ```
 
-The engine reads it through `[management.kubernetes]` every 30 s, so a
-revocation takes effect within a minute, on open connections too (it is
+It is `storm-block/stormblock-revoked-clients` (stormblock's own
+namespace on stormcos) unless `[management.kubernetes] revoked_clients =
+"<namespace>/<name>"` says otherwise; the issue's `storage-system` exists
+nowhere in stormcos. The engine reads it through `[management.kubernetes]`
+every 30 s, so a revocation takes effect within a minute, on open connections too (it is
 checked on each request). A node-CA certificate the list names is **no
 credential**: dropped before any tier is decided, so a request with nothing
 else answers **401**, and a bearer sent beside it is judged by itself. A
 named forge client (#772) on the list answers 401 (`… is revoked: it is on
-storage-system/stormblock-revoked-clients`), noted in its record.
+storm-block/stormblock-revoked-clients`), noted in its record.
 
 A missing ConfigMap is an empty list. When the list cannot be read (no
 `[management.kubernetes]`, the apiserver not answering) and no good read is

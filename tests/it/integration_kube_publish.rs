@@ -123,7 +123,7 @@ async fn setup(dir: &TempDir, api_url: &str) -> Arc<AppState> {
     config.management.data_dir = Some(dir.path().to_str().unwrap().to_string());
     config.management.ublk_transport = false;
     config.management.node_name = Some("forge1".into());
-    config.management.kubernetes = Some(KubeAuthConfig { api_url: api_url.into(), ca_file: None, token_file: None, cluster_record: None });
+    config.management.kubernetes = Some(KubeAuthConfig { api_url: api_url.into(), ca_file: None, token_file: None, cluster_record: None, revoked_clients: None });
     let slab_registry = vm.registry().clone();
     let gem = vm.gem().clone();
     Arc::new(AppState::new(config, vm, slab_registry, gem))

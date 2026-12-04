@@ -1440,7 +1440,7 @@ async fn wait_revocation_known(pki: &Pki, base: &str) {
     panic!("the revocation list was never read");
 }
 
-/// An apiserver serving `storage-system/stormblock-revoked-clients` from
+/// An apiserver serving `storm-block/stormblock-revoked-clients` from
 /// `data` (`None`: the ConfigMap does not exist, a 404), or answering 503
 /// while `down`.
 async fn revocation_apiserver(
@@ -1451,7 +1451,7 @@ async fn revocation_apiserver(
     type S = (Arc<std::sync::Mutex<Option<serde_json::Value>>>, Arc<std::sync::atomic::AtomicBool>);
     let app = Router::new()
         .route(
-            "/api/v1/namespaces/storage-system/configmaps/stormblock-revoked-clients",
+            "/api/v1/namespaces/storm-block/configmaps/stormblock-revoked-clients",
             get(|State((data, down)): State<S>| async move {
                 if down.load(std::sync::atomic::Ordering::SeqCst) {
                     return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"message": "down"}))).into_response();

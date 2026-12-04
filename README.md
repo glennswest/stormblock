@@ -1073,11 +1073,12 @@ DEAC the range is deallocated first, then zeroed.
 ### Revoked client certificates: the live list (#773)
 
 A node-CA client certificate whose SHA-256 (of its DER) is a key of the
-ConfigMap `storage-system/stormblock-revoked-clients` is no credential: a
+ConfigMap `storm-block/stormblock-revoked-clients` is no credential: a
 request with nothing else answers `401`. The engine reads the list through
 `[management.kubernetes]` every 30 s, so stormcentral's `forge credential
 revoke` (which writes the entry, stormcentral#1996) takes effect within a
-minute, on open connections too. A missing ConfigMap is an empty list. While
+minute, on open connections too. `[management.kubernetes] revoked_clients =
+"<namespace>/<name>"` moves it. A missing ConfigMap is an empty list. While
 the list cannot be read (no good read in 90 s), a stormcentral credential
 (`O=stormcentral:credential`, CN `sc-cred-…`) and a named forge client are
 refused; the node's own certificates are checked against the last list read.

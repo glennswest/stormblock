@@ -471,11 +471,10 @@ pub async fn require_token(
             super::revoked_clients::Verdict::Clear => None,
             super::revoked_clients::Verdict::Revoked(note) => {
                 tracing::warn!(
-                    "client certificate {} ({}) is on {}/{}: no credential ({note}) (#773)",
+                    "client certificate {} ({}) is on {}: no credential ({note}) (#773)",
                     c.fingerprint,
                     c.kube.as_ref().map(|k| k.username.as_str()).unwrap_or("-"),
-                    super::revoked_clients::NAMESPACE,
-                    super::revoked_clients::NAME
+                    super::revoked_clients::place_of(state.config.management.kubernetes.as_ref())
                 );
                 Some("revoked-list")
             }

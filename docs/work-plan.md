@@ -267,13 +267,15 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 stormcentral#1996's credentials (`CN=sc-cred-<name>`, `O=stormcentral:credential`) come from the apiserver's CSR API, so the node CA's CRL (#772's `tls_client_crl`) never lists one. Revoking in stormcentral today removes nothing.
 
 Done:
-- `mgmt::revoked_clients` reads the ConfigMap `storage-system/stormblock-revoked-clients` (keys: SHA-256 of the DER, hex) through `[management.kubernetes]` every 30 s, 10 s timeout; a 404 is an empty list.
+- `mgmt::revoked_clients` reads the ConfigMap `storm-block/stormblock-revoked-clients` (keys: SHA-256 of the DER, hex) through `[management.kubernetes]` every 30 s, 10 s timeout; a 404 is an empty list.
 - `ClientCert.sha256` is the whole digest.
 - `auth::require_token` checks each request: a node-CA certificate the list names is dropped (no credential → 401); a named client gets `refused: revoked-list`.
 - Fail closed for credential and named certificates when no good read is under 90 s old; the node's own certificates use the last list (the apiserver runs on this engine's volumes).
 - Health `revoked_clients`.
 
-Needs outside this repo: the engine's identity `get` on that ConfigMap, and stormcentral `update` on it (stormcos RBAC). Issue stormcos for it after the test round.
+The place: `storm-block/stormblock-revoked-clients` by default, `[management.kubernetes] revoked_clients` to move it. The issue's `storage-system` namespace exists nowhere in stormcos; `storm-block` is the engine's own (stormcos#1240).
+
+Needs outside this repo (filed): stormcos RBAC, the engine `get` and stormcentral `update` on that ConfigMap; stormcentral writing it on `forge credential revoke`. Until the engine may read it, a credential certificate is refused (fail closed), which is no change today: stormcert#189 keeps every credential pending.
 
 Check: check.sh, and a test round.
 

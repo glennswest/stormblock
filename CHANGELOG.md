@@ -6,7 +6,7 @@
 
 ### 2026-12-03
 - **feat:** #773 (stormcentral#1996): a node-CA client certificate on the live revocation list is no credential (401).
-  - The list is the ConfigMap `storage-system/stormblock-revoked-clients`, keyed by the certificate's SHA-256 (of its DER). It is read through `[management.kubernetes]` every 30 s and checked on each request, so a revocation takes effect within a minute, on open connections too. A missing ConfigMap is an empty list.
+  - The list is the ConfigMap `storm-block/stormblock-revoked-clients`, keyed by the certificate's SHA-256 (of its DER). It is read through `[management.kubernetes]` every 30 s and checked on each request, so a revocation takes effect within a minute, on open connections too. A missing ConfigMap is an empty list.
   - While the list cannot be read (no good read in 90 s), a stormcentral credential (`O=stormcentral:credential`, CN `sc-cred-…`) and a named forge client (#772) are refused. The node's own certificates are checked against the last list read and otherwise taken: on stormcos the apiserver runs on this engine's volumes.
   - Health: `revoked_clients: {listed, known, error}`.
   - Tests: `mgmt::revoked_clients::tests`, `integration_mgmt_tls::a_credential_on_the_live_revocation_list_is_refused`.

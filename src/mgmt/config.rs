@@ -862,6 +862,11 @@ pub struct KubeAuthConfig {
     /// `$STORMBLOCK_KUBE_CLUSTER_RECORD` overrides.
     #[serde(default)]
     pub cluster_record: Option<String>,
+    /// The live list of revoked client certificates (#773): the ConfigMap
+    /// `<namespace>/<name>` whose keys are certificates' SHA-256 (of the
+    /// DER). Default `storm-block/stormblock-revoked-clients`.
+    #[serde(default)]
+    pub revoked_clients: Option<String>,
 }
 
 fn default_beacon_secs() -> u64 { 5 }
@@ -1591,6 +1596,11 @@ impl StormBlockConfig {
             }
         }
         self.fabric.validate()?;
+        if let Some(place) = self.management.kubernetes.as_ref().and_then(|k| k.revoked_clients.as_deref()) {
+            if crate::mgmt::revoked_clients::parse_place(place).is_none() {
+                anyhow::bail!("[management.kubernetes] revoked_clients = {place:?}: <namespace>/<name> (#773)");
+            }
+        }
 
         // Check management listen address parses
         self.management.listen_addr.parse::<SocketAddr>()

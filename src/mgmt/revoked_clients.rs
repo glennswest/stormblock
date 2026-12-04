@@ -11,13 +11,15 @@
 //! ```yaml
 //! apiVersion: v1
 //! kind: ConfigMap
-//! metadata: {name: stormblock-revoked-clients, namespace: storage-system}
+//! metadata: {name: stormblock-revoked-clients, namespace: storm-block}
 //! data:
 //!   3f2a…c901: "drive-tool, revoked by gwest 2026-12-03T22:10Z"
 //! ```
 //!
 //! Keys are the lowercase hex digest (any case is taken), values free text.
-//! The engine reads it through `[management.kubernetes]` every 30 s, so a
+//! It is `storm-block/stormblock-revoked-clients` unless `[management.kubernetes]
+//! revoked_clients = "<namespace>/<name>"` says otherwise. The engine reads it
+//! through `[management.kubernetes]` every 30 s, so a
 //! revocation takes effect within a minute. A node-CA certificate it lists is
 //! no credential: dropped before any tier is decided, so a request with
 //! nothing else answers 401.
@@ -39,8 +41,9 @@ use std::time::{Duration, Instant};
 
 use super::AppState;
 
-pub const NAMESPACE: &str = "storage-system";
-pub const NAME: &str = "stormblock-revoked-clients";
+/// Where the list is, unless `[management.kubernetes] revoked_clients` says:
+/// stormblock's own namespace on stormcos (stormcos#1240).
+pub const DEFAULT_PLACE: &str = "storm-block/stormblock-revoked-clients";
 /// How often the list is read again.
 pub const REFRESH: Duration = Duration::from_secs(30);
 /// How long a good read is trusted while the next ones fail: past it a
@@ -55,6 +58,18 @@ const MOST: usize = 100_000;
 #[derive(Default)]
 pub struct RevokedClients {
     inner: Mutex<Inner>,
+}
+
+/// `(namespace, name)` of a `<namespace>/<name>`; `None` when it is not one.
+pub fn parse_place(s: &str) -> Option<(String, String)> {
+    let (ns, name) = s.trim().split_once('/')?;
+    let ok = |p: &str| !p.is_empty() && p.len() <= 253 && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    (ok(ns) && ok(name)).then(|| (ns.to_string(), name.to_string()))
+}
+
+/// Where this node's list is.
+pub fn place_of(cfg: Option<&super::config::KubeAuthConfig>) -> String {
+    cfg.and_then(|k| k.revoked_clients.clone()).unwrap_or_else(|| DEFAULT_PLACE.to_string())
 }
 
 #[derive(Default)]
@@ -87,7 +102,7 @@ impl RevokedClients {
         match read {
             Ok(data) => {
                 if g.error.take().is_some() {
-                    tracing::info!("revoked clients: {NAMESPACE}/{NAME} read again ({} listed) (#773)", data.len());
+                    tracing::info!("revoked clients: the list read again ({} listed) (#773)", data.len());
                 }
                 let mut listed: BTreeMap<String, String> = data
                     .into_iter()
@@ -107,9 +122,7 @@ impl RevokedClients {
             }
             Err(e) => {
                 if g.error.as_deref() != Some(e.as_str()) {
-                    tracing::warn!(
-                        "revoked clients: {NAMESPACE}/{NAME} not read: {e}; credential certificates refused until it is (#773)"
-                    );
+                    tracing::warn!("revoked clients: the list not read: {e}; credential certificates refused until it is (#773)");
                 }
                 g.error = Some(e);
             }
@@ -126,7 +139,7 @@ impl RevokedClients {
         let known = g.read_at.is_some_and(|t| now.saturating_duration_since(t) <= KNOWN_FOR);
         if strict && !known {
             return Verdict::Unknown(
-                g.error.clone().unwrap_or_else(|| format!("{NAMESPACE}/{NAME} has not been read")),
+                g.error.clone().unwrap_or_else(|| "the list has not been read yet".to_string()),
             );
         }
         Verdict::Clear
@@ -171,11 +184,17 @@ pub async fn refresh_once(state: &AppState) {
     let read = match state.kube_auth.clone() {
         None => Err("no apiserver configured ([management.kubernetes])".to_string()),
         Some(k) => {
-            let path = format!("/api/v1/namespaces/{NAMESPACE}/configmaps/{NAME}");
-            match tokio::time::timeout(Duration::from_secs(10), k.call("GET", &path, None)).await {
-                Err(_) => Err("no answer in 10s".to_string()),
-                Ok(Err(e)) => Err(e),
-                Ok(Ok((status, body))) => data_of(status, &body),
+            let place = place_of(state.config.management.kubernetes.as_ref());
+            match parse_place(&place) {
+                None => Err(format!("revoked_clients = {place:?} is no <namespace>/<name>")),
+                Some((ns, name)) => {
+                    let path = format!("/api/v1/namespaces/{ns}/configmaps/{name}");
+                    match tokio::time::timeout(Duration::from_secs(10), k.call("GET", &path, None)).await {
+                        Err(_) => Err(format!("{place}: no answer in 10s")),
+                        Ok(Err(e)) => Err(format!("{place}: {e}")),
+                        Ok(Ok((status, body))) => data_of(status, &body).map_err(|e| format!("{place}: {e}")),
+                    }
+                }
             }
         }
     };
@@ -238,6 +257,16 @@ mod tests {
         r.take(Ok(map(&[("not-a-digest", "x"), (&format!("sha256:{A}"), "prefixed")])), t);
         assert_eq!(r.status(t).0, 1);
         assert_eq!(r.verdict(A, false, t), Verdict::Revoked("prefixed".into()));
+    }
+
+    #[test]
+    fn a_place_is_a_namespace_and_a_name() {
+        assert_eq!(parse_place(DEFAULT_PLACE), Some(("storm-block".into(), "stormblock-revoked-clients".into())));
+        assert_eq!(parse_place("ns/a.b-1"), Some(("ns".into(), "a.b-1".into())));
+        for bad in ["", "/x", "x/", "x", "X/y", "a/b/c", "a/b c"] {
+            assert_eq!(parse_place(bad), None, "{bad:?}");
+        }
+        assert_eq!(place_of(None), DEFAULT_PLACE);
     }
 
     #[test]
