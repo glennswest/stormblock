@@ -68,7 +68,7 @@ spec:
       subresources:
         status: {}
       additionalPrinterColumns:
-        - { name: Name, type: string, jsonPath: .spec.name }
+        - { name: Volume, type: string, jsonPath: .spec.name }  # not Name: the apiserver puts the object name first (#683)
         - { name: Node, type: string, jsonPath: '.metadata.labels.storm\.io/node' }
         - { name: Size, type: integer, jsonPath: .status.capacityBytes }
         - { name: Allocated, type: integer, jsonPath: .status.allocatedBytes }
