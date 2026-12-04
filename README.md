@@ -1447,13 +1447,21 @@ volume read-only to this node's host NQN for the read.
 - Deleting the Replication, or the peer deleting a volume, deletes nothing
   here: the copy is the point.
 
-**Not yet (stage 2):**
-- writable volumes: they move by the live mirror (#295), so they are
-  listed in `errors`;
-- the registry's references (`images`, stormblock-registry#175's peer and
-  `/v1/replicate`);
-- events;
-- `credentialSecret` / `caSecret`: the peer is reached as an open one.
+**Writable volumes** (`what: [volumes]`, #660). They are copied only with
+`spec.writable: snapshot`:
+- A snapshot is taken on the peer (`POST /api/v1/volumes/snapshots`, named
+  `repl-snap-<id>-<time>`). That is a write there.
+- The snapshot is copied as of that instant (crash-consistent) under the
+  volume's own name and namespace. It is never sealed here.
+- The snapshot is deleted on the peer however the copy ends. One left there
+  is named in the error and the log.
+- Each volume is copied once: a later pass leaves the copy, which takes its
+  own writes.
+- Without the word such a volume is listed in `errors` and not copied. A
+  volume that must follow its writes moves by the live mirror (#295).
+
+**Not yet:** the registry's references (`images`, stormblock-registry#175's
+peer and `/v1/replicate`).
 
 ## On the cluster's apiserver
 

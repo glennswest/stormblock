@@ -94,6 +94,84 @@ pub struct Spec {
     /// MiB/s; 0 unlimited.
     #[serde(default)]
     pub bandwidth_mi_bps: u64,
+    /// How a peer volume that takes writes (`what: [volumes]`) is copied
+    /// (#660). `snapshot`: a snapshot is taken on the peer (a write
+    /// there), copied as of that instant, crash-consistent, then deleted
+    /// on the peer. Unset: such a volume is listed in `status.errors` and
+    /// not copied. Each is copied once; a later pass leaves the copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable: Option<String>,
+}
+
+/// `spec.writable`'s one way (#660).
+pub const WRITABLE_SNAPSHOT: &str = "snapshot";
+
+/// The transient snapshot's name on the peer: its source and the time,
+/// found again by its prefix should a delete be lost.
+pub fn snapshot_name(source_id: &str, t: u64) -> String {
+    let short: String = source_id.chars().filter(|c| c.is_ascii_hexdigit()).take(8).collect();
+    format!("repl-snap-{short}-{t}")
+}
+
+/// Take the snapshot on the peer; its id.
+async fn peer_snapshot(c: &crate::http::Client, base: &str, source_id: &str, name: &str) -> Result<String, String> {
+    let url = format!("{base}/api/v1/volumes/snapshots");
+    let r = c
+        .post(&url)
+        .json(&serde_json::json!({"name": name, "source_volume_id": source_id}))
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    if !r.status().is_success() {
+        let code = r.status().as_u16();
+        let body = r.text().await.unwrap_or_default();
+        return Err(format!("a snapshot on the peer: HTTP {code}: {}", body.chars().take(300).collect::<String>()));
+    }
+    let v: Value = r.json().await.map_err(|e| format!("{url}: {e}"))?;
+    v["id"].as_str().map(str::to_string).ok_or_else(|| format!("{url}: the answer names no id"))
+}
+
+/// Delete the transient snapshot on the peer.
+async fn peer_drop(c: &crate::http::Client, base: &str, id: &str) -> Result<(), String> {
+    let url = format!("{base}/api/v1/volumes/{id}");
+    let r = c.delete(&url).send().await.map_err(|e| format!("{url}: {e}"))?;
+    match r.status().as_u16() {
+        // Gone already is gone.
+        200..=299 | 404 => Ok(()),
+        code => Err(format!("{url}: HTTP {code}: {}", r.text().await.unwrap_or_default().chars().take(300).collect::<String>())),
+    }
+}
+
+/// The peer volume as its snapshot is copied: the snapshot's extents under
+/// the volume's own name, namespace and size, never sealed here, no parent.
+pub fn as_snapshot(v: &PeerVol, snap_id: &str) -> PeerVol {
+    PeerVol { id: snap_id.to_string(), sealed: false, parent: None, seal_sha256: None, ..v.clone() }
+}
+
+/// Copy a writable peer volume through a snapshot on the peer (#660),
+/// which is deleted however the copy ends.
+pub async fn copy_writable(
+    state: &Arc<AppState>,
+    c: &crate::http::Client,
+    base: &str,
+    v: &PeerVol,
+    pace: &mut Pace,
+    hooks: &Hooks<'_>,
+) -> Result<Copied, String> {
+    let name = snapshot_name(&v.id, now());
+    let snap = peer_snapshot(c, base, &v.id, &name).await?;
+    let r = copy_one(state, c, base, &as_snapshot(v, &snap), None, pace, hooks).await;
+    match peer_drop(c, base, &snap).await {
+        Ok(()) => r,
+        Err(e) => {
+            tracing::warn!("replication: the peer's snapshot {name} ({snap}) of {}/{} not deleted: {e} (#660)", v.namespace, v.name);
+            match r {
+                // The copy stands; what is left on the peer is said.
+                Ok(c) => Ok(c),
+                Err(why) => Err(format!("{why}; and the peer's snapshot {name} ({snap}) was not deleted: {e}")),
+            }
+        }
+    }
 }
 
 fn once() -> String {
@@ -278,6 +356,9 @@ pub fn check(spec: &Spec) -> Result<(), String> {
     }
     if !matches!(spec.mode.as_str(), "once" | "mirror") {
         return Err(format!("spec.mode: {}: once or mirror", spec.mode));
+    }
+    if let Some(w) = spec.writable.as_deref().filter(|w| *w != WRITABLE_SNAPSHOT) {
+        return Err(format!("spec.writable: {w}: {WRITABLE_SNAPSHOT}, or unset"));
     }
     if spec.mode == "mirror" && spec.every < 30 {
         return Err("spec.every: at least 30 seconds".into());
@@ -1098,7 +1179,9 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                     });
                 }
                 Some((id, _, _)) => outcome = Err(format!("a different volume of this name is here ({}): not overwritten", id.0)),
-                None if !v.sealed => outcome = Err("takes writes on the peer: a writable volume moves by the live mirror (#295), not a copy".into()),
+                None if !v.sealed && spec.writable.is_none() => {
+                    outcome = Err("takes writes on the peer: copied only with `spec.writable: snapshot` (a snapshot taken on the peer, #660), or moved by the live mirror (#295)".into())
+                }
                 None => {
                     // Its parent here, when the parent was replicated.
                     let parent_here = match &v.parent {
@@ -1123,7 +1206,12 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                     };
                     let (planned, made) = (|_: u64, _: u64, _: u64, _: u64| {}, |_: VolumeId| {});
                     let hooks = Hooks { planned: &planned, made: &made, moved: &moved };
-                    match copy_one(state, &c, &base, v, parent_here, &mut pace, &hooks).await {
+                    let copied = if v.sealed {
+                        copy_one(state, &c, &base, v, parent_here, &mut pace, &hooks).await
+                    } else {
+                        copy_writable(state, &c, &base, v, &mut pace, &hooks).await
+                    };
+                    match copied {
                         Ok(Copied { id, extents: mine, bytes, times, .. }) => {
                             // Each copy's time by step (#776).
                             let total = times.total().max(0.001);
@@ -1334,7 +1422,7 @@ mod tests {
     #[test]
     fn selection_and_parents_first() {
         let all = vec![pv("c2", "golden-b-2", "golden", Some("c1")), pv("c1", "golden-b-1", "golden", Some("p")), pv("p", "golden-a", "golden", None), pv("v", "data", "volume", None), pv("m", "iso", "media", None)];
-        let spec = Spec { from: Peer::default(), what: vec![], select: Select::default(), mode: "once".into(), every: 600, bandwidth_mi_bps: 0 };
+        let spec = Spec { from: Peer::default(), what: vec![], select: Select::default(), mode: "once".into(), every: 600, bandwidth_mi_bps: 0, writable: None };
         let ids: Vec<String> = selected(&spec, &all).into_iter().map(|v| v.id).collect();
         assert_eq!(ids, vec!["p", "m", "c1", "c2"], "the sealed kinds by default, parents before clones, by name at a depth");
         let spec = Spec { what: vec!["volumes".into()], ..spec.clone() };
@@ -1384,7 +1472,7 @@ mod tests {
             uid: "u".into(),
             generation: 1,
             created: 1,
-            spec: Spec { from: Peer { engine: Some("http://forge.g16.lo:9090".into()), ..Default::default() }, what: vec![], select: Select::default(), mode: "once".into(), every: 600, bandwidth_mi_bps: 0 },
+            spec: Spec { from: Peer { engine: Some("http://forge.g16.lo:9090".into()), ..Default::default() }, what: vec![], select: Select::default(), mode: "once".into(), every: 600, bandwidth_mi_bps: 0, writable: None },
             status: Status { phase: "Synced".into(), items: Items { total: 3, done: 3, failed: 0 }, ..Default::default() },
             map: BTreeMap::new(),
         };
@@ -1396,6 +1484,23 @@ mod tests {
         assert!(check(&Spec { mode: "sometimes".into(), ..r.spec.clone() }).is_err());
         assert!(check(&Spec { from: Peer::default(), ..r.spec.clone() }).is_err(), "an engine kind needs the engine");
         assert!(check(&Spec { from: Peer::default(), what: vec!["images".into()], ..r.spec.clone() }).is_ok());
+    }
+
+    #[test]
+    fn a_writable_volume_is_copied_through_a_snapshot_on_the_peer() {
+        let base = Spec { from: Peer { engine: Some("http://peer:9090".into()), ..Default::default() }, what: vec!["volumes".into()], select: Select::default(), mode: "once".into(), every: 600, bandwidth_mi_bps: 0, writable: None };
+        assert!(check(&base).is_ok());
+        assert!(check(&Spec { writable: Some("snapshot".into()), ..base.clone() }).is_ok());
+        assert!(check(&Spec { writable: Some("live".into()), ..base.clone() }).is_err(), "only snapshot");
+        let j: Spec = serde_json::from_value(json!({"from": {"engine": "http://peer:9090"}, "what": ["volumes"], "writable": "snapshot"})).unwrap();
+        assert_eq!(j.writable.as_deref(), Some(WRITABLE_SNAPSHOT));
+        assert!(!serde_json::to_string(&base).unwrap().contains("writable"), "unset is not written");
+        let n = snapshot_name("9cf7a70a-d02e-4095-b0a2-cf5e35b4ab87", 1_765_000_000);
+        assert_eq!(n, "repl-snap-9cf7a70a-1765000000");
+        let v = PeerVol { id: "src".into(), name: "data".into(), namespace: "apps".into(), kind: "volume".into(), sealed: false, parent: Some("gold".into()), seal_sha256: Some("ab".into()), size: 1 << 30, ..Default::default() };
+        let s = as_snapshot(&v, "snap");
+        assert_eq!((s.id.as_str(), s.name.as_str(), s.namespace.as_str(), s.size), ("snap", "data", "apps", 1 << 30), "the snapshot's extents under the volume's own name");
+        assert_eq!((s.sealed, s.parent, s.seal_sha256), (false, None, None));
     }
 
     fn regex_lite(s: &str) -> bool {

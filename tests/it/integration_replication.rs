@@ -97,3 +97,73 @@ async fn a_golden_and_its_clone_replicated() {
     ph.abort();
     hh.abort();
 }
+
+/// A writable peer volume (#660) with `spec.writable: snapshot`: copied as
+/// of a snapshot taken on the peer, the bytes the same, never sealed here,
+/// and the snapshot deleted on the peer once read. Without the word it is
+/// an error, never half copied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writable_volume_replicated_through_a_snapshot_on_the_peer() {
+    let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (peer, here) = (engine(&da, true).await, engine(&db, false).await);
+    let x = DEFAULT_EXTENT_SIZE;
+    let scratch = peer.volume_manager.lock().await.create_volume_any("scratch", 2 * x).await.unwrap();
+    put(&peer, scratch, 0, 0x55, 4096).await;
+    put(&peer, scratch, x + 4096, 0x66, 8192).await;
+
+    let (purl, ph) = serve(peer.clone()).await;
+    let (hurl, hh) = serve(here.clone()).await;
+    let c = reqwest::Client::new();
+    let wait = |name: &'static str| {
+        let (c, hurl) = (c.clone(), hurl.clone());
+        async move {
+            let mut last = String::new();
+            for _ in 0..200 {
+                last = c.get(format!("{hurl}/apis/storage.storm.io/v1/replications/{name}")).send().await.unwrap().text().await.unwrap();
+                if last.contains(r#""phase":"Synced""#) || last.contains(r#""phase":"Failed""#) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            last
+        }
+    };
+
+    // Without `writable`: listed as an error, nothing made.
+    let made = c
+        .post(format!("{hurl}/apis/storage.storm.io/v1/replications"))
+        .json(&serde_json::json!({ "metadata": { "name": "plain" }, "spec": { "from": { "engine": purl }, "what": ["volumes"] } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201, "{}", made.text().await.unwrap());
+    let last = wait("plain").await;
+    assert!(last.contains(r#""phase":"Failed""#) && last.contains("spec.writable: snapshot"), "{last}");
+    assert!(by_name(&here, "scratch").await.is_none(), "not half copied");
+    c.delete(format!("{hurl}/apis/storage.storm.io/v1/replications/plain")).send().await.unwrap();
+
+    let bad = c
+        .post(format!("{hurl}/apis/storage.storm.io/v1/replications"))
+        .json(&serde_json::json!({ "metadata": { "name": "bad" }, "spec": { "from": { "engine": purl }, "what": ["volumes"], "writable": "live" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 422, "writable is snapshot or unset");
+
+    let made = c
+        .post(format!("{hurl}/apis/storage.storm.io/v1/replications"))
+        .json(&serde_json::json!({ "metadata": { "name": "snap" }, "spec": { "from": { "engine": purl }, "what": ["volumes"], "writable": "snapshot" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201, "{}", made.text().await.unwrap());
+    let last = wait("snap").await;
+    assert!(last.contains(r#""phase":"Synced","items":{"total":1,"done":1,"failed":0}"#), "{last}");
+    let s = by_name(&here, "scratch").await.expect("the writable volume is here");
+    assert!(!here.volume_manager.lock().await.is_sealed(&s), "a copy of a writable volume takes writes here too");
+    assert!(all_of(&here, s).await == all_of(&peer, scratch).await, "the bytes as of the snapshot");
+    assert_eq!(peer.volume_manager.lock().await.volume_ids().len(), 1, "the snapshot on the peer was deleted");
+    assert_eq!(served_here(&peer).await, 0, "the snapshot's namespace let go of");
+    ph.abort();
+    hh.abort();
+}
