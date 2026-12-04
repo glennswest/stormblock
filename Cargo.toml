@@ -132,9 +132,9 @@ fio-ext4 = { git = "https://github.com/glennswest/fio.ext4.rs", rev = "bbae21852
 stormcast = { git = "https://github.com/glennswest/stormcast", rev = "4244a3f1bcf28fd818e4fa9bde694b646ba94c07" }
 
 # Pinned by commit, never by tag (#480: a tag can be moved, and the supply
-# chain is checked by commit): mkfs-xfs v0.3.0 and fio-xfs v0.3.0's. fio-xfs
+# chain is checked by commit): mkfs-xfs v0.4.0 + its device and admin fixes (00f96f34, #669) and fio-xfs v0.3.0's. fio-xfs
 # takes no mkfs-xfs of its own, so the two move independently.
-mkfs-xfs = { git = "https://github.com/glennswest/mkfs.xfs.rs", rev = "b635843c78a172d569b43e5ce5b57aee109f3bb7", default-features = false }
+mkfs-xfs = { git = "https://github.com/glennswest/mkfs.xfs.rs", rev = "00f96f3466b1467db790f39ce67a060f1e063daa", default-features = false }
 fio-xfs = { git = "https://github.com/glennswest/fio.xfs.rs", rev = "a72b29fc7c83b23f3258d5fc4d6e37845fff01b8", default-features = false }
 
 # Async utilities
