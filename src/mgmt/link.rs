@@ -107,6 +107,9 @@ pub struct Link {
     pub drive_programmed_max: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_hardware_max: Option<u32>,
+    /// The HBA phy's hardware maximum (#644, `maximum_linkrate_hw`), Mbit/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_hardware_max: Option<u32>,
     pub level: Level,
     /// Since when it has been at this level.
     pub since: u64,
@@ -180,6 +183,7 @@ pub fn next(prev: Option<&Link>, sas: &str, drive: Read, host: Read, at: u64) ->
                 host_maximum: None,
                 drive_programmed_max: None,
                 drive_hardware_max: None,
+                host_hardware_max: None,
                 level: Level::Settling,
                 since: at,
                 streak: 0,
@@ -200,6 +204,7 @@ pub fn next(prev: Option<&Link>, sas: &str, drive: Read, host: Read, at: u64) ->
             host_maximum: prev.and_then(|p| p.host_maximum.clone()),
             drive_programmed_max: prev.and_then(|p| p.drive_programmed_max),
             drive_hardware_max: prev.and_then(|p| p.drive_hardware_max),
+            host_hardware_max: prev.and_then(|p| p.host_hardware_max),
             level: Level::Settling,
             since: prev.map_or(at, |p| p.since),
             streak: 0,
@@ -231,6 +236,7 @@ pub fn next(prev: Option<&Link>, sas: &str, drive: Read, host: Read, at: u64) ->
         host_maximum: p.host_maximum.clone(),
         drive_programmed_max: p.drive_programmed_max,
         drive_hardware_max: p.drive_hardware_max,
+        host_hardware_max: p.host_hardware_max,
         level,
         since: if level == p.level { p.since } else { at },
         streak,
@@ -303,6 +309,7 @@ pub fn record(
         };
         let mut l = next(prev, sas, drive, hread, at);
         if !l.stale {
+            l.host_hardware_max = hname.as_deref().and_then(host_hw_max);
             l.host_phy = hname;
             l.host_maximum = hmax;
         }
@@ -337,6 +344,23 @@ pub fn record(
     publish(&l, labels);
 }
 
+/// The HBA phy's hardware maximum (#644): `maximum_linkrate_hw` of
+/// `/sys/class/sas_phy/<name>` (`$STORMBLOCK_SYSFS` stands in for `/sys`).
+fn host_hw_max(name: &str) -> Option<u32> {
+    let sys = std::env::var("STORMBLOCK_SYSFS").unwrap_or_else(|_| "/sys".into());
+    let t = std::fs::read_to_string(std::path::Path::new(&sys).join("class/sas_phy").join(name).join("maximum_linkrate_hw")).ok()?;
+    Some(crate::drive::mpt::linkrate_mbps(t.trim())).filter(|r| *r > 0)
+}
+
+/// The rate a link-rate policy pins the drive at (#644), Mbit/s: the HBA
+/// phy's maximum when it is below what its hardware can, whoever set it
+/// (`storage.drives[].linkRate`, `stormblock hba linkrate`). `None`: no pin.
+pub fn policy_rate(l: &Link) -> Option<u32> {
+    let set = crate::drive::mpt::linkrate_mbps(l.host_maximum.as_deref()?);
+    let hw = l.host_hardware_max?;
+    (set > 0 && set < hw).then_some(set)
+}
+
 /// What `/metrics` labels a drive's series with.
 #[derive(Debug, Clone, Default)]
 pub struct Labels {
@@ -368,8 +392,22 @@ fn publish(l: &Link, lb: &Labels) {
             labelled!(counter, "storm_drive_link_loss_of_sync_total").absolute(p.loss_of_sync as u64);
             labelled!(counter, "storm_drive_link_phy_resets_total").absolute(p.phy_resets as u64);
             labelled!(gauge, "storm_drive_link_rate_mbps").set(p.rate_mbps as f64);
+            // What the phy's hardware can (#644): a side not read is absent.
+            let max = if side == "host" { l.host_hardware_max } else { l.drive_hardware_max };
+            if let Some(m) = max {
+                labelled!(gauge, "storm_drive_link_max_rate_mbps").set(m as f64);
+            }
         }
     }
+    // Present only while a policy pins the link (#644); NaN withdraws it.
+    metrics::gauge!(
+        "storm_drive_link_policy_rate_mbps",
+        "node" => lb.node.clone(),
+        "drive" => lb.drive.clone(),
+        "bay" => lb.bay.clone(),
+        "shelf" => lb.shelf.clone()
+    )
+    .set(policy_rate(l).map_or(f64::NAN, |r| r as f64));
     metrics::gauge!(
         "storm_drive_link_level",
         "node" => lb.node.clone(),
@@ -485,6 +523,33 @@ pub fn get(sas: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #644: a link is pinned when its HBA phy's maximum is below what the
+    /// hardware can; the hardware maximum is read from sysfs.
+    #[test]
+    fn a_pin_is_a_maximum_below_the_hardware() {
+        let dir = tempfile::tempdir().unwrap();
+        let phy = dir.path().join("class/sas_phy/phy-1:3");
+        std::fs::create_dir_all(&phy).unwrap();
+        std::fs::write(phy.join("maximum_linkrate_hw"), "12.0 Gbit\n").unwrap();
+        std::env::set_var("STORMBLOCK_SYSFS", dir.path());
+        assert_eq!(host_hw_max("phy-1:3"), Some(12000));
+        assert_eq!(host_hw_max("phy-1:4"), None, "a phy not listed: absent");
+        std::env::remove_var("STORMBLOCK_SYSFS");
+        let mut l = next(None, "0x5000cca27ea19055", Ok(vec![phy_of(0)]), Ok(vec![phy_of(0)]), 60);
+        l.host_hardware_max = Some(12000);
+        l.host_maximum = Some("6.0 Gbit".into());
+        assert_eq!(policy_rate(&l), Some(6000), "bay 3 held at 6 Gbit");
+        l.host_maximum = Some("12.0 Gbit".into());
+        assert_eq!(policy_rate(&l), None, "at the hardware's maximum: no pin");
+        l.host_hardware_max = None;
+        l.host_maximum = Some("6.0 Gbit".into());
+        assert_eq!(policy_rate(&l), None, "the hardware maximum unread: no claim of a pin");
+    }
+
+    fn phy_of(n: u32) -> PhyLink {
+        phy(n, 0, 0)
+    }
 
     fn phy(sync: u32, resets: u32, inv: u32) -> PhyLink {
         PhyLink { phy: 0, rate_mbps: 12000, attached_sas: None, invalid_dwords: inv, disparity_errors: 0, loss_of_sync: sync, phy_resets: resets }

@@ -653,6 +653,13 @@ protected write and read was good. Nobody read the counter.
   (gauge), labelled `node, drive, bay, shelf, side=drive|host, phy`, and
   `storm_drive_link_level` (-1 settling, 0 ok, 1 degraded, 2 failing),
   `storm_drive_link_stale` (1 while the last sample was not read).
+  `storm_drive_link_max_rate_mbps` (same labels as the rate, #644) is what
+  the phy's hardware can do: the HBA side's `maximum_linkrate_hw`, the drive
+  side's hardware maximum from mode page 0x19/1. A side that cannot be read
+  is absent. `storm_drive_link_policy_rate_mbps` (node, drive, bay, shelf) is
+  present only while a link-rate policy pins the drive, meaning the HBA
+  phy's maximum is set below its hardware's (`storage.drives[].linkRate` or
+  `stormblock hba linkrate`). For ironprom's `StormDriveLinkBelowMax`.
   Health (open, no token) has `drive_links`: each drive's level, since when,
   `stale`,
   the drive side's loss-of-sync rate and its rate in Mbit/s. The

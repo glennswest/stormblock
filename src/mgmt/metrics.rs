@@ -158,6 +158,11 @@ impl PrometheusRegistry {
         }
         for (key, cell) in &inner.gauges {
             let v = f64::from_bits(cell.0.load(Ordering::Relaxed));
+            // A gauge set to NaN is a series withdrawn (#644: a link-rate
+            // policy lifted): absent, as Prometheus rules expect.
+            if v.is_nan() {
+                continue;
+            }
             families
                 .entry(key.name().to_string())
                 .or_insert_with(|| ("gauge", Vec::new()))
@@ -517,5 +522,10 @@ mod tests {
         assert!(text.contains("t_seconds_bucket{le=\"+Inf\"} 2\n"), "{text}");
         assert!(text.contains("t_seconds_sum 2.03\n"), "{text}");
         assert!(text.contains("t_seconds_count 2\n"), "{text}");
+        // #644: a gauge set to NaN is withdrawn, back when set again.
+        g.set(f64::NAN);
+        assert!(!reg.render().contains("t_gauge{"), "a withdrawn series is absent");
+        g.set(6000.0);
+        assert!(reg.render().contains("t_gauge{slab=\"a\",tier=\"hot\"} 6000\n"));
     }
 }
