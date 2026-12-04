@@ -54,6 +54,11 @@ pub struct FsUsage {
     pub size: u64,
     pub used: u64,
     pub avail: u64,
+    /// Mounted read-only (`ST_RDONLY`), or the volume is sealed (#698): its
+    /// fill is the golden's, fixed when it was built. No condition is set on
+    /// it; nothing can act on one (the modules volume warned at 85 % on every
+    /// boot of every node).
+    pub read_only: bool,
 }
 
 impl FsUsage {
@@ -80,7 +85,12 @@ pub fn statfs(path: &str) -> std::io::Result<FsUsage> {
     let f = st.f_frsize as u64;
     let size = st.f_blocks as u64 * f;
     let free = st.f_bfree as u64 * f;
-    Ok(FsUsage { size, used: size.saturating_sub(free), avail: st.f_bavail as u64 * f })
+    Ok(FsUsage {
+        size,
+        used: size.saturating_sub(free),
+        avail: st.f_bavail as u64 * f,
+        read_only: st.f_flag & libc::ST_RDONLY != 0,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -119,7 +129,7 @@ impl Fill {
     /// (and their transition time) only when they cross.
     fn read(&mut self, id: VolumeId, usage: FsUsage, mounted_at: String, now: u64) -> &mut VolFill {
         let p = usage.percent();
-        let (filling, full) = (p >= FILLING_PERCENT, p >= FULL_PERCENT);
+        let (filling, full) = if usage.read_only { (false, false) } else { (p >= FILLING_PERCENT, p >= FULL_PERCENT) };
         let v = self.vols.entry(id).or_insert_with(|| VolFill {
             usage,
             mounted_at: mounted_at.clone(),
@@ -290,7 +300,8 @@ pub async fn pass(state: &Arc<AppState>) {
             let Some(f) = facts.get(&r.id) else { continue };
             let name = f.name.clone();
             let before = fill.vols.get(&r.id).map(|v| (v.filling.on, v.full.on));
-            let v = fill.read(r.id, r.usage, r.mounted_at.clone(), now);
+            let usage = FsUsage { read_only: r.usage.read_only || f.sealed, ..r.usage };
+            let v = fill.read(r.id, usage, r.mounted_at.clone(), now);
             let p = r.usage.percent();
             if before != Some((v.filling.on, v.full.on)) && (v.filling.on || before.is_some()) {
                 let what = if v.full.on { "VolumeFull" } else if v.filling.on { "VolumeFilling" } else { "room again" };
@@ -384,7 +395,7 @@ mod tests {
     use super::*;
 
     fn u(used: u64, avail: u64) -> FsUsage {
-        FsUsage { size: used + avail + 3, used, avail }
+        FsUsage { size: used + avail + 3, used, avail, read_only: false }
     }
 
     #[test]
@@ -428,6 +439,24 @@ mod tests {
         // Gone from the reads: gone from the status.
         f.keep_only(&Default::default());
         assert!(f.status(&id).is_none());
+    }
+
+    /// #698: the read-only modules volume at 85 % (a sealed golden's fill)
+    /// is read and counted, never VolumeFilling.
+    #[test]
+    fn a_read_only_filesystem_is_never_filling() {
+        let id = VolumeId(uuid::Uuid::new_v4());
+        let mut f = Fill::default();
+        let ro = FsUsage { read_only: true, ..u(1839, 340) };
+        assert_eq!(ro.percent(), 85);
+        let v = f.read(id, ro, "/usr/lib/kernel".into(), 1_000);
+        assert!(!v.filling.on && !v.full.on);
+        let s = f.status(&id).unwrap();
+        assert_eq!(s["conditions"][0]["status"], "False");
+        assert_eq!(s["conditions"][1]["status"], "False");
+        assert_eq!(s["filesystem"]["usedPercent"], 85);
+        // Writable again (a remount): the condition comes back.
+        assert!(f.read(id, u(1839, 340), "/usr/lib/kernel".into(), 2_000).filling.on);
     }
 
     #[test]

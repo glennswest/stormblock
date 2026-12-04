@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #698: no VolumeFilling or VolumeFull on a filesystem mounted read-only (`ST_RDONLY`) or on a sealed volume. Their fill is a golden's, fixed when it was built, so nothing can act on a condition there. The read-only `modules` volume warned at 85 % on every boot of every node (12.97, pvetest1/pvetest2). Its usage is still read, counted and exported. Test: `mgmt::fill::tests::a_read_only_filesystem_is_never_filling`.
 - **ci:** #725: check.sh runs nextest over the whole workspace (`--workspace`), apart from the runtime tests (stage 4) and the benches. Before this, it ran the root package only, so the crates' own unit tests (`stormblock-nvmeof`, the #713 overlay fix and #682's Identify among them, `pallet-format`, `screen-spec`) were in clippy but never run.
 - **feat:** #682 (stormblock-registry#201): a volume exported over NVMe/TCP tells initiators its backing parity set's full stripe.
   - Identify Namespace sets NSFEAT bit 4 and NPWG = NPWA = NOWS = the stripe in blocks (zero-based). Before this, NSFEAT was `0x04` alone, so the registry fell back to 8 MiB requests that end in a partial stripe on a 3+1 set.
