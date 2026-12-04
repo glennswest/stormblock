@@ -244,8 +244,20 @@ Each array's `status` (`GET /api/v1/arrays`, `…/{id}`) carries:
   `started_at`, `finished_at` (unix seconds), and `write_errors` (writes
   onto a rebuilt drive that failed, each one failing that member).
 - `scrub`: the same rate, ETA and times, with `mismatches` and `repaired`.
+- `resync`: the resync of the chunks a cut left half written, run at
+  assembly. It has the scrub's shape: `total_bytes` is the dirty chunks'
+  span, and `mismatches`/`repaired` are the units whose members disagreed.
 
 A member's view has `readd` and `resync_bytes` (#657). A rebuild's position
-is kept in the superblocks and resumed after a restart; its counters start
+is kept in the superblocks and resumed after a restart. Its counters start
 again with the new run.
+
+**Kept across a restart.** With a data directory, each array's last
+`rebuild`, `scrub` and `resync` are written to `<data_dir>/recovery-runs.json`
+every 5 s while a run goes, and once when it ends. The file is captured into
+`stormblock-state` with the rest of the data directory. After a restart, a
+kind this engine has not run yet shows the kept one. A kept run that still
+said `running` shows `running: false` and `error: "cut short by an engine
+restart"`. `GET …/scrub` answers with the kept scrub too. A released array's
+runs are forgotten.
 
