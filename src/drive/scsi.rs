@@ -2103,7 +2103,7 @@ pub fn raw(t: &dyn Transport, cdb: &[u8], alloc: usize) -> Result<RawReply, Stri
 /// A CDB written as hex, spaces allowed.
 pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     let h: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if !h.len().is_multiple_of(2) || h.is_empty() {
+    if h.len() % 2 != 0 || h.is_empty() {
         return Err(format!("{s:?}: hex, two digits a byte"));
     }
     (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| format!("{s:?}: hex, two digits a byte"))).collect()
