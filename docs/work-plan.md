@@ -274,7 +274,8 @@ Done:
 - The rules are shared (`erase_word::check`) by the API and the boot. The API also refuses an appliance, an id already done, or an engine with no state.
 - Every boot says what it did, even with no word: `ERASE:` on the console, `erase-word-last.json` (where it looked), and `refused` with why in `erase-words.json`. `GET` reads them.
 
-Check: check.sh and a test round. Then stormcos#1711 runs step 3 with the PUT.
+Check: check.sh ALL PASS at edea44a2 (1694 tests, runtime tests). fcffbc54's check found a real bug: an empty id passed the API. It was fixed in edea44a2. One rerun stalled silently mid-compile on its own VM (stormcentral#2058).
+Test round: not run yet. Four rounds at edea44a2 errored in the machine's own apiserver wait: pvetest1/pvetest3 /readyz don't answer (stormcentral#2066). Close after it passes; then stormcos#1711 runs step 3 with the PUT.
 
 ## #788 — the install-config's erase word: stormcert-data laid again empty (2026-12-04, P0)
 
