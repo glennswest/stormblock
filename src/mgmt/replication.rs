@@ -1352,7 +1352,8 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
             Some(l) => {
                 let id = l.parse().ok().map(VolumeId);
                 match id {
-                    Some(id) => state.volume_manager.lock().await.get_volume_handle(&id).is_some(),
+                    // A copy found broken (#665) is set aside: copied again.
+                    Some(id) => state.volume_manager.lock().await.get_volume_handle(&id).is_some() && !crate::fs::template::is_broken_golden(&id),
                     None => false,
                 }
             }

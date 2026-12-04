@@ -1325,6 +1325,11 @@ pub async fn clone_volume_unsealed_ok(
     clone_volume_impl(vm, source, spec, false).await
 }
 
+/// Whether a golden was found not to hold what its record says (#665).
+pub fn is_broken_golden(id: &VolumeId) -> bool {
+    golden_broken(id).is_some()
+}
+
 /// Sealed goldens whose content is not their record (#665): the record says a
 /// filesystem and the first blocks hold none, found by a clone's stamp. By
 /// volume id, with why; not served to clones again. A golden laid again gets a
@@ -1343,15 +1348,52 @@ fn golden_broken(id: &VolumeId) -> Option<String> {
 /// A clone's stamp found no filesystem where its sealed source's record says
 /// one (#665: server8's `cilium-operator`, "no ext2/3/4 superblock found"):
 /// the golden is marked, said once, and refused to every later clone.
-fn mark_golden_broken(id: VolumeId, name: &str, kind: &str, err: &str) {
+fn mark_golden_broken(id: VolumeId, name: &str, kind: &str, err: &str) -> bool {
     let why = format!(
         "golden {name} ({id}): its record says {kind}, and a clone of it found none ({err}); \
          it is not served to clones: lay it again from the release, the registry or a peer (#665)"
     );
     let mut b = BROKEN_GOLDENS.lock().unwrap_or_else(|e| e.into_inner());
-    if !b.iter().any(|(v, _)| *v == id) {
-        tracing::error!("{why}");
-        b.push((id, why));
+    if b.iter().any(|(v, _)| *v == id) {
+        return false;
+    }
+    tracing::error!("{why}");
+    b.push((id, why));
+    true
+}
+
+/// The name a broken golden is set aside under (#665).
+pub fn set_aside_name(name: &str, t: u64) -> String {
+    format!("{name}-broken-{t}")
+}
+
+/// Set a broken golden aside (#665): renamed `<name>-broken-<unix>`, so its
+/// name is free for a good copy. The registry lays an image's golden again
+/// on its next demand, a Replication copies it again on its next pass, and
+/// a release's golden is laid again by the next install. The broken one
+/// stays, with its clones and its id (still refused to clones), as
+/// evidence, until someone deletes it. Returns the new name.
+pub async fn set_aside_broken(vm: &Arc<VmLock>, id: VolumeId, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let aside = set_aside_name(name, t);
+    let r = vm.lock().await.rename_volume(id, &aside).await;
+    match r {
+        Ok(()) => {
+            crate::volume::VolumeManager::persist_detached(vm).await;
+            let mut b = BROKEN_GOLDENS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = b.iter_mut().find(|(v, _)| *v == id) {
+                e.1.push_str(&format!("; set aside as {aside}, so {name} can be laid again"));
+            }
+            tracing::warn!("golden {name} ({id}) set aside as {aside}: its name is free for a good copy (#665)");
+            Some(aside)
+        }
+        Err(e) => {
+            tracing::warn!("golden {name} ({id}) not set aside: {e} (#665)");
+            None
+        }
     }
 }
 
@@ -1550,7 +1592,9 @@ async fn clone_volume_impl(
                             Some(h) => h.name().await,
                             None => String::new(),
                         };
-                        mark_golden_broken(source, &name, &fs.kind, &e.to_string());
+                        if mark_golden_broken(source, &name, &fs.kind, &e.to_string()) {
+                            set_aside_broken(vm, source, &name).await;
+                        }
                     }
                     drop(dev);
                     return Err(discard_or_report(

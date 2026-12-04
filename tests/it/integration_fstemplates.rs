@@ -2395,4 +2395,19 @@ async fn a_golden_whose_content_is_not_its_record_is_not_served() {
         Err(e) => panic!("refused, but not as a conflict: {e}"),
         Ok(_) => panic!("a clone of a golden known broken"),
     }
+    // Set aside (#665): its name is free for a good copy, the broken one kept
+    // under `<name>-broken-<unix>` and still refused.
+    let named = |n: &'static str| {
+        let vm = vm.clone();
+        async move { vm.lock().await.find_volume(n).await }
+    };
+    assert_eq!(named("cilium-operator.golden").await, None, "the name is free");
+    let aside = vm.lock().await.get_volume_handle(&g).unwrap().name().await;
+    assert!(aside.starts_with("cilium-operator.golden-broken-"), "{aside}");
+    assert!(stormblock::fs::template::is_broken_golden(&g));
+    let marked = broken_goldens();
+    assert!(marked.iter().any(|(id, why)| *id == g && why.contains(&format!("set aside as {aside}"))), "{marked:?}");
+    // A good copy takes the name.
+    let fresh = vm.lock().await.create_volume_any("cilium-operator.golden", DEFAULT_EXTENT_SIZE).await;
+    assert!(fresh.is_ok(), "{fresh:?}");
 }
