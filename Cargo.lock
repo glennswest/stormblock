@@ -1674,8 +1674,8 @@ source = "git+https://www.github.com/glennswest/mkfs.iso.rs?rev=0ac298a53cd0e31e
 
 [[package]]
 name = "mkfs-xfs"
-version = "0.3.0"
-source = "git+https://github.com/glennswest/mkfs.xfs.rs?rev=b635843c78a172d569b43e5ce5b57aee109f3bb7#b635843c78a172d569b43e5ce5b57aee109f3bb7"
+version = "0.4.0"
+source = "git+https://github.com/glennswest/mkfs.xfs.rs?rev=00f96f3466b1467db790f39ce67a060f1e063daa#00f96f3466b1467db790f39ce67a060f1e063daa"
 dependencies = [
  "async-trait",
  "futures",

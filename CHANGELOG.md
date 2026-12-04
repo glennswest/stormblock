@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **deps:** #669: mkfs-xfs is pinned at 00f96f34 (v0.4.0 and its fixes #14–#22: refusals worded, `-N` writes nothing, malformed superblocks refused rather than panicking, every superblock checked before the first write, FileDevice I/O on the blocking pool). #703: one mkfs-ext4: our c01d8ab3 is patched in under fio-ext4, which still takes e009cf40.
 - **fix:** #793: a copy-on-write, relocate, trim or parity release no longer writes or discards a freed slot while holding the slab registry's write lock.
   - pvetest3's log named the holder: `the slab registry (write) was held 2.6s … at src/volume/thin.rs:2103`, the copy-on-write's `dec_ref`. Dozens of I/O tasks, fsck, `GET /api/v1/slabs`, health and the serve reconciler waited behind it.
   - The share now drops in memory under the lock (`dec_ref_batch_deferred`, #761's path for deletes), and the table write and DISCARD run after it is released (`ThinVolumeHandle::release_held` / `finish_frees`). Every single-slot release in `volume/thin.rs` goes this way.
