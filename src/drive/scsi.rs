@@ -2998,7 +2998,7 @@ mod tests {
         assert_eq!((s.as_deref(), m.as_deref()), (Some("standard"), Some("04ff00000007")));
         assert_eq!(parse_one_opcode(&[0, 0x01, 0, 0]).0.as_deref(), Some("not supported"));
         assert_eq!(parse_one_opcode(&[0]), (None, None));
-        let ps = vec![(1u16, vec![0, 0, 0, 2]), (2, vec![0xFF, 0xFF, 0xFF, 0xFF]), (4, vec![0, 0, 0x01, 0x00])];
+        let ps = [(1u16, vec![0, 0, 0, 2]), (2, vec![0xFF, 0xFF, 0xFF, 0xFF]), (4, vec![0, 0, 0x01, 0x00])];
         let mut f = FormatState::default();
         parse_format_status(&ps, &mut f);
         assert_eq!(f.grown_defects_during_certification, Some(2));

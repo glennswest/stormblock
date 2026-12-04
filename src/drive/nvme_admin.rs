@@ -238,7 +238,7 @@ pub fn parse_error_log(b: &[u8]) -> Vec<ErrorEntry> {
         })
         .filter(|e| e.count != 0)
         .collect();
-    v.sort_by(|a, b| b.count.cmp(&a.count));
+    v.sort_by_key(|e| std::cmp::Reverse(e.count));
     v
 }
 

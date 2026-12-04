@@ -1136,7 +1136,7 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
         name,
         if failed == 0 { "Normal" } else { "Warning" },
         if failed == 0 { "Synced" } else { "ItemsFailed" },
-        &format!("a pass ended: {done} of {total} here, {failed} failed, {copied_n} copied, in {:.0} s", el),
+        &format!("a pass ended: {done} of {total} here, {failed} failed, {copied_n} copied, in {el:.0} s"),
     );
     tracing::info!(
         "replication {name}: a pass ended: {done} of {total} here, {failed} failed, in {:.1} h; {copied_n} copied, {:.1} MB/s; their time: {} (#656, #776)",
