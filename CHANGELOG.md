@@ -5,6 +5,12 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-03
+- **feat:** #788 (stormcos#1711): the install-config's `erase:` word lays `stormcert-data` again empty, once.
+  - Both triggers, one path: the word in the running node's install-config (`/state/config/install-config.yaml`, read off `stormcos-state`) and then a reboot, or in a stormbootx maintenance boot's or forge claim's install-config.
+  - `boot-local` runs it on a boot from the node's own disk, right after a release ticket and before anything is resolved, exported or mounted. As a release does, it deletes the volume (its slots queued for overwrite) and lays a fresh clone of its blank golden under the same name.
+  - Once per `id`, recorded in `stormblock-state` (`erase-words.json`); written `running` before the delete, so a cut is finished by the next boot.
+  - Refused, with nothing erased: any other volume, no id, or an appliance (a node with boothost records) without `appliance: allowed`.
+  - Test: `cli::release_erase_tests::the_erase_word_lays_stormcert_data_again_empty_once`; `erase_word::tests`.
 - **feat:** #773 (stormcentral#1996): a node-CA client certificate on the live revocation list is no credential (401).
   - The list is the ConfigMap `storm-block/stormblock-revoked-clients`, keyed by the certificate's SHA-256 (of its DER). It is read through `[management.kubernetes]` every 30 s and checked on each request, so a revocation takes effect within a minute, on open connections too. A missing ConfigMap is an empty list.
   - While the list cannot be read (no good read in 90 s), a stormcentral credential (`O=stormcentral:credential`, CN `sc-cred-…`) and a named forge client (#772) are refused. The node's own certificates are checked against the last list read and otherwise taken: on stormcos the apiserver runs on this engine's volumes.

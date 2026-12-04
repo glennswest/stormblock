@@ -191,6 +191,63 @@ again, still fresh. A cut between its delete and the rename is finished
 by the next boot. A volume of origin `release` that has no golden to lay it
 from is erased and named in the report.
 
+## The erase word: `stormcert-data` laid again empty (#788)
+
+The owner, 2026-12-03: "Can stormbootx empty your stormcert-data? that would
+be the way" / "Just to erase stormcert data". This takes one volume, through
+the install-config, with one code path for both triggers:
+
+```yaml
+erase:
+  volume: stormcert-data   # the only volume it takes
+  id: c2nr0q2-1711-3       # run once: a later boot with the same id does nothing
+  appliance: allowed       # the owner's word, needed on an appliance
+```
+
+**The triggers.**
+- **Live:** the word is written into the running node's install-config
+  (`/state/config/install-config.yaml`, in `stormcos-state`), then the node
+  reboots.
+- **A stormbootx maintenance boot**, or a forge claim: the word is in that
+  boot's install-config (`/run/stormblock/install-config.yaml`, the media's,
+  or `install-config.forge.yaml`, forge's).
+
+`boot-local` reads the staged copies first, then the node's own, which it
+reads straight off `stormcos-state` before anything is mounted. Never
+`--force`, never a kernel argument.
+
+**When:** on a boot from the node's own disk, right after a release ticket,
+before anything is resolved, exported or mounted.
+
+**What:** as a release lays a volume again. `stormcert-data` is deleted, and
+its freed slots are queued for overwrite (`Erasing`, at least `once`). A
+fresh clone of the sealed golden it came from is laid under the same name,
+with a new filesystem identity and the same origin. On stormcos that golden
+is the blank (`blank_golden stormcert-data 64M`), so the volume comes back
+empty. The console says `ERASE: done: stormcert-data laid again empty from
+<golden> (word <id>), N slot(s) (…) to overwrite`, and the engine's log
+carries the same to syslog.
+
+**Once.** Each id's outcome is kept in `stormblock-state`
+(`erase-words.json`: `done`, or `absent` when there was no such volume).
+`running` is written with the golden before the delete, so a boot cut
+part-way lays the volume on the next one, and never leaves it missing. A
+step that fails after that stops the boot; the next boot finishes it.
+
+**Refused** (said on the console; nothing erased and nothing recorded, so a
+corrected word under the same id runs):
+- any volume but `stormcert-data`;
+- a word with no `id`;
+- an **appliance** without `appliance: allowed`. An appliance is a node whose
+  state holds boothost records, that is one serving other machines' boot
+  claims, as forge and forge1 do. Erasing `stormcert-data` there loses its
+  CA;
+- a `stormcert-data` that is a clone of no sealed golden here.
+
+After the erase the node has no CA: `stormcert-init` refuses to mint, naming
+its mint guard, and the apiserver does not start (stormcos#1711 step 3). It
+comes back with a fresh install.
+
 ## Crypto-erase (designed, not built)
 
 Crypto-erase covers a single volume on flash.

@@ -12088,6 +12088,12 @@ async fn handle_boot_local(
     // node's own disk, before anything is resolved, exported or mounted.
     if resumed.is_none() && !check && !slab_paths.is_empty() && slab_paths.iter().all(|p| !is_fabric_uri(p)) {
         mgr = run_release_ticket(mgr).await?;
+        // The install-config's erase word (#788): stormcert-data laid again
+        // empty, once, at the same point and on the same terms.
+        let (m, _) = crate::erase_word::run(mgr, &crate::erase_word::STAGED)
+            .await
+            .map_err(|e| anyhow::anyhow!("erase word: {e}"))?;
+        mgr = m;
     }
     // Booting from the machine's own disk is the disk taken (#344, #345): the
     // verdict says so, keeping the initramfs's inventory. A boot from the
@@ -18862,6 +18868,101 @@ mod release_erase_tests {
             return None;
         }
         read_file(&dev, path).await.ok().map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// #788: the install-config's erase word, as boot-local runs it from the
+    /// node's own disk: `stormcert-data` laid again empty from its blank
+    /// golden, once per id; any other volume, an appliance without the
+    /// owner's word, refused with nothing erased; a run cut after its delete
+    /// laid by the next.
+    #[tokio::test]
+    async fn the_erase_word_lays_stormcert_data_again_empty_once() {
+        use crate::erase_word::{run, Ran, RECORD};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.slab").display().to_string();
+        let staged = dir.path().join("install-config.yaml");
+        let old_cert;
+        let word = "erase:\n  volume: stormcert-data\n  id: c2-1711-3\n";
+        {
+            let dev = Arc::new(FileDevice::open_with_capacity(&path, 512 * 1024 * 1024).await.unwrap()) as Arc<dyn BlockDevice>;
+            let slab = Slab::format_with(
+                dev,
+                SlabFormat::new(SLOT, StorageTier::Hot).with_role(SlabRole::Data).with_metadata(8 * 1024 * 1024),
+            )
+            .await
+            .unwrap();
+            let sid = slab.slab_id();
+            let mut mgr = VolumeManager::new(SLOT);
+            mgr.add_slab(slab).await;
+            mgr.keep_metadata_in_first(&[sid]);
+            let g_state = golden(&mut mgr, "stormcos-state.golden", &[("/config/stormcos.toml", "[node]\n")], Origin::Release).await;
+            let g_engine = golden(&mut mgr, "stormblock-state.golden", &[("/engine/.keep", "")], Origin::Release).await;
+            let g_cert = golden(&mut mgr, "golden-stormcert-data", &[], Origin::Release).await;
+            // The live trigger: the word in the node's own install-config.
+            clone_of(&mut mgr, g_state, "stormcos-state", Origin::Release, &[("/config/install-config.yaml", word)]).await;
+            clone_of(&mut mgr, g_engine, "stormblock-state", Origin::Release, &[]).await;
+            old_cert = clone_of(&mut mgr, g_cert, "stormcert-data", Origin::Release, &[("/ca/ca.key", "the node CA's key")]).await;
+            mgr.persist().await;
+        }
+        let paths = vec![path.clone()];
+        let (mgr, _) = open_slabs_resuming(&paths, None, true).await.unwrap();
+        assert_eq!(file(&mgr, "stormcert-data", "/ca/ca.key").await.as_deref(), Some("the node CA's key"));
+
+        // Another volume, staged ahead of the node's own: refused, nothing erased.
+        std::fs::write(&staged, "erase:\n  volume: fastetcd-data\n  id: x\n").unwrap();
+        let st = [staged.to_str().unwrap()];
+        let (mgr, ran) = run(mgr, &st).await.unwrap();
+        assert!(matches!(&ran, Ran::Refused(w) if w.contains("stormcert-data alone")), "{ran:?}");
+        assert!(file(&mgr, "stormcert-data", "/ca/ca.key").await.is_some());
+        std::fs::remove_file(&staged).unwrap();
+
+        // An appliance (a boot host in its state) without the owner's word: refused.
+        let store = crate::state::StateStore::open_volume(mgr.get_volume(&mgr.find_volume("stormblock-state").await.unwrap()).unwrap()).await;
+        let mut syn = crate::volume::synonym::SynonymStore::in_memory();
+        syn.set_aliases("server7", &[]).unwrap();
+        store.put("synonyms.json", serde_json::to_vec(&syn).unwrap()).await.unwrap();
+        let (mgr, ran) = run(mgr, &[]).await.unwrap();
+        assert!(matches!(&ran, Ran::Refused(w) if w.contains("appliance")), "{ran:?}");
+        assert!(file(&mgr, "stormcert-data", "/ca/ca.key").await.is_some(), "an appliance's CA kept");
+        store.put("synonyms.json", serde_json::to_vec(&crate::volume::synonym::SynonymStore::in_memory()).unwrap()).await.unwrap();
+
+        // A node: the word runs, from stormcos-state.
+        let (mgr, ran) = run(mgr, &[]).await.unwrap();
+        let Ran::Done(o) = &ran else { panic!("{ran:?}") };
+        assert_eq!(o.state, "done");
+        assert!(o.source.contains("stormcos-state"), "{o:?}");
+        let new = mgr.find_volume("stormcert-data").await.expect("laid again under the same name");
+        assert_ne!(new, old_cert);
+        assert!(mgr.get_volume_handle(&old_cert).is_none(), "the old one deleted");
+        assert_eq!(file(&mgr, "stormcert-data", "/ca/ca.key").await, None, "empty: the CA is gone");
+        assert_eq!(mgr.origin(&new), Origin::Release, "of the same origin");
+        assert!(mgr.parent(&new).is_some_and(|p| mgr.is_sealed(&p)), "a clone of the blank golden");
+        let rec: crate::erase_word::Record = serde_json::from_slice(&store.get(RECORD).await.unwrap()).unwrap();
+        assert_eq!(rec["c2-1711-3"].state, "done");
+
+        // Once: the word still there, the next boot does nothing.
+        let (mut mgr, ran) = run(mgr, &[]).await.unwrap();
+        assert_eq!(ran, Ran::AlreadyDone);
+        assert_eq!(mgr.find_volume("stormcert-data").await, Some(new));
+
+        // A run cut after its delete (the record `running`, no volume):
+        // the next boot lays it.
+        let g = mgr.parent(&new).unwrap();
+        mgr.delete_volume(new).await.unwrap();
+        mgr.persist().await;
+        let mut cut = rec.clone();
+        cut.get_mut("c2-1711-3").unwrap().state = "running".into();
+        cut.get_mut("c2-1711-3").unwrap().from = Some(g.0.to_string());
+        store.put(RECORD, serde_json::to_vec(&cut).unwrap()).await.unwrap();
+        let (mgr, ran) = run(mgr, &[]).await.unwrap();
+        assert!(matches!(&ran, Ran::Done(o) if o.state == "done"), "{ran:?}");
+        assert!(mgr.find_volume("stormcert-data").await.is_some(), "laid by the next boot");
+
+        // Persisted: a reopen sees what the run left.
+        drop(mgr);
+        let (mgr, _) = open_slabs_resuming(&paths, None, true).await.unwrap();
+        assert!(mgr.find_volume("stormcert-data").await.is_some());
+        assert_eq!(file(&mgr, "stormcert-data", "/ca/ca.key").await, None);
     }
 
     #[tokio::test]

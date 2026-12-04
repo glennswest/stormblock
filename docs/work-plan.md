@@ -264,6 +264,22 @@ stormboot-serve's `Intent`. Laid → `local`.
 check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 (38, outside check.sh, #725) passed.
 
+## #788 — the install-config's erase word: stormcert-data laid again empty (2026-12-04, P0)
+
+Owner: "Just to erase stormcert data", by an install-config word for both triggers (live and a stormbootx maintenance boot), consumed once.
+
+Done:
+- `erase_word`: `erase: {volume: stormcert-data, id, appliance?}`. It is read from the staged install-configs (media, forge), then from `stormcos-state:/config/install-config.yaml` (the live trigger).
+- It is run in `boot-local` after the release ticket, on a boot from the node's own disk.
+- It deletes the volume (EraseLevel::Once) and lays a clone of its sealed golden under the same name, of the same origin.
+- `erase-words.json` in `stormblock-state` records `running` (with the golden) before the delete, then `done`.
+- Refusals: another volume, no id, an appliance without `appliance: allowed`, no golden.
+- An appliance is a node whose `synonyms.json` holds boothost records. stormcos has no install-config forge role yet (storminstall#7 open); serving others' boot claims is what makes forge and forge1 appliances.
+
+Proof (stormcos#1711 step 3, C2NR0Q2) is stormcos/stormcentral's: put the word in C2NR0Q2's install-config on forge (`PUT …/boothost/C2NR0Q2/install-config`), reboot, then read the console and syslog (`ERASE: done`, then `stormcert-init` refusing to mint).
+
+Check: check.sh, and a test round.
+
 ## #773 — refuse a revoked node-CA client certificate from a live list (2026-12-03)
 
 stormcentral#1996's credentials (`CN=sc-cred-<name>`, `O=stormcentral:credential`) come from the apiserver's CSR API. Since #772 they are named clients (scoped, reviewed, refused with no node-CA CRL), but stormcert's CRL (`tls_client_crl`) never lists them: the apiserver's signer issued them, not stormcert. Revoking in stormcentral today removes nothing. The first check.sh (4b97041c) failed only the new test, which had no CRL and no review answer, unlike a stormcos node; fixed.

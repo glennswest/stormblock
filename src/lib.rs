@@ -19,6 +19,7 @@ pub mod pair;
 pub mod rebalance;
 pub mod rebuild;
 pub mod release_erase;
+pub mod erase_word;
 pub mod scrub;
 pub mod http;
 pub mod logging;
