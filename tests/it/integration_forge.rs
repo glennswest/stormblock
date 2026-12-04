@@ -407,7 +407,7 @@ async fn a_node_booting_from_a_forge_is_handed_its_trust_and_the_first_node_writ
     assert_eq!(claim().await["forge_trust"]["url"], "https://forge.g8.lo:6443");
 
     // What a claim wrote this boot is never overwritten by the node's own.
-    forge_trust::write_dir(&node_dir, CA, "https://other-forge:6443", "x.y", None, "claim http://other-forge:9090").unwrap();
+    forge_trust::write_dir(&node_dir, CA, "https://other-forge:6443", "x.y", None, None, "claim http://other-forge:9090").unwrap();
     assert!(!forge_trust::write_self(&state).await);
     assert_eq!(std::fs::read_to_string(node_dir.join("url")).unwrap(), "https://other-forge:6443\n");
 

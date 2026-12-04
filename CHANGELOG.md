@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #780 (stormcert#150): forge trust carries `crl_url`.
+  - `PUT /api/v1/forge/trust` takes it (an `http(s)://` URL with a host), keeps it, and returns it from `GET`.
+  - Every boot claim hands it on, and `boot-claim` writes `/run/stormblock/forge/crl-url` before `from` (a stale one goes when the trust has none). A forge node writes its own.
+  - Before this, the PUT dropped the field silently, so a forge with its own signer or port left every node fetching a CRL URL that 404s.
+  - Test: `mgmt::forge_trust::tests::the_crl_url_is_written_before_from_and_goes_when_the_trust_has_none`.
 - **feat:** #762: a drive of the engine's own that stops answering is said and degrades health.
   - Health's `drives_unanswered` names each drive with a request unanswered for 30 s or more (`device`, `unanswered`, `oldest_secs`). `status` is `degraded` once one passes 120 s.
   - The watchdog logs `drive: HUNG: … answer nothing for 120s or more: /dev/ublkb65535 N unanswered, the oldest Ns (served by process P)`.
