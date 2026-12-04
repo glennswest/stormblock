@@ -354,14 +354,16 @@ Done (code, tests, docs and changelog):
 - **#632:** the install record's `health` and the boot screen read stormipmi's strip on the node. Proof needed: forge1's next install page.
 - **#724:** docs (storminstall#53 filed). Closed.
 - **#582:** a slow slab sync says where its time went. Next: the X9's line decides FUA entry writes.
-- **#665:** a golden whose first blocks lack its recorded filesystem is marked and refused to clones (`broken_goldens` in health). Re-fetching it is not done yet.
+- **#665:** a golden whose first blocks lack its recorded filesystem is marked and refused to clones (`broken_goldens` in health), and set aside so it is laid again.
 
 - **#588:** an array's `margin` and `redundancy_restored`; rebuild and scrub have `rate_bytes_per_sec`, `eta_seconds`, `started_at`/`finished_at`, and the rebuild has `write_errors`.
-  - A run's counters are not kept across a restart; its position is, in the superblocks.
+  - The resync after a cut is a run of its own (`status.resync`). Each array's last rebuild, scrub and resync are kept in `recovery-runs.json`; one still running at a restart reads `cut short by an engine restart`.
 - **#612:** a SATA drive's IDENTIFY and SMART table, an NVMe drive's admin logs (`/storage/nvme/{name}/details`), FORMAT UNIT support and log 0x08, enclosure slots and the locate LED (ses sysfs), SANITIZE block/crypto (confirmed, refused in use), a raw read-only SCSI command (admin), NVMe and ATA rows.
-  - Not done: smartpqi/aacraid's ioctls, and the shelf's SES elements other than slots, parsed (the raw RECEIVE DIAGNOSTIC reads them). The CR and console side belongs to other repos.
-- **#660 item 3:** a Replication's Events. stormcos#1725 is filed for the `events` grant.
-  - Items 1, 2 and 4 (writable volumes, the registry, peer credentials) are still open.
+  - The shelf's PSUs, fans, temperatures, voltages and currents from SES pages 1 and 2 (`/storage/enclosures/elements`).
+  - Not done: smartpqi/aacraid's passthrough ioctls (no such card on a test machine). The CR and console side belongs to other repos.
+- **#660:** item 3, Events (stormcos#1725 for the grant). Item 4, `credentialSecret`/`caSecret`. Item 1, writable volumes with `spec.writable: snapshot` (a snapshot on the peer, copied, deleted there). Item 2, `what: [images]`: the node registry's `POST /v1/sync`, followed into `status.images`.
+  - Proof needed: a Replication from forge on a test machine (stormcos#1725 first).
+- **#665 (more):** a broken golden is set aside (`<name>-broken-<unix>`), its name free for the registry, a Replication or an install to lay again.
 
 Closed as already fixed: #604 (#605), #613 (#628), #615 (verified on 12.96), #594 (#663).
 
@@ -369,7 +371,7 @@ Not done:
 - #645: the memory edit was refused here, and it is "propose only": the owner's.
 - #741: gated on every node running step 1.
 
-Check: 9b6b98b4 failed one test, the read cache's budget rounding (1788/1789), fixed in 26c57def. The stale re-runs were cancelled. One check for the batch at the head is pending.
+Check: 9b6b98b4 failed one test, the read cache's budget rounding (1788/1789), fixed in 26c57def. f642ba4b: ALL PASS (1812/1812), stormblock short on pvetest1 passed 5/0/1 (d0186096bf); #608, #610, #651, #791 closed on it. The second half (#588 runs, #660 items 1–2, #612 SES elements, #665 set-aside): check at ae321c44 pending.
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 
