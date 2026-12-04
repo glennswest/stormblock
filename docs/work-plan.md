@@ -264,6 +264,24 @@ stormboot-serve's `Intent`. Laid → `local`.
 check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 (38, outside check.sh, #725) passed.
 
+## 2026-12-04 batch: #624, #626, #269 (P0)
+
+- **#624: fixed in code** (4ad05f01). `image::storage`'s YAML subset reads quoted scalars as YAML does:
+  - `''` in single quotes;
+  - backslash escapes in double quotes;
+  - `\"` no longer ending the quote in `strip_comment`;
+  - quoted keys.
+
+  A parse error names its key. The test uses forge1 12.87's exact `storage.wipe.why`. The note was a known key (`wipe.why`); `storage:` keeps refusing unknown keys (#573's strictness), so nothing changed there.
+- **#626: closed, nothing to build.**
+  - The sense on a lay EIO, and `on_drive_failure: continue`, are #625. The link counters before and after the lay are #642.
+  - A corrupt format reads "needs a FORMAT UNIT again" (#621 keeps the format an act).
+  - The cause was a marginal SAS link on one NetApp drive (#627); the owner pulled the drive.
+- **#269: closed on today's syslog.** Four flow-overs on stormblock1 and pvetest2 (2026-12-03/04): no lock wait over 38 ms, no stall or unanswered-ublk line, no control-plane stall. stormblock1's moved 3031 extents at 57 MB/s.
+- **#793 filed:** pvetest3's test workload with no flow-over: the volume manager waited 1–4.5 s on fsck, clone and list.
+
+Check: one check.sh for the batch (#791's edea44a2 plus #624). The test round waits on pvetest1/3 (stormcentral#2066).
+
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 
 C2NR0Q2 (stormcos#1711 step 3): the word was put in forge's boothost install-config and the node got a BMC reboot. It booted its own disk, so forge's claim was never staged. The node's own install-config needs a shell. Nothing said whether boot-local saw a word.

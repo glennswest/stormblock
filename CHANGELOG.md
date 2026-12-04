@@ -5,6 +5,12 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **fix:** #624: the install-config reader takes quoted scalars as YAML does.
+  - In single quotes, `''` is one apostrophe. Before, it ended the value: forge1 12.87's `storage.wipe.why` note read as "unexpected ''s formats completed…", and the install refused every drive and went FATAL diskless.
+  - In double quotes, the backslash escapes are read, and `\"` no longer ends the value, so a `#` inside is no comment.
+  - Quoted keys are read the same way.
+  - A value that cannot be read names its key (`why: an unclosed quote`).
+  - Test: `image::storage::tests::a_quoted_value_reads_as_yaml_reads_it`, with forge1's exact value.
 - **feat:** #791 (stormcos#1711): the erase word reaches a running node with no shell, and what boot-local did with it can be read from outside.
   - `PUT /api/v1/erase-word {volume, id, appliance?}` (destructive) keeps the word in the engine's state, captured to `stormblock-state` before the 202. `boot-local` reads it after the staged install-configs and before the node's own. A node rebooted onto its own disk stages no forge claim, which is why C2NR0Q2's word never ran. `DELETE` cancels.
   - The API checks a word by the boot's rules (400), and refuses an appliance without `appliance: allowed`, an id already run, or an engine with no state volume (409).
