@@ -618,6 +618,16 @@ async fn enclosure_slots() -> Response {
     }
 }
 
+/// `GET /api/v1/storage/enclosures/elements` (#612): each shelf's power
+/// supplies, fans, temperatures, voltages and currents, read from its SES
+/// pages 1 and 2 through its sg node. Read-only.
+async fn enclosure_elements() -> Response {
+    match tokio::task::spawn_blocking(crate::drive::ses::elements).await {
+        Ok(e) => Json(serde_json::json!({"enclosures": e})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct LocateRequest {
     on: bool,
@@ -1036,6 +1046,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/storage/hba/{sas}/details", axum::routing::get(hba_details))
         .route("/api/v1/storage/nvme/{name}/details", axum::routing::get(nvme_details))
         .route("/api/v1/storage/enclosures/slots", axum::routing::get(enclosure_slots))
+        .route("/api/v1/storage/enclosures/elements", axum::routing::get(enclosure_elements))
         .route("/api/v1/storage/nvme", axum::routing::get(nvme_rows))
         .route("/api/v1/storage/ata", axum::routing::get(ata_rows))
         .route("/api/v1/storage/hba/{sas}/scsi", axum::routing::post(hba_scsi))

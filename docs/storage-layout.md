@@ -593,8 +593,17 @@ ready (#611)`). The API:
   the slot number, its type and status, the `locate`, `fault` and `active`
   LEDs, and the block devices of the drive in it.
   `POST /api/v1/storage/enclosures/{id}/slots/{component}/locate {"on": true}`
-  lights the slot's locate LED; `false` puts it out. The shelf's temperature,
-  fan, PSU and voltage elements are not in sysfs and are not read yet.
+  lights the slot's locate LED; `false` puts it out.
+- `GET /api/v1/storage/enclosures/elements` (#612): each shelf's other
+  elements, read from its SES device through its sg node
+  (`/sys/class/enclosure/<addr>/device/scsi_generic`) with RECEIVE DIAGNOSTIC
+  RESULTS pages 1 (configuration) and 2 (status). It lists power supplies,
+  fans (`rpm`), temperatures (`celsius`), voltages (`volts`), currents
+  (`amps`), controllers and expanders. Each has its status word (`ok`,
+  `critical`, `noncritical`, …) and its flags (`fail`, `ac fail`,
+  `over temperature warning`, `predicted failure`, …). `state` is the shelf's
+  own critical, noncritical, unrecoverable and info bits. Read-only. An
+  enclosure that cannot be read carries `error`.
 - `POST /api/v1/storage/hba/{sas}/action` (admin token, #274): `spin_up`,
   `spin_down`, `self_test`, `self_test_extended`, or `format` with
   `block_size` (512 or 4096), `pi` (`none` or `type1`) and `confirm` = the
