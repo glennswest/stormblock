@@ -82,6 +82,8 @@ The line "Or via BMC if the board supports IPMI firmware update" (line 188, Phas
 
 **Check.** check.sh ALL PASS at bcd62d3d (1677 tests); test round pvetest2 passed (737e591839). Commented on #768 (2026-12-03), which stays open for the owner's call on asks 1-3 and the stale set.
 
+
+Owner, 2026-12-04: the recommendation approved. Asks 1-3 (stop devices on SIGTERM, stormpump unmounting first, an ext4 check every boot) dropped: the cause was another layout's system legs, fixed by bcd62d3d. The stale node-data set's refusal is filed as #787. Closed 2026-12-04.
 ## #764 — one ublk queue unanswered; then the engine (pvetest3 14.12, 2026-11-29 04:25Z and 13:28Z) (2026-12-03, P1)
 
 **What the logs show.**
