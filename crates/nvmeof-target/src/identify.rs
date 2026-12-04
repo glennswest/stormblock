@@ -173,8 +173,10 @@ pub fn controller(
 }
 
 /// Identify Namespace data (4096 bytes): `blocks` of `block_size` bytes,
-/// `nguid` the namespace's identity, `anagrpid` its ANA group (0: none).
-pub fn namespace(blocks: u64, block_size: u32, nguid: &[u8; 16], anagrpid: u32) -> Vec<u8> {
+/// `nguid` the namespace's identity, `anagrpid` its ANA group (0: none),
+/// `write_grid` the blocks a write is best cut on and aligned to (#682: a
+/// parity set's full stripe; 0 or 1: none).
+pub fn namespace(blocks: u64, block_size: u32, nguid: &[u8; 16], anagrpid: u32, write_grid: u32) -> Vec<u8> {
     let mut data = vec![0u8; 4096];
 
     // NSZE, NCAP, NUSE (in LBAs)
@@ -184,6 +186,16 @@ pub fn namespace(blocks: u64, block_size: u32, nguid: &[u8; 16], anagrpid: u32) 
 
     // NSFEAT: Deallocate (TRIM) supported
     data[24] = 0x04;
+    // NSFEAT bit 4 (OPTPERF): NPWG, NPWA and NOWS are valid (#682), all
+    // zero-based LBA counts. An initiator that reads them (the registry,
+    // stormblock-registry#201; Linux's io_opt) writes whole stripes.
+    if write_grid > 1 && write_grid <= 1 << 16 {
+        data[24] |= 0x10;
+        let g = ((write_grid - 1) as u16).to_le_bytes();
+        data[64..66].copy_from_slice(&g); // NPWG
+        data[66..68].copy_from_slice(&g); // NPWA
+        data[72..74].copy_from_slice(&g); // NOWS
+    }
     // NLBAF = 0 (one format), FLBAS = format 0, DPS none.
 
     // NMIC bit 0: the namespace may be reached through several controllers
@@ -228,11 +240,30 @@ mod tests {
 
     #[test]
     fn a_namespace_reports_its_size_and_block() {
-        let d = namespace(12582912, 4096, &[7; 16], 0);
+        let d = namespace(12582912, 4096, &[7; 16], 0, 0);
         assert_eq!(u64::from_le_bytes(d[0..8].try_into().unwrap()), 12582912);
         assert_eq!(d[130], 12);
-        assert_eq!(namespace(8, 512, &[0; 16], 0)[130], 9);
+        assert_eq!(namespace(8, 512, &[0; 16], 0, 0)[130], 9);
         assert_eq!(&d[104..120], &[7; 16]);
+        // No grid: Deallocate only, NOWS unset.
+        assert_eq!(d[24], 0x04);
+        assert_eq!(&d[64..74], &[0; 10]);
+    }
+
+    /// #682: a 3+1 set of 256 KiB units, 4096-byte blocks: a 768 KiB full
+    /// stripe, 192 blocks, said zero-based in NPWG, NPWA and NOWS with
+    /// NSFEAT bit 4.
+    #[test]
+    fn a_namespace_on_a_parity_set_says_its_full_stripe() {
+        let d = namespace(1 << 20, 4096, &[1; 16], 0, 192);
+        assert_eq!(d[24], 0x14);
+        for at in [64, 66, 72] {
+            assert_eq!(u16::from_le_bytes([d[at], d[at + 1]]), 191, "offset {at}");
+        }
+        assert_eq!(&d[68..72], &[0; 4], "NPDG/NPDA left to the discard granularity");
+        // Too large for the 16-bit fields: not said rather than wrong.
+        assert_eq!(namespace(1 << 20, 512, &[1; 16], 0, 1 << 17)[24], 0x04);
+        assert_eq!(namespace(1 << 20, 512, &[1; 16], 0, 1)[24], 0x04);
     }
 
     #[test]

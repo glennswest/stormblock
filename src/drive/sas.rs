@@ -51,6 +51,10 @@ pub struct SasDevice {
     /// every other caller (group commit) instead of the kernel's flush per
     /// request that `RWF_DSYNC` turns into on such a drive.
     fua: bool,
+    /// The kernel's `queue/optimal_io_size` (#682): stormraid's set says its
+    /// full stripe there. 0 when the kernel says none, or a partition does
+    /// not start on it.
+    write_grid: u32,
     /// Held across a read-modify-write, so two partial-block writes to the
     /// same block cannot each keep the other's bytes out.
     rmw: tokio::sync::Mutex<()>,
@@ -126,6 +130,7 @@ impl SasDevice {
         let device_type = detect_drive_type(&path);
         let discards = file_block.is_none() && queue_value(&path, "discard_max_bytes").is_some_and(|v| v > 0);
         let fua = file_block.is_none() && queue_value(&path, "fua") == Some(1);
+        let write_grid = if file_block.is_none() { write_grid_of(&path, block_size) } else { 0 };
         // A zoned or drive-managed SMR disk is said once (#282).
         if file_block.is_none() && !read_only {
             super::identity::note_recording(&path);
@@ -143,6 +148,7 @@ impl SasDevice {
             device_type,
             discards,
             fua,
+            write_grid,
             rmw: tokio::sync::Mutex::new(()),
             flushes: Default::default(),
         })
@@ -196,6 +202,10 @@ impl BlockDevice for SasDevice {
 
     fn block_size(&self) -> u32 {
         self.block_size
+    }
+
+    fn write_grid(&self) -> u32 {
+        self.write_grid
     }
 
     fn optimal_io_size(&self) -> u32 {
@@ -425,6 +435,20 @@ fn queue_value(path: &str, what: &str) -> Option<u64> {
     let at = |dir: &std::path::Path| std::fs::read_to_string(dir.join("queue").join(what)).ok();
     let text = at(&base).or_else(|| at(std::fs::canonicalize(&base).ok()?.parent()?))?;
     text.trim().parse().ok()
+}
+
+/// The grid a block device's writes are best cut on (#682): its queue's
+/// `optimal_io_size`, when it is a whole number of blocks above one block,
+/// and a partition starts on it (`start`, in 512-byte sectors).
+fn write_grid_of(path: &str, block_size: u32) -> u32 {
+    let opt = queue_value(path, "optimal_io_size").unwrap_or(0);
+    let start = std::fs::canonicalize(path)
+        .ok()
+        .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .and_then(|n| std::fs::read_to_string(std::path::Path::new("/sys/class/block").join(n).join("start")).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    super::grid_if_aligned(opt, block_size, start * 512)
 }
 
 /// Detect if a block device is SSD or HDD via the rotational flag. A

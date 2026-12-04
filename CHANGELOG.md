@@ -5,6 +5,14 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-04
+- **feat:** #682 (stormblock-registry#201): a volume exported over NVMe/TCP tells initiators its backing parity set's full stripe.
+  - Identify Namespace sets NSFEAT bit 4 and NPWG = NPWA = NOWS = the stripe in blocks (zero-based). Before this, NSFEAT was `0x04` alone, so the registry fell back to 8 MiB requests that end in a partial stripe on a 3+1 set.
+  - `BlockDevice::write_grid` carries it:
+    - an engine RAID-5/6 set's `stripe_bytes`;
+    - a kernel device's `queue/optimal_io_size` (stormraid's set), when it's whole blocks and a partition starts on it;
+    - a volume's grid is the least common multiple of its slabs' grids, when their slots start on it and a slot holds a whole number of it.
+  - A plain drive, a mirror, a volume with parity of its own, or a grid over 65536 blocks says none. `optimal_io_size` is unchanged (iSCSI's LBPPBE).
+  - Tests: `identify::tests::a_namespace_on_a_parity_set_says_its_full_stripe`, `volume::thin::write_grid_tests`.
 - **fix:** #746: the read test's sg leg on QEMU's sda.
   - On 14.03 pvetest3, SG_IO itself refused 1 MiB and 4 MiB reads with EINVAL and no sense data, and the leg reported them as `failed`.
   - The leg now splits a read to the queue's transfer limit: the smaller of `max_sectors_kb` and `max_hw_sectors_kb`. If that's not known, it halves the command on an EINVAL, down to 64 KiB.

@@ -72,6 +72,7 @@ pub fn identify_namespace(device: &Arc<dyn BlockDevice>) -> Vec<u8> {
         bs,
         uuid.as_bytes(),
         super::ana::state_of(uuid).group(),
+        device.write_grid() / bs.max(1),
     )
 }
 

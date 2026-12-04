@@ -231,6 +231,9 @@ impl BlockDevice for RideThrough {
     fn optimal_io_size(&self) -> u32 {
         self.inner.optimal_io_size()
     }
+    fn write_grid(&self) -> u32 {
+        self.inner.write_grid()
+    }
     fn discard_granularity(&self) -> u32 {
         self.inner.discard_granularity()
     }

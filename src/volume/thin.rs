@@ -580,6 +580,8 @@ pub struct ThinVolumeHandle {
     /// it is dropped.
     mirror: std::sync::RwLock<Option<Arc<super::mirror::LiveMirror>>>,
     mirror_gate: Arc<tokio::sync::RwLock<()>>,
+    /// The last [`BlockDevice::write_grid`] answer (#682).
+    grid: std::sync::atomic::AtomicU32,
 }
 
 /// Counts one write, discard or write-zeroes as finished when it returns,
@@ -637,6 +639,28 @@ impl Lba {
     }
 }
 
+/// One grid for a volume over slabs of `slot_size` (#682): each slab's
+/// device grid (0: none) with where its slots start. The least common
+/// multiple of the grids of the slabs whose slots start on their grid, when
+/// a slot is a whole number of it; else 0. A slab with no grid asks nothing.
+pub fn grid_over(slot_size: u64, slabs: impl Iterator<Item = (u32, u64)>) -> u32 {
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let mut l = 0u64;
+    for (g, data_offset) in slabs {
+        let g = u64::from(g);
+        if g == 0 || data_offset % g != 0 {
+            continue;
+        }
+        l = if l == 0 { g } else { l / gcd(l, g) * g };
+        if l > slot_size {
+            return 0;
+        }
+    }
+    if l == 0 || slot_size % l != 0 || l > u64::from(u32::MAX) { 0 } else { l as u32 }
+}
+
 impl ThinVolumeHandle {
     pub fn new(
         vol: ThinVolume,
@@ -687,6 +711,7 @@ impl ThinVolumeHandle {
             snap_gate: Arc::new(tokio::sync::RwLock::new(())),
             mirror: std::sync::RwLock::new(None),
             mirror_gate: Arc::new(tokio::sync::RwLock::new(())),
+            grid: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -3569,6 +3594,21 @@ impl BlockDevice for ThinVolumeHandle {
         4096
     }
 
+    /// The grid of the slabs it is written to (#682): a write cut on it is
+    /// whole stripes of the parity set under every slab. Read from the
+    /// registry when it is free (an Identify never waits on it), else the
+    /// last answer. A volume with parity of its own has its own stripe: none.
+    fn write_grid(&self) -> u32 {
+        if self.redundancy.read().unwrap_or_else(|e| e.into_inner()).scheme.is_parity() {
+            return 0;
+        }
+        if let Ok(reg) = self.registry.try_read() {
+            let g = grid_over(self.slot_size, reg.iter().map(|(_, s)| (s.device().write_grid(), s.data_offset())));
+            self.grid.store(g, Ordering::Relaxed);
+        }
+        self.grid.load(Ordering::Relaxed)
+    }
+
     /// Space comes back a whole slab slot at a time — `discard` only frees
     /// fully-covered slots, so a smaller discard reclaims nothing (#25).
     fn discard_granularity(&self) -> u32 {
@@ -5309,5 +5349,42 @@ mod redundancy_tests {
         let pg = rebuilt.lookup_parity(p.volume_id(), 0).unwrap();
         assert_eq!(pg.legs, gem.read().await.lookup_parity(p.volume_id(), 0).unwrap().legs);
         cleanup(&paths);
+    }
+}
+
+#[cfg(test)]
+mod write_grid_tests {
+    use super::grid_over;
+
+    /// #682: a volume's grid from its slabs' grids and where their slots
+    /// start.
+    #[test]
+    fn a_volume_takes_the_grid_its_slabs_share() {
+        const MIB: u64 = 1 << 20;
+        let s768 = 768 * 1024;
+        // One slab on a 3+1 set of 256 KiB units, slots of 3 MiB: 768 KiB.
+        assert_eq!(grid_over(3 * MIB, [(s768, 3 * MIB)].into_iter()), s768 as u32);
+        // A plain-drive slab beside it asks nothing.
+        assert_eq!(grid_over(3 * MIB, [(s768, 3 * MIB), (0, MIB)].into_iter()), s768 as u32);
+        // A slot not a whole number of stripes (a 1 MiB slot): none.
+        assert_eq!(grid_over(MIB, [(s768, 0)].into_iter()), 0);
+        // Slots that do not start on the stripe: that slab is left out.
+        assert_eq!(grid_over(3 * MIB, [(s768, MIB)].into_iter()), 0);
+        // Two sets: the least common multiple, when a slot holds it.
+        assert_eq!(grid_over(4 * MIB, [(MIB as u32, 0), (2 * MIB as u32, 0)].into_iter()), 2 * MIB as u32);
+        assert_eq!(grid_over(3 * MIB, [(s768, 0), (MIB as u32, 0)].into_iter()), 3 * MIB as u32);
+        assert_eq!(grid_over(2 * MIB, [(s768, 0), (MIB as u32, 0)].into_iter()), 0);
+        assert_eq!(grid_over(MIB, std::iter::empty()), 0);
+    }
+
+    #[test]
+    fn a_kernel_grid_is_whole_blocks_and_a_partition_starts_on_it() {
+        use crate::drive::grid_if_aligned;
+        assert_eq!(grid_if_aligned(786432, 4096, 0), 786432);
+        assert_eq!(grid_if_aligned(786432, 4096, 2 * 786432), 786432);
+        assert_eq!(grid_if_aligned(786432, 4096, 1 << 20), 0, "a partition off the stripe");
+        assert_eq!(grid_if_aligned(4096, 4096, 0), 0, "one block is no grid");
+        assert_eq!(grid_if_aligned(0, 512, 0), 0);
+        assert_eq!(grid_if_aligned(6000, 4096, 0), 0);
     }
 }

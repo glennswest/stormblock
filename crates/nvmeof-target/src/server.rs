@@ -347,7 +347,7 @@ impl BootTarget {
                         };
                         let nguid = self.nguid(s, sqe.nsid());
                         if cns == CNS_NAMESPACE {
-                            identify::namespace(self.image.blocks(), self.image.block_size(), &nguid, 0)
+                            identify::namespace(self.image.blocks(), self.image.block_size(), &nguid, 0, 0)
                         } else {
                             identify::ns_desc_list(&nguid)
                         }

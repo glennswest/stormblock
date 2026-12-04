@@ -388,6 +388,14 @@ pub trait BlockDevice: Send + Sync {
     /// Optimal I/O size for alignment (typically 4096).
     fn optimal_io_size(&self) -> u32;
 
+    /// The write grid, bytes (#682): a parity set's full stripe, written
+    /// whole and aligned to it with no read-modify-write. 0: none (a plain
+    /// drive, a mirror). Reported to NVMe initiators as NPWG/NOWS; never the
+    /// physical block (`optimal_io_size` stays that, for iSCSI's LBPPBE).
+    fn write_grid(&self) -> u32 {
+        0
+    }
+
     /// Smallest span, in bytes, that `discard` can actually reclaim.
     ///
     /// Targets advertise this so initiators align their discards to something
@@ -605,6 +613,16 @@ pub async fn open_path(path: &str, read_only: bool) -> DriveResult<std::sync::Ar
         filedev::FileDevice::open(path).await?
     };
     Ok(std::sync::Arc::new(dev))
+}
+
+/// `opt` as a grid when it is more than one block, a whole number of them,
+/// fits a u32, and `start` (bytes) sits on it; else 0.
+pub fn grid_if_aligned(opt: u64, block_size: u32, start: u64) -> u32 {
+    let bs = u64::from(block_size.max(1));
+    if opt <= bs || opt % bs != 0 || opt > u64::from(u32::MAX) || start % opt != 0 {
+        return 0;
+    }
+    opt as u32
 }
 
 fn supported_uri_schemes() -> &'static str {

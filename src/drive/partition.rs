@@ -136,6 +136,12 @@ impl BlockDevice for PartitionDevice {
         self.inner.optimal_io_size()
     }
 
+    /// The disk's grid, when this partition starts on it (#682).
+    fn write_grid(&self) -> u32 {
+        let g = self.inner.write_grid();
+        if g > 0 && self.start % u64::from(g) == 0 { g } else { 0 }
+    }
+
     fn discard_granularity(&self) -> u32 {
         self.inner.discard_granularity()
     }

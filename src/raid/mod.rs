@@ -2650,6 +2650,17 @@ impl BlockDevice for RaidArray {
         }
     }
 
+    /// A parity set's full stripe (#682): written whole, no read-modify-
+    /// write. A mirror and RAID-10 have none.
+    fn write_grid(&self) -> u32 {
+        match self.level {
+            RaidLevel::Raid5 | RaidLevel::Raid6 => {
+                crate::drive::grid_if_aligned(self.geometry().stripe_bytes(), self.block_size(), 0)
+            }
+            _ => 0,
+        }
+    }
+
     fn device_type(&self) -> DriveType {
         self.members
             .read()
@@ -2765,6 +2776,9 @@ impl BlockDevice for TeeDevice {
     }
     fn optimal_io_size(&self) -> u32 {
         self.old.optimal_io_size()
+    }
+    fn write_grid(&self) -> u32 {
+        self.old.write_grid()
     }
     fn device_type(&self) -> DriveType {
         self.old.device_type()

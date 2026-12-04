@@ -301,7 +301,10 @@ check.sh ALL PASS at 1aa5127e (1660 tests); `cargo test -p stormblock-nvmeof`
 
 - **#746:** sg reads split to the queue's limit, or halved on EINVAL, and the line says so.
 
-Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746). The test round waits on pvetest1/3 (stormcentral#2066).
+- **#682:** `write_grid` from the RAID set or the kernel queue, through slabs to the volume; Identify Namespace carries NSFEAT bit 4 and NPWG/NPWA/NOWS.
+  - Still to check on forge1's node-data set: `nvme id-ns` shows `nows` = stripe − 1, and the registry's grid line.
+
+Check: one check.sh for the batch (#791's edea44a2, #624, #762, #780, #769, #746, #682). The test round waits on pvetest1/3 (stormcentral#2066).
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 
