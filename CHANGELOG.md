@@ -4,6 +4,16 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-05
+- **fix:** #804 (stormcos#1729): a local boot forwards its syslog to the collector the install named. Before, a local boot claims nothing and has no install-config, so logcast and stormpump sent to the multicast group only, which does not leave the subnet. C2NR0Q2 sent only stormbootx's lines after its first local reboot. Now:
+  - logcast keeps the collector an install-config names (the address alone, or `off`) in system-data, `config/logcast.target`, once /init has mounted it. The next install-config that names one replaces it.
+  - A boot whose command line and install-configs name none takes the kept collector. It sends the boot to it from its first line, and says `the collector kept from the install, <path>`; the console says `system-data: the syslog collector kept from an install`.
+  - The last fallback is stormbootx's collector, the EFI variable `StormBootSyslog`, which /init leaves in `/run/stormblock/logcast.firmware`. stormbootx must set it.
+  - An install-config read later (forge's comes with the claim) replaces a kept or stormbootx collector.
+  - Whatever is settled is left in `/run/stormblock/logcast.target` for stormpump and the node engine.
+  - New `logcast` flags: `--kept` and `--firmware-syslog`.
+  - Tests: `logcast::tests::{a_local_boot_sends_to_the_collector_the_install_named, a_kept_collector_gives_way_to_an_install_configs, off_is_kept_as_off_and_the_command_line_wins}`, `tests/initramfs-{logcast,boot-hook,system-data}.sh`, and `ci-logcast-verify.sh` (an install boot, then a local boot, over a file-backed system-data disk).
+
 ### 2026-12-04
 - **feat:** #660 (item 4): a Replication reaches a closed peer with `credentialSecret` (`token`, or `tls.crt` + `tls.key`) and `caSecret` (`ca.crt`), read from the apiserver on each pass. A Role grants `get` on Secrets in kube-system only. Test: `mgmt::replication::tests::a_closed_peers_credential_from_its_secrets`.
 - **feat:** #612 (rows): `GET /api/v1/storage/nvme` (every NVMe controller and its namespaces) and `GET /api/v1/storage/ata` (every libata port, its link speed and drive), from sysfs. Tests: `drive::rows::tests::*`.
