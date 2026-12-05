@@ -13,6 +13,8 @@ C2NR0Q2 (`stormblock1`, 14.16) sent nothing but stormbootx's lines after its fir
 4. The source address: logcast's emitter is already unbound UDP (stormcast binds `0.0.0.0:0`, unconnected `send_to`), so the kernel picks the source by the route. Nothing to change here; any binding is stormpump's.
 5. Tests: `logcast::tests` (kept, replaced, firmware, precedence), `tests/initramfs-logcast.sh` (the flag), and `ci-logcast-verify.sh`: an install boot with `syslog:` in forge's install-config over a file-backed system-data disk, then a local boot with no install-config and no cmdline. Both reach the collector, and both leave `/run/stormblock/logcast.target` naming it.
 
+**Done (b513bae9, bf8eef0c).** One sc-build at bf8eef0c: `check.sh` ALL PASS (musl build, clippy, the initramfs tests under sh and busybox, nextest, the runtime tests), and `ci-logcast-verify.sh` ALL PASS. In its install boot, 300 of 300 early lines reached the collector, the install's collector was kept in system-data, and `logcast.target` was right. In its local boot (system-data disk only, no install-config, no cmdline), 300 of 300 lines arrived, with `the boot's log to 10.0.2.2:… (the collector kept from the install, /run/stormblock/system-data/config/logcast.target)`. stormbootx#283 asks stormbootx to set `StormBootSyslog`. Proof on C2NR0Q2 waits for a release carrying it.
+
 
 
 ## #771 — a claim with no run in docs/protocol-overhead.md (2026-12-03)
