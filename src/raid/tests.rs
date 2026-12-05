@@ -825,7 +825,10 @@ async fn a_missing_member_is_re_added_while_the_set_runs() {
         scribble(&a, &mut model, 98, 20).await;
         assert!(a.bitmap.dirty_count() > 0, "{level}");
         a.readd(0, back.clone()).await.unwrap();
-        assert!(a.members_view()[0].readd, "{level}: a re-add, not a rebuild");
+        // A small set's re-add may have ended already (multi-thread
+        // runtime): still a re-add, or done; never a plain rebuild.
+        let v = &a.members_view()[0];
+        assert!(v.readd || v.state == RaidMemberState::Active, "{level}: a re-add, not a rebuild ({:?})", v.state);
         scribble(&a, &mut model, 99, 20).await;
         wait_replaced(&a).await;
         let v = &a.members_view()[0];

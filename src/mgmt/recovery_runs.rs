@@ -57,13 +57,17 @@ impl KeptRuns {
         if let Some(r) = self.rebuild.as_mut().filter(|r| r.running) {
             r.running = false;
             r.eta_seconds = None;
-            r.error.get_or_insert_with(|| CUT_SHORT.to_string());
+            if r.error.is_none() {
+                r.error = Some(CUT_SHORT.to_string());
+            }
         }
         for s in [self.scrub.as_mut(), self.resync.as_mut()].into_iter().flatten() {
             if s.running {
                 s.running = false;
                 s.eta_seconds = None;
-                s.error.get_or_insert_with(|| CUT_SHORT.to_string());
+                if s.error.is_none() {
+                    s.error = Some(CUT_SHORT.to_string());
+                }
             }
         }
         self
