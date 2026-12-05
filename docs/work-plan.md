@@ -371,7 +371,7 @@ Not done:
 - #645: the memory edit was refused here, and it is "propose only": the owner's.
 - #741: gated on every node running step 1.
 
-Check: 9b6b98b4 failed one test, the read cache's budget rounding (1788/1789), fixed in 26c57def. f642ba4b: ALL PASS (1812/1812), stormblock short on pvetest1 passed 5/0/1 (d0186096bf); #608, #610, #651, #791 closed on it. The second half (#588 runs, #660 items 1–2, #612 SES elements, #665 set-aside): check at ae321c44 pending.
+Check: 9b6b98b4 failed one test, the read cache's budget rounding (1788/1789), fixed in 26c57def. f642ba4b: ALL PASS (1812/1812), stormblock short on pvetest1 passed 5/0/1 (d0186096bf); #608, #610, #651, #791 closed on it. The second half (#588 runs, #660 items 1–2, #612 SES elements, #665 set-aside): ae321c44 failed one test (the #657 re-add test's race), fixed in b30eaee9. b30eaee9: ALL PASS (1819/1819), short on pvetest1 5/0/1 (a9da419cad). #588 closed; #612, #660, #665 wait for field proof.
 
 ## #791 — the erase word onto a running node without ssh; what boot-local did, readable (2026-12-04, P0)
 
