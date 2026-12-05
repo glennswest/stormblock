@@ -2,6 +2,17 @@
 
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 
+## #804 — a local boot forwards no syslog: the install's collector is kept (2026-12-05, for stormcos#1729)
+
+C2NR0Q2 (`stormblock1`, 14.16) sent nothing but stormbootx's lines after its first local boot: nothing named a collector (no claim, no media install-config, no `stormpump.syslog=`), so logcast and stormpump sent to the group only.
+
+**Plan.**
+1. logcast keeps the collector an install-config settled in system-data, `config/logcast.target` (the address or `off`, never the install-config), written once system-data is mounted. A later boot whose command line and install-configs name none takes it: `the collector kept from the install, <path>`. It writes it to `/run/stormblock/logcast.target` too, so stormpump and the node engine's follower read it as before. The next install-config that names one replaces it.
+2. stormbootx's collector as the last fallback: the volatile EFI variable `StormBootSyslog` (the value of `syslog` in `\stormboot\stormboot.conf`). /init writes it to `/run/stormblock/logcast.firmware`. stormbootx must set the variable (a stormbootx issue).
+3. A kept or firmware collector is provisional. An install-config read later (forge's comes with the claim) replaces it, and its destination gets the boot from its first line as before.
+4. The source address: logcast's emitter is already unbound UDP (stormcast binds `0.0.0.0:0`, unconnected `send_to`), so the kernel picks the source by the route. Nothing to change here; any binding is stormpump's.
+5. Tests: `logcast::tests` (kept, replaced, firmware, precedence), `tests/initramfs-logcast.sh` (the flag), and `ci-logcast-verify.sh`: an install boot with `syslog:` in forge's install-config over a file-backed system-data disk, then a local boot with no install-config and no cmdline. Both reach the collector, and both leave `/run/stormblock/logcast.target` naming it.
+
 
 
 ## #771 — a claim with no run in docs/protocol-overhead.md (2026-12-03)
