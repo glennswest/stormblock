@@ -540,6 +540,22 @@ fw_engine() { # value
 [ -z "$(fw_engine 'x/$(reboot)')" ] && echo "  ok    and what is not an address is not used" \
     || { echo "  FAIL  StormBootEngine took a value that is no address"; fail=1; }
 
+# #804: stormbootx's syslog collector, logcast's last fallback, in
+# logcast.firmware beside init.log.
+fw_syslog() { # value -> what logcast.firmware holds
+    (
+        set +e
+        rm -rf "$WORK/fs"; mkdir -p "$WORK/fs/efi" "$WORK/fs/run"
+        printf '\006\000\000\000%s' "$1" > "$WORK/fs/efi/StormBootSyslog-$GUID"
+        STORM_EFIVARS="$WORK/fs/efi"; STORM_DMI="$DMI"; BOOTTAG=""; HOSTNQN=""; BOOTTAG_FROM=""
+        INIT_LOG="$WORK/fs/run/init.log"
+        . "$WORK/identity.sh" >/dev/null 2>&1
+        cat "$WORK/fs/run/logcast.firmware" 2>/dev/null
+    )
+}
+check "StormBootSyslog is left for logcast" "stormcentral.g8.lo:5514" "$(fw_syslog stormcentral.g8.lo:5514)"
+check "and what is not an address is not" "" "$(fw_syslog 'x;reboot')"
+
 # What boothost_claim claims as: <tag>|<source>|<host NQN>|<what boot-claim was asked>
 identity() { # efivars-dir [cmdline tag] [cmdline nqn]
     (

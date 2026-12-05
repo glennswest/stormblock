@@ -72,6 +72,12 @@ print(b["release"], b["tag"], b["hostname"], "stormblock.volume=stormpump" in b[
     check "the boot record is JSON with what the boot knew" "11.97 C2NR0Q2 stormblock1 True taken 11.97 none" "$r"
 fi
 
+# #804: the syslog collector logcast kept from an install is said.
+case "$(cat "$WORK/sd.out")" in *"syslog collector kept"*) echo "  FAIL  a collector said with none kept"; fail=1 ;; esac
+printf '%s\n' '192.168.8.170:5514' > "$WORK/sd/config/logcast.target"
+run
+contains "the kept collector is said on the console" "system-data: the syslog collector kept from an install: 192.168.8.170:5514 (#804)" "$(cat "$WORK/sd.out")"
+
 # #478: the drive an install chose, recorded as stormdrive's designation,
 # once: stormdrive's own file is never rewritten.
 check "no drive identity: no designation written" "no" "$([ -e "$WORK/sd/stormdrive/system-drives.json" ] && echo yes || echo no)"

@@ -3393,9 +3393,28 @@ stormcast frame (RFC 5424, `local0`, severity read from the line):
   blades are on g16, stormcentral on g8). The collector is
   `stormpump.syslog=<host[:port]>` on the kernel command line (the key
   stormpump reads), else a top-level `syslog:` in the install-config the boot
-  media or forge handed down (as stormbootx reads it). The port is 514 when
-  bare. `off` sends nothing at all. A collector given by name is looked up
-  once the network has a DNS server.
+  media or forge handed down (as stormbootx reads it), else the collector
+  **kept from the install** (#804), else stormbootx's own (`StormBootSyslog`,
+  `/run/stormblock/logcast.firmware`). The port is 514 when bare. `off` sends
+  nothing at all. A collector given by name is looked up once the network
+  has a DNS server.
+- **kept for local boots** (#804): a local boot claims nothing and has no
+  install-config, so before #804 nothing it said left the subnet after the
+  install (C2NR0Q2). The collector an install-config names (the address
+  alone, or `off`, never the install-config) is written to system-data,
+  `config/logcast.target`, once /init has mounted it, and replaced by the
+  next install-config that names one. A boot whose command line and
+  install-configs name none takes it once system-data is mounted, sends the
+  boot to it from its first line, and says `the boot's log to <addr> (the
+  collector kept from the install, <path>)`; the console says `system-data:
+  the syslog collector kept from an install: <addr>`. A kept or stormbootx
+  collector gives way to an install-config read later (forge's comes with
+  the claim). Whatever is settled from these is left in
+  `/run/stormblock/logcast.target`, where stormpump and the node engine read
+  it.
+- **from the kernel's source address**: the socket is bound to `0.0.0.0:0`
+  and sends unconnected, so each datagram leaves from the address the route
+  to the collector uses (C2NR0Q2 has two in one subnet).
 - **from the first line**: lines wait in memory (at most 100,000 lines,
   16 MiB, the oldest dropped with a count) until a destination has a route
   and the node has its name, or for 15 s after a route with no name. Then the
@@ -3430,7 +3449,10 @@ boots the build VM's kernel in QEMU with the shipped blocks and this commit's
 `stormblock` as PID 1: a collector on the host receives every line from
 before the network and after it, in order and once each, the guest's pcap
 holds the same lines sent to the group, and `stormpump.syslog=off` sends
-nothing.
+nothing. Then, over a file-backed system-data disk (#804), an install boot
+whose collector is only in forge's install-config keeps it, and the next
+boot, local, with no install-config and no command line, sends the whole
+boot to it and leaves `/run/stormblock/logcast.target` naming it.
 
 ### A system pair, and moving the system (#350)
 

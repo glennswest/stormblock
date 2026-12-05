@@ -1075,6 +1075,13 @@ fi
 # to the group 239.255.42.1:5514 always, and to the collector
 # `stormpump.syslog=<host[:port]>` names, else `syslog:` in the media's or
 # forge's install-config, because multicast does not leave the subnet.
+# A local boot has neither (#804, C2NR0Q2: nothing after its first local
+# reboot): the collector an install-config named is kept in system-data,
+# config/logcast.target (the address alone, or `off`), and taken once system
+# data is mounted (below) when nothing else names one; else stormbootx's,
+# from StormBootSyslog (logcast.firmware, below). Either gives way to an
+# install-config that names one. Whatever is settled is left in
+# /run/stormblock/logcast.target for stormpump and the node engine.
 # `stormpump.syslog=off` sends nothing. It stops before switch_root, after
 # sending what is left; stormpump carries the node's log from there.
 # --- BEGIN logcast (covered by tests/initramfs-logcast.sh)
@@ -1088,6 +1095,8 @@ logcast_start() {
         --follow "${STORM_ENGINE_LOG:-/run/stormblock/engine.log}=stormblock" \
         --console-copy stormblock \
         --status "${INIT_LOG%/*}/logcast.status" \
+        --kept "${STORM_SYSTEM_DATA_DIR:-/run/stormblock/system-data}/config/logcast.target" \
+        --firmware-syslog "${INIT_LOG%/*}/logcast.firmware" \
         </dev/null >/dev/null 2>&1 &
     LOGCAST_PID=$!
 }
@@ -1824,6 +1833,14 @@ FW_NQN=$(efi_value StormBootHostNqn)
 # <addr>:<port> of the engine whose health answered the firmware on this boot
 # (stormbootx#183): the appliance discovery asks it first.
 FW_ENGINE=$(efi_value StormBootEngine)
+# The collector stormbootx sends its own lines to (#804): `syslog` in
+# \stormboot\stormboot.conf. logcast's last fallback, for a node that was
+# never installed from a claim: kept, an install-config's or the command
+# line's come first.
+FW_SYSLOG=$(efi_value StormBootSyslog)
+if [ -n "$FW_SYSLOG" ] && [ -n "${INIT_LOG:-}" ]; then
+    printf '%s\n' "$FW_SYSLOG" > "${INIT_LOG%/*}/logcast.firmware" 2>/dev/null || :
+fi
 if [ -n "$FW_TAG" ]; then
     if [ -n "$BOOTTAG" ] && [ "$BOOTTAG" != "$FW_TAG" ]; then
         echo "WARNING: rd.stormblock.tag=$BOOTTAG, but the firmware claimed as $FW_TAG - using $FW_TAG"
@@ -7976,6 +7993,11 @@ if [ -s "$SD_DEV_FILE" ]; then
         if grep -q '"from": "install"' "$SD_RUN/storage-layout.json" 2>/dev/null; then
             cp "$SD_RUN/storage-layout.json" "$SD_DIR/config/storage-layout.install.json" \
                 && echo "  system-data: the drive layout recorded (#573)"
+        fi
+        # The syslog collector an install named (#804): logcast keeps it here
+        # and takes it when this boot names none.
+        if [ -s "$SD_DIR/config/logcast.target" ]; then
+            echo "  system-data: the syslog collector kept from an install: $(head -1 "$SD_DIR/config/logcast.target" | tr -cd 'A-Za-z0-9.:_-') (#804)"
         fi
         if [ -s "$SD_DIR/config/storage-layout.install.json" ]; then
             cp "$SD_DIR/config/storage-layout.install.json" "$SD_RUN/storage-layout.install.json" 2>/dev/null || :

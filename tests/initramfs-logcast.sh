@@ -50,7 +50,7 @@ chmod +x "$WORK/stormblock"
     STORM_CONSOLE_DEV="$DEV" STORM_CMDLINE="$WORK/cmdline" STORM_CONSOLE_SYS="$WORK/nosys"
     STORM_CONSOLE_FIFO="$RUN/console.fifo"
     STORM_INIT_LOG="$RUN/init.log" STORM_ENGINE_LOG="$RUN/engine.log" ENGINE_LOG="$RUN/engine.log"
-    STORM_LOGCAST_BIN="$WORK/stormblock"
+    STORM_LOGCAST_BIN="$WORK/stormblock" STORM_SYSTEM_DATA_DIR="$RUN/system-data"
     export LC_ARGS="$WORK/args" LC_STOPPED="$WORK/stopped"
     . "$WORK/blocks.sh"
     echo "INSTALL: a release the disk does not hold"
@@ -82,6 +82,11 @@ check "the follower goes through the one fan-out (init.log has its copy)" 1 "$(g
 check "logcast is told which lines are the console's copies" 1 "$(grep -c '^--console-copy$' "$WORK/args" || true)"
 check "of the engine's" 1 "$(grep -A1 '^--console-copy$' "$WORK/args" | grep -c '^stormblock$' || true)"
 check "nothing on the old stdout" "" "$(cat "$WORK/stdout")"
+# #804: the install's collector kept in system-data, stormbootx's beside it.
+check "logcast reads and keeps the install's collector in system-data" 1 \
+    "$(grep -A1 '^--kept$' "$WORK/args" | grep -c "^$RUN/system-data/config/logcast.target\$" || true)"
+check "logcast's last fallback is stormbootx's collector" 1 \
+    "$(grep -A1 '^--firmware-syslog$' "$WORK/args" | grep -c "^$RUN/logcast.firmware\$" || true)"
 
 # No stormblock (a test, an image without it): no logcast, nothing else changes.
 rm -f "$WORK/args"

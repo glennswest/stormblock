@@ -658,7 +658,9 @@ enum SubCommand {
     /// The initramfs's log over the network (#477): follow files from their
     /// start and send every line as a stormcast frame, to the group and to
     /// the syslog collector `stormpump.syslog=` or an install-config's
-    /// `syslog:` names, once the network is up. Runs until SIGTERM, then
+    /// `syslog:` names (else the one kept from the install, `--kept`, else
+    /// stormbootx's, `--firmware-syslog`, #804), once the network is up.
+    /// Runs until SIGTERM, then
     /// sends what is left. Writes nothing to stdout or stderr; its own lines
     /// go to `--status` and over the network.
     Logcast {
@@ -683,6 +685,15 @@ enum SubCommand {
         /// are not sent again.
         #[arg(long)]
         console_copy: Option<String>,
+        /// Where the install's collector is kept across boots (#804): read
+        /// when nothing else names one, written when an install-config does
+        /// and the file's directory (system-data) is there.
+        #[arg(long, default_value = crate::logcast::KEPT_FILE)]
+        kept: std::path::PathBuf,
+        /// stormbootx's collector, as /init found it (#804): the last
+        /// fallback.
+        #[arg(long, default_value = crate::logcast::FIRMWARE_FILE)]
+        firmware_syslog: std::path::PathBuf,
     },
     /// Repair an ext4 filesystem a mount refused (#532), as `e2fsck -fy` would:
     /// the journal, the passes, and the orphan file blocks the kernel reads at
@@ -1632,13 +1643,15 @@ pub async fn run() -> anyhow::Result<()> {
                 let o = crate::screen::Opts { run: run.clone(), card: card.clone(), snapshot: snapshot.clone(), width: *width, height: *height };
                 return tokio::task::spawn_blocking(move || crate::screen::run(&o)).await?;
             }
-            SubCommand::Logcast { follow, install_config, group, status, drain_secs, console_copy } => {
+            SubCommand::Logcast { follow, install_config, group, status, drain_secs, console_copy, kept, firmware_syslog } => {
                 let mut opts = crate::logcast::Options {
                     follow: follow.clone(),
                     group: group.clone(),
                     status: Some(status.clone()),
                     drain: std::time::Duration::from_secs(*drain_secs),
                     console_copy: console_copy.clone(),
+                    kept_file: Some(kept.clone()),
+                    firmware_file: Some(firmware_syslog.clone()),
                     ..Default::default()
                 };
                 if !install_config.is_empty() {

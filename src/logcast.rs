@@ -18,7 +18,9 @@
 //!   leave the subnet: `stormpump.syslog=<host[:port]>` on the kernel command
 //!   line (the key stormpump reads), else a top-level `syslog:` in the
 //!   install-config the boot media or forge handed down (as stormbootx reads
-//!   it, stormbootx#162). Port 514 when bare. `off` sends nothing at all.
+//!   it, stormbootx#162), else the collector an earlier boot's
+//!   install-config named, kept in system-data (#804), else stormbootx's own
+//!   (`StormBootSyslog`, #804). Port 514 when bare. `off` sends nothing at all.
 //!   Each destination has its own place in the backlog, so a collector named
 //!   late (forge's install-config arrives with the claim) still gets the boot
 //!   from its first line.
@@ -190,13 +192,19 @@ struct Dest {
     next: u64,
     started: bool,
     sent: u64,
+    /// The collector as written (`None`: the group).
+    collector: Option<String>,
 }
 
 impl Dest {
     fn new(spec: &str, label: String) -> Dest {
         let addr = spec.parse::<SocketAddr>().ok();
         let name = addr.is_none().then(|| spec.to_string());
-        Dest { label, name, addr, looked_up: None, emitter: None, next: 0, started: false, sent: 0 }
+        Dest { label, name, addr, looked_up: None, emitter: None, next: 0, started: false, sent: 0, collector: None }
+    }
+
+    fn collector(spec: &str, label: String) -> Dest {
+        Dest { collector: Some(spec.to_string()), ..Dest::new(spec, label) }
     }
 
     /// Look a named collector up, at most every 5 s until it answers.
@@ -272,6 +280,15 @@ pub struct Options {
     /// engine's follower finds its collector here, under `/run`, which
     /// switch_root keeps.
     pub target_file: Option<PathBuf>,
+    /// The collector an install-config named, kept in the node's
+    /// system-data (#804): written there once its directory exists (/init
+    /// mounts system-data late), read when the command line and the
+    /// install-configs name none. A local boot has neither, so without it
+    /// nothing left the subnet after the install (C2NR0Q2).
+    pub kept_file: Option<PathBuf>,
+    /// stormbootx's collector (#804), as /init found it in the volatile EFI
+    /// variable `StormBootSyslog`: the last fallback.
+    pub firmware_file: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -291,12 +308,60 @@ impl Default for Options {
             console_copy: None,
             from_end: false,
             target_file: Some(TARGET_FILE.into()),
+            kept_file: Some(KEPT_FILE.into()),
+            firmware_file: Some(FIRMWARE_FILE.into()),
         }
     }
 }
 
 /// Where the settled collector is kept (`Options::target_file`).
 pub const TARGET_FILE: &str = "/run/stormblock/logcast.target";
+/// Where the install's collector is kept across boots (`Options::kept_file`):
+/// system-data, as /init mounts it.
+pub const KEPT_FILE: &str = "/run/stormblock/system-data/config/logcast.target";
+/// stormbootx's collector, as /init writes it (`Options::firmware_file`).
+pub const FIRMWARE_FILE: &str = "/run/stormblock/logcast.firmware";
+
+/// Where a collector came from, the first the most binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Cmdline,
+    /// The target file another logcast wrote (#685).
+    Settled,
+    InstallConfig,
+    /// Kept from an earlier boot's install-config (#804).
+    Kept,
+    /// stormbootx's (#804).
+    Firmware,
+}
+
+impl Source {
+    /// A collector from here stands only until an install-config names one
+    /// (forge's comes with the claim, after logcast starts).
+    fn provisional(self) -> bool {
+        self >= Source::Kept
+    }
+}
+
+/// A target file's value: its first line, `off` or `host[:port]`; empty
+/// is nothing.
+fn read_target_file(p: &Path) -> Option<Target> {
+    let text = std::fs::read_to_string(p).ok()?;
+    let v = text.lines().next().unwrap_or("").trim();
+    match parse_target(v) {
+        Target::None => None,
+        t => Some(t),
+    }
+}
+
+/// How a target is written to a target file.
+fn target_text(t: &Target) -> Option<String> {
+    match t {
+        Target::Off => Some("off".to_string()),
+        Target::At(spec) => Some(spec.clone()),
+        Target::None => None,
+    }
+}
 
 /// The follower: lines in, frames out.
 pub struct Logcast {
@@ -309,6 +374,11 @@ pub struct Logcast {
     dests: Vec<Dest>,
     /// The collector, once settled (cmdline, an install-config, or none).
     target: Option<Target>,
+    /// Where `target` came from.
+    source: Option<Source>,
+    /// An install-config's collector still to be kept in `kept_file` (its
+    /// directory is not there until /init mounts system-data).
+    keep: Option<String>,
     cmdline: String,
     host: Option<String>,
     reachable_since: Option<Instant>,
@@ -342,6 +412,8 @@ impl Logcast {
             base: 0,
             dests: Vec::new(),
             target: None,
+            source: None,
+            keep: None,
             cmdline,
             host: None,
             reachable_since: None,
@@ -381,57 +453,112 @@ impl Logcast {
         }
     }
 
-    /// Settle the collector: the command line's, else the first
-    /// install-config naming one (looked at again each pass until one does;
-    /// forge's arrives with the claim).
+    /// Settle the collector: the command line's, else the target file
+    /// another logcast wrote, else the first install-config naming one, else
+    /// the one kept from an earlier install, else stormbootx's. Looked at
+    /// again each pass until one is found; a kept or stormbootx collector is
+    /// looked past each pass until an install-config names one (forge's
+    /// arrives with the claim), which then replaces it.
     fn settle_target(&mut self) {
-        if self.target.is_some() {
+        self.keep_collector();
+        if self.source.is_some_and(|s| !s.provisional()) {
             return;
         }
-        let mut found = cmdline_target(&self.cmdline).map(|t| (t, "the kernel command line".to_string()));
-        // What /init's logcast settled (#685): an address, or `off`.
-        if found.is_none() {
+        let first = self.source.is_none();
+        let mut found: Option<(Target, String, Source)> = None;
+        if first {
+            found = cmdline_target(&self.cmdline).map(|t| (t, "the kernel command line".to_string(), Source::Cmdline));
+        }
+        // What /init's logcast settled (#685): an address, or `off`. Only
+        // at the first look: once this logcast settles, it writes the file.
+        if found.is_none() && first {
             if let Some(p) = self.opts.target_file.as_ref() {
-                if let Ok(text) = std::fs::read_to_string(p) {
-                    let v = text.trim();
-                    if !v.is_empty() {
-                        found = Some((parse_target(v), format!("the collector settled at boot, {}", p.display())));
-                    }
+                if let Some(t) = read_target_file(p) {
+                    found = Some((t, format!("the collector settled at boot, {}", p.display()), Source::Settled));
                 }
             }
         }
-        let mut from_config = false;
         if found.is_none() {
             for p in &self.opts.install_configs {
                 // Its content is never printed: an install-config carries
                 // secrets (#275). Only the one key is read.
                 if let Ok(text) = std::fs::read_to_string(p) {
                     if let Some(v) = yaml_syslog(&text) {
-                        found = Some((parse_target(v), format!("syslog in {}", p.display())));
-                        from_config = true;
+                        found = Some((parse_target(v), format!("syslog in {}", p.display()), Source::InstallConfig));
                         break;
                     }
                 }
             }
         }
-        let Some((t, from)) = found else { return };
-        // Kept for the node engine's follower (#685): the address alone,
-        // never the install-config it came from.
-        if from_config {
-            if let Some(p) = self.opts.target_file.clone() {
-                let v = match &t {
-                    Target::Off => Some("off".to_string()),
-                    Target::At(spec) => Some(spec.clone()),
-                    Target::None => None,
-                };
-                if let Some(v) = v {
-                    if let Err(e) = std::fs::write(&p, format!("{v}\n")) {
-                        self.note(format!("logcast: the collector not kept for the node engine ({}: {e})", p.display()));
-                    }
+        let fallbacks = [
+            (self.opts.kept_file.as_ref(), Source::Kept, "the collector kept from the install"),
+            (self.opts.firmware_file.as_ref(), Source::Firmware, "stormbootx's collector, StormBootSyslog"),
+        ];
+        for (p, src, what) in fallbacks {
+            if found.is_some() || self.source.is_some_and(|s| s <= src) {
+                break;
+            }
+            if let Some(t) = p.and_then(|p| read_target_file(p).map(|t| (t, p))) {
+                found = Some((t.0, format!("{what}, {}", t.1.display()), src));
+            }
+        }
+        let Some((t, from, src)) = found else { return };
+        if self.target.as_ref() == Some(&t) {
+            // The same collector, from a more binding source: it stays,
+            // with what it has had.
+            self.source = Some(src);
+        } else {
+            self.apply(&t, &from);
+            self.target = Some(t.clone());
+            self.source = Some(src);
+        }
+        // Kept for the node engine's follower and stormpump (#685): the
+        // address alone, never the install-config it came from.
+        if src >= Source::InstallConfig {
+            if let (Some(p), Some(v)) = (self.opts.target_file.clone(), target_text(&t)) {
+                if let Err(e) = std::fs::write(&p, format!("{v}\n")) {
+                    self.note(format!("logcast: the collector not kept for the node engine ({}: {e})", p.display()));
                 }
             }
         }
-        match &t {
+        // And for later boots (#804), once system-data is there.
+        if src == Source::InstallConfig {
+            self.keep = target_text(&t);
+            self.keep_collector();
+        }
+    }
+
+    /// Write an install-config's collector to `kept_file` once its directory
+    /// exists, unless it already says so.
+    fn keep_collector(&mut self) {
+        let Some(v) = self.keep.clone() else { return };
+        let Some(p) = self.opts.kept_file.clone() else {
+            self.keep = None;
+            return;
+        };
+        if !p.parent().is_some_and(|d| d.is_dir()) {
+            return;
+        }
+        self.keep = None;
+        if std::fs::read_to_string(&p).is_ok_and(|was| was.lines().next().unwrap_or("").trim() == v) {
+            return;
+        }
+        let tmp = p.with_extension("target.new");
+        let written = std::fs::write(&tmp, format!("{v}\n")).and_then(|_| std::fs::rename(&tmp, &p));
+        match written {
+            Ok(()) => self.note(format!("logcast: the install's collector kept for later boots: {v}, in {}", p.display())),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                self.note(format!("logcast: the install's collector not kept for later boots ({}: {e})", p.display()));
+            }
+        }
+    }
+
+    /// Send to `t` from now on, in place of the collector there was.
+    fn apply(&mut self, t: &Target, from: &str) {
+        let was_off = matches!(self.target, Some(Target::Off));
+        self.dests.retain(|d| d.collector.is_none());
+        match t {
             Target::Off => {
                 self.dests.clear();
                 self.note(format!("logcast: nothing sent over the network (syslog off, {from})"));
@@ -439,13 +566,16 @@ impl Logcast {
             Target::None => {}
             Target::At(spec) => {
                 let group = self.opts.group.clone();
+                let group_off = group.eq_ignore_ascii_case("off") || matches!(cmdline_target(&self.cmdline), Some(Target::Off));
+                if was_off && !group_off && self.dests.is_empty() {
+                    self.dests.push(Dest::new(&group, format!("group {group}")));
+                }
                 let same = spec.parse::<SocketAddr>().ok().zip(group.parse::<SocketAddr>().ok()).is_some_and(|(a, b)| a == b);
                 if !same {
-                    self.dests.push(Dest::new(spec, format!("{spec} ({from})")));
+                    self.dests.push(Dest::collector(spec, format!("{spec} ({from})")));
                 }
             }
         }
-        self.target = Some(t);
     }
 
     /// Read what the files added; `last`: the end of each counts as a line.
@@ -721,6 +851,8 @@ mod tests {
             console_copy: None,
             from_end: false,
             target_file: None,
+            kept_file: None,
+            firmware_file: None,
         });
         lc.route = net;
         NET.store(false, Ordering::Relaxed);
@@ -780,6 +912,8 @@ mod tests {
             console_copy: None,
             from_end: false,
             target_file: None,
+            kept_file: None,
+            firmware_file: None,
         };
         let mut lc = Logcast::new(opts.clone());
         lc.route = routes;
@@ -830,6 +964,8 @@ mod tests {
             console_copy: None,
             from_end: false,
             target_file: Some(target.clone()),
+            kept_file: None,
+            firmware_file: None,
         };
         let mut lc = Logcast::new(init_opts.clone());
         lc.route = routes;
@@ -866,6 +1002,185 @@ mod tests {
         assert!(node.sent().is_empty(), "off: no destination at all, the group included");
     }
 
+    fn opts_in(dir: &Path, follow: &Path) -> Options {
+        Options {
+            follow: vec![(follow.to_path_buf(), "stormblock-init".into())],
+            cmdline: dir.join("cmdline"),
+            install_configs: vec![dir.join("install-config.yaml"), dir.join("install-config.forge.yaml")],
+            group: "off".into(),
+            hostname: dir.join("hostname"),
+            status: None,
+            drain: Duration::from_millis(100),
+            tick: Duration::from_millis(10),
+            console_copy: None,
+            from_end: false,
+            target_file: Some(dir.join("logcast.target")),
+            kept_file: Some(dir.join("system-data/config/logcast.target")),
+            firmware_file: Some(dir.join("logcast.firmware")),
+        }
+    }
+
+    fn msgs(frames: &[String]) -> Vec<String> {
+        frames.iter().map(|f| f.split(" - - - ").nth(1).unwrap_or("").to_string()).collect()
+    }
+
+    /// The followed lines alone, logcast's own left out.
+    fn plain(frames: &[String]) -> Vec<String> {
+        msgs(frames).into_iter().filter(|m| !m.starts_with("logcast: ")).collect()
+    }
+
+    /// #804: an install's collector (forge's install-config) is kept in
+    /// system-data once /init mounts it, the address alone. The next boot,
+    /// local, has no install-config and no cmdline: it sends to the kept
+    /// collector, says so, and leaves it in the target file for stormpump.
+    #[test]
+    fn a_local_boot_sends_to_the_collector_the_install_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let init = d.join("init.log");
+        std::fs::write(d.join("hostname"), "stormblock1").unwrap();
+        std::fs::write(d.join("cmdline"), "console=ttyS0").unwrap();
+        std::fs::write(&init, "install line\n").unwrap();
+        let (col, at) = collector();
+        let kept = d.join("system-data/config/logcast.target");
+
+        // The install boot: forge's install-config names the collector.
+        std::fs::write(d.join("install-config.forge.yaml"), format!("pullSecret: secret\nsyslog: {at}\n")).unwrap();
+        let mut lc = Logcast::new(opts_in(d, &init));
+        lc.route = routes;
+        lc.read(false);
+        lc.send();
+        assert_eq!(msgs(&frames(&col)), vec!["install line"]);
+        assert_eq!(std::fs::read_to_string(d.join("logcast.target")).unwrap(), format!("{at}\n"));
+        assert!(!kept.exists(), "system-data is not mounted yet");
+        // /init mounts system-data and makes config/.
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        lc.send();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), format!("{at}\n"), "the address alone, kept");
+        let got = msgs(&frames(&col));
+        assert!(got.iter().any(|m| m.starts_with("logcast: the install's collector kept for later boots: 127.0.0.1:")), "{got:?}");
+        assert!(!std::fs::read_to_string(&kept).unwrap().contains("secret"));
+
+        // The local boot: /run is new, nothing is claimed.
+        std::fs::remove_file(d.join("install-config.forge.yaml")).unwrap();
+        std::fs::remove_file(d.join("logcast.target")).unwrap();
+        std::fs::write(&init, "local boot line\n").unwrap();
+        let mut lc = Logcast::new(opts_in(d, &init));
+        lc.route = routes;
+        lc.read(false);
+        lc.send();
+        lc.send();
+        let got = msgs(&frames(&col));
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], "local boot line");
+        assert!(
+            got[1].starts_with(&format!("logcast: the boot's log to {at} (the collector kept from the install, {}", kept.display())),
+            "{got:?}"
+        );
+        assert_eq!(std::fs::read_to_string(d.join("logcast.target")).unwrap(), format!("{at}\n"), "stormpump reads it there");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), format!("{at}\n"), "kept, not rewritten");
+    }
+
+    /// #804: a kept or stormbootx collector stands until an install-config
+    /// names one; that one gets the boot from its first line, replaces the
+    /// kept one, and the old collector gets nothing more. stormbootx's is
+    /// looked past for the kept one.
+    #[test]
+    fn a_kept_collector_gives_way_to_an_install_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let init = d.join("init.log");
+        std::fs::write(d.join("hostname"), "c2nr0q2").unwrap();
+        std::fs::write(&init, "one\n").unwrap();
+        let (fw_col, fw_at) = collector();
+        let (old_col, old_at) = collector();
+        let (new_col, new_at) = collector();
+        let kept = d.join("system-data/config/logcast.target");
+
+        // stormbootx's alone: it is used.
+        std::fs::write(d.join("logcast.firmware"), format!("{fw_at}\n")).unwrap();
+        let mut lc = Logcast::new(opts_in(d, &init));
+        lc.route = routes;
+        lc.read(false);
+        lc.send();
+        lc.send();
+        let got = frames(&fw_col);
+        assert!(msgs(&got).iter().any(|m| m.contains("(stormbootx's collector, StormBootSyslog, ")), "{got:?}");
+        assert_eq!(plain(&got), vec!["one"]);
+        // system-data comes up with a kept collector: it takes over.
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, format!("{old_at}\n")).unwrap();
+        std::fs::write(&init, "one\ntwo\n").unwrap();
+        lc.read(false);
+        lc.send();
+        assert!(frames(&fw_col).is_empty(), "stormbootx's gets nothing more");
+        let got = frames(&old_col);
+        assert_eq!(plain(&got), vec!["one", "two"], "the kept one gets the boot from its first line: {got:?}");
+        assert_eq!(std::fs::read_to_string(d.join("logcast.target")).unwrap(), format!("{old_at}\n"));
+        // A claim's install-config names another: it replaces the kept one,
+        // and is kept in its place.
+        std::fs::write(d.join("install-config.forge.yaml"), format!("syslog: {new_at}\n")).unwrap();
+        std::fs::write(&init, "one\ntwo\nthree\n").unwrap();
+        lc.read(false);
+        lc.send();
+        assert!(frames(&old_col).is_empty(), "the kept collector gets nothing more");
+        let got = frames(&new_col);
+        assert_eq!(plain(&got), vec!["one", "two", "three"], "{got:?}");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), format!("{new_at}\n"));
+        assert_eq!(std::fs::read_to_string(d.join("logcast.target")).unwrap(), format!("{new_at}\n"));
+        // Settled by the install-config: a kept file changed under it is
+        // not read again.
+        std::fs::write(&kept, format!("{old_at}\n")).unwrap();
+        std::fs::write(&init, "one\ntwo\nthree\nfour\n").unwrap();
+        lc.read(false);
+        lc.send();
+        assert!(frames(&old_col).is_empty());
+        let got = frames(&new_col);
+        assert!(msgs(&got).iter().any(|m| m.contains("(syslog in ")), "{got:?}");
+        assert_eq!(plain(&got), vec!["four"]);
+    }
+
+    /// #804: `off` from an install-config is kept as `off`, and a later
+    /// boot with nothing else named sends nothing, the group included. The
+    /// command line still wins over what is kept.
+    #[test]
+    fn off_is_kept_as_off_and_the_command_line_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let init = d.join("init.log");
+        std::fs::write(d.join("hostname"), "n1").unwrap();
+        std::fs::write(&init, "x\n").unwrap();
+        let kept = d.join("system-data/config/logcast.target");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(d.join("install-config.yaml"), "syslog: off\n").unwrap();
+        let mut lc = Logcast::new(Options { group: stormcast::DEFAULT_GROUP.into(), ..opts_in(d, &init) });
+        lc.route = routes;
+        lc.read(false);
+        lc.send();
+        assert!(lc.sent().is_empty());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "off\n");
+
+        std::fs::remove_file(d.join("install-config.yaml")).unwrap();
+        std::fs::remove_file(d.join("logcast.target")).unwrap();
+        let mut lc = Logcast::new(Options { group: stormcast::DEFAULT_GROUP.into(), ..opts_in(d, &init) });
+        lc.route = routes;
+        lc.read(false);
+        lc.send();
+        assert!(lc.sent().is_empty(), "off, kept: no destination at all");
+
+        let (col, at) = collector();
+        std::fs::remove_file(d.join("logcast.target")).unwrap();
+        std::fs::write(d.join("cmdline"), format!("stormpump.syslog={at}")).unwrap();
+        let mut lc = Logcast::new(opts_in(d, &init));
+        lc.route = routes;
+        lc.read(false);
+        lc.send();
+        lc.send();
+        let got = msgs(&frames(&col));
+        assert!(got.iter().any(|m| m.contains("(the kernel command line)")), "{got:?}");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "off\n", "a command line's collector is not kept");
+    }
+
     /// #477: the engine's lines reach /init's log too (the follower writes
     /// through the fan-out), collapsed: they are sent once, from the
     /// engine's log, whole; /init's own lines all go.
@@ -900,6 +1215,8 @@ mod tests {
             console_copy: Some("stormblock".into()),
             from_end: false,
             target_file: None,
+            kept_file: None,
+            firmware_file: None,
         });
         lc.route = routes;
         lc.read(false);
@@ -945,6 +1262,8 @@ mod tests {
             console_copy: None,
             from_end: true,
             target_file: None,
+            kept_file: None,
+            firmware_file: None,
         });
         lc.route = routes;
         lc.read(false);
