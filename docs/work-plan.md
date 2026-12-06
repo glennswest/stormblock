@@ -11,6 +11,12 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 2. `delete_volume_preread`: a stale pre-read is redone with the extent map and registry dropped, up to 3 tries.
 3. Tests: `tests-runtime/tests/engine_code_in_memory.rs` (pid kept, `/proc/<pid>/exe` a memfd, no mapping of the file, the opt-out), `integration_locks::a_delete_whose_preread_went_stale_reads_again_without_the_extent_map`, and `selfimage::tests`.
 
+**Done (0774a8f5 … 4fd03559).**
+- `check.sh` ALL PASS at 4fd03559: the stale pre-read test passed (6.2 s, 1825 tests in nextest), and both `engine_code_in_memory` runtime tests passed.
+- `ci-adopt-retry-verify.sh` ALL PASS at b35435d5, every scenario. In the new `memfd` scenario, `adopt-ublk` from an ext4 `/dev/vdb` copied 56 MiB into a sealed memfd, kept pid 664 (`/memfd:stormblock (deleted)`), health said `engine_code: memory`, and the device served the same bytes.
+- The first round's one failure was clippy `zombie_processes` in the new runtime test, fixed in 4fd03559.
+- Proof on pvetest1 waits for a release carrying it.
+
 ## #804 — a local boot forwards no syslog: the install's collector is kept (2026-12-05, for stormcos#1729)
 
 C2NR0Q2 (`stormblock1`, 14.16) sent nothing but stormbootx's lines after its first local boot: nothing named a collector (no claim, no media install-config, no `stormpump.syslog=`), so logcast and stormpump sent to the group only.
