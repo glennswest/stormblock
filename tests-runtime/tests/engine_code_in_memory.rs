@@ -42,7 +42,7 @@ async fn start(dir: &TempDir, opt_out: bool) -> (Child, serde_json::Value) {
     } else {
         cmd.env_remove("STORMBLOCK_EXEC_FROM_FILE");
     }
-    let child = cmd.spawn().unwrap();
+    let mut child = cmd.spawn().unwrap();
     let url = format!("http://127.0.0.1:{mgmt}/api/v1/health");
     let c = reqwest::Client::new();
     for _ in 0..150 {
@@ -53,6 +53,8 @@ async fn start(dir: &TempDir, opt_out: bool) -> (Child, serde_json::Value) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let _ = child.kill();
+    let _ = child.wait();
     panic!("the engine did not come up on {url}");
 }
 
