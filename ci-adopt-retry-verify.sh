@@ -27,6 +27,10 @@
 #   sigterm-capture   (#144) a file written to the engine's state dir just
 #              before SIGTERM is in the next adopter's: only the final
 #              state capture can have put it there
+#   memfd      (#805) adopt-ublk started from an ext4 disk (/dev/vdb) takes
+#              the device: it says its code runs from memory, keeps its pid
+#              (/proc/<pid>/exe a memfd), health says engine_code memory, and
+#              it serves the same bytes
 #   version    (#189) boot-local records its engine version; the first
 #              adopter says it is the same, and rewrites the record as its own
 #   version-refused   the record made to say 16.1.0: an adopter with
@@ -69,7 +73,7 @@ I="$W/initrd"
 mkdir -p "$I"/{bin,dev,proc,sys,run,tmp,etc,lib/mods}
 cp "$BUSYBOX" "$I/bin/busybox"
 for a in sh mount insmod ip sleep cat echo ls grep dd cmp poweroff dmesg head tail wc sed \
-         awk cut tr kill seq mkdir rm timeout pidof ps touch; do
+         awk cut tr kill seq mkdir rm timeout pidof ps touch readlink; do
     ln -sf busybox "$I/bin/$a"
 done
 for b in "$BIN" "$CURL"; do
@@ -79,8 +83,9 @@ for b in "$BIN" "$CURL"; do
     done
 done
 : > "$I/lib/mods/order"
-modprobe -S "$KVER" --show-depends ublk_drv 2>/dev/null | awk '$1=="insmod"{print $2}' \
-    | awk '!seen[$0]++' | while read -r ko; do
+for mod in ublk_drv ext4; do
+    modprobe -S "$KVER" --show-depends "$mod" 2>/dev/null | awk '$1=="insmod"{print $2}'
+done | awk '!seen[$0]++' | while read -r ko; do
     base=$(basename "$ko" | sed 's/\.xz$//; s/\.zst$//')
     case "$ko" in
         *.xz) xz -dc "$ko" > "$I/lib/mods/$base" ;;
@@ -323,23 +328,50 @@ else
     log adopt-e /run/adopt-e.log 15; log adopt-f /run/adopt-f.log 15
 fi
 
-kill -TERM $f 2>/dev/null; wait $f
+# 9. memfd (#805): an adopter started from a file on a disk (ext4 on
+#    /dev/vdb, as a node's is on a volume) runs from a memfd copy, same pid.
+mkdir -p /mnt/bin && mount -t ext4 -o ro /dev/vdb /mnt/bin 2>&1 | sed 's/^/LOG mount vdb: /'
+/mnt/bin/stormblock adopt-ublk --api 127.0.0.1:9097 --data-dir /run/eng3 > /run/adopt-g.log 2>&1 &
+g=$!
+wait $f
+for i in $(seq 1 200); do grep -q "Adopted" /run/adopt-g.log && break; alive $g || break; sleep 0.1; done
+h=""
+for i in $(seq 1 100); do h=$(curl -s -m 2 http://127.0.0.1:9097/api/v1/health) && [ -n "$h" ] && break; sleep 0.2; done
+gexe=$(readlink /proc/$g/exe)
+dd if=/dev/ublkb0 of=/tmp/rg bs=1M count=4 iflag=direct 2>/dev/null
+# The INFO line is in the engine's record; the console (stderr) has WARN.
+grep -h "its code runs from" /run/adopt-g.log /run/stormblock/stormblock.log 2>/dev/null | tail -1 | sed 's/^/GUEST memfd: /'
+echo "GUEST memfd: pid $g runs $gexe"
+if alive $g && grep -h "its code runs from" /run/adopt-g.log /run/stormblock/stormblock.log 2>/dev/null | tail -1 \
+       | grep -q "its code runs from memory, .* copied from /mnt/bin/stormblock into a sealed memfd" \
+   && case "$gexe" in /memfd:stormblock*) true ;; *) false ;; esac \
+   && echo "$h" | grep -q '"engine_code":"memory"' && cmp -s /tmp/pat /tmp/rg; then
+    r memfd PASS
+else
+    r memfd "FAIL (exe '$gexe')"; log adopt-g /run/adopt-g.log 15
+fi
+
+kill -TERM $g 2>/dev/null; wait $g
 echo "GUEST done"
 poweroff -f
 EOF
 chmod +x "$I/init"
 (cd "$I" && find . | cpio -o -H newc 2>/dev/null | gzip -1) > "$W/initrd.gz"
 truncate -s 1G "$W/a.img"
+# #805: the binary on a disk of its own, ext4, as a node's is on a volume.
+mkdir -p "$W/bindisk" && cp "$BIN" "$W/bindisk/stormblock"
+mkfs.ext4 -q -F -d "$W/bindisk" "$W/b.img" 512M || { echo "FAIL: mkfs.ext4 -d for the binary's disk"; exit 1; }
 
 say "boot $KERNEL in QEMU"
 ACCEL=tcg; [ -w /dev/kvm ] && ACCEL=kvm
 timeout 600 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 4 \
     -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.gz" \
     -append "console=ttyS0 panic=-1 loglevel=4" \
-    -drive file="$W/a.img",if=virtio,format=raw > "$W/guest.log" 2>&1
+    -drive file="$W/a.img",if=virtio,format=raw \
+    -drive file="$W/b.img",if=virtio,format=raw > "$W/guest.log" 2>&1
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG|PS|WATCHDOG)|panick'
 
-for m in incumbent-serves retry standdown version timing give-up rerun refused version-refused sigterm-handover version-warn sigterm-capture; do
+for m in incumbent-serves retry standdown version timing give-up rerun refused version-refused sigterm-handover version-warn sigterm-capture memfd; do
     tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
