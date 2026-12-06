@@ -119,6 +119,14 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         /// The commit this engine was built from (#466): `version` moves
         /// only at a tag, so this is what changes on every new golden.
         commit: &'static str,
+        /// Where this engine's code runs from (#805): `memory` (a sealed
+        /// memfd copy), `memory-fs` (tmpfs, ramfs: the initramfs) or `file`
+        /// (`engine_code_file` says which and why). On a node a file means
+        /// its code can be read again from a volume it serves, and wait on it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        engine_code: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        engine_code_file: Option<String>,
         auth: &'static str,
         /// Why the volume records are not being written (#428): `status` is
         /// then `degraded`, and nothing new is made until they are. forge ran
@@ -380,6 +388,11 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         service: "stormblock",
         version: crate::version::VERSION,
         commit: crate::version::COMMIT,
+        engine_code: crate::selfimage::image().map(|i| i.kind()),
+        engine_code_file: match crate::selfimage::image() {
+            Some(crate::selfimage::Image::File { path, why }) => Some(format!("{path} ({why})")),
+            _ => None,
+        },
         auth: if state.auth_enforced() { "required" } else { "none" },
         raid,
         flow_over_remaining,

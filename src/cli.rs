@@ -1512,6 +1512,10 @@ pub async fn run() -> anyhow::Result<()> {
         _ => false,
     };
     crate::logging::init(node);
+    // Where a serving engine's code runs from (#805).
+    if matches!(&cli.command, None | Some(SubCommand::AdoptUblk { .. }) | Some(SubCommand::BootLocal { .. })) {
+        crate::selfimage::report();
+    }
     // The engine that serves (a node's, or the daemon): a panic ends it, so
     // its supervisor restarts it, never leaving it half-alive (#368). The
     // CLI tools keep the default: a panic there ends the command anyway.

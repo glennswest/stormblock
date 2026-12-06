@@ -446,6 +446,10 @@ struct Records {
     v2: Option<persist_v2::V2Records>,
 }
 
+/// How many times a delete reads its slot entries again, with the extent map
+/// and registry let go, before it reads what is left under them (#805).
+pub const PREREAD_TRIES: u32 = 3;
+
 /// What one delete queued for overwrite (#313, #286): every slot whose last
 /// reference went with it. They are overwritten (and discarded on flash) by
 /// the eraser, then freed; the volume's record in `GET /api/v1/erasures`
@@ -2731,9 +2735,28 @@ impl VolumeManager {
         };
 
         // Remove all extents from GEM and dec_ref on slabs (their table
-        // pages were read above, with no lock held).
-        let mut gem = self.gem.write().await;
-        let mut reg = self.registry.write().await;
+        // pages were read above, with no lock held). A table written since
+        // that read is read again with both locks let go, never under them
+        // (#805): a read under them waits on the drive with every volume's
+        // I/O behind it. After [`PREREAD_TRIES`] the rest is read under them.
+        let mut pre = pre;
+        let mut tries = 0;
+        let (mut gem, mut reg) = loop {
+            let gem = self.gem.write().await;
+            let reg = self.registry.write().await;
+            let stale = Self::stale_prereads(&gem, &reg, id, &pre);
+            if stale.is_empty() {
+                break (gem, reg);
+            }
+            if tries >= PREREAD_TRIES {
+                tracing::warn!(volume = %id.0, slabs = stale.len(), "deleting volume: its slot entries changed under {tries} reads; the rest read with the extent map and registry held (#805)");
+                break (gem, reg);
+            }
+            drop(gem);
+            drop(reg);
+            tries += 1;
+            pre = self.preread_volume(id).await?;
+        };
         let level = erase.unwrap_or(reg.erase_default()).max(reg.erase_default());
         // Whatever an earlier free left in the counts is not this delete's.
         let _ = reg.take_retired_for_erase();
@@ -3276,6 +3299,34 @@ impl VolumeManager {
     /// reads nothing from the device while the table is unwritten. The page
     /// cache is bounded; a golden larger than it was read twice, the second
     /// time with both locks held (9.3 s of a claim on forge, 2026-10-17).
+    /// The slabs of `id`'s map whose entries `pre` does not hold as the
+    /// device holds them now (missing, or read before a table write, #438).
+    fn stale_prereads(
+        gem: &GlobalExtentMap,
+        reg: &SlabRegistry,
+        id: VolumeId,
+        pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
+    ) -> Vec<SlabId> {
+        let mut slabs: Vec<SlabId> = Vec::new();
+        if let Some(map) = gem.get_volume_map(&id) {
+            for leg in map.all_legs() {
+                if !slabs.contains(&leg.slab_id) {
+                    slabs.push(leg.slab_id);
+                }
+            }
+        }
+        slabs
+            .into_iter()
+            .filter(|s| match (reg.get(s), pre.get(s)) {
+                (Some(_), _) if reg.is_relaid(s) => false,
+                (Some(slab), Some(p)) => p.epoch != slab.table().epoch(),
+                (Some(_), None) => true,
+                // Not in the registry: nothing is read for it.
+                (None, _) => false,
+            })
+            .collect()
+    }
+
     pub async fn preread_volume(&self, id: VolumeId) -> Result<HashMap<SlabId, crate::drive::slottable::Preread>, VolumeError> {
         Self::preread_with(&self.gem, &self.registry, id).await
     }

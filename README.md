@@ -948,6 +948,27 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   takes any other process first. Each ublk device's
   current-thread runtime is named but never dumped (#334). `stalls` also
   names every zoned or drive-managed SMR disk the engine opened (#282).
+- **A serving engine's code is never read from a volume it serves** (#805).
+  `mlockall` keeps the pages it holds, but the kernel can still read a page
+  of the file again. pvetest1 (14.16) had two engine workers in `D` in
+  `filemap_fault` on `/pallets/stormblock`'s ublk volume. One of them held
+  the extent map, the slab registry and the volume manager in an export's
+  delete, and the read needed the extent map: 1669 ublk reads stayed
+  unanswered for 39+ minutes. So the daemon, `adopt-ublk` and `boot-local`
+  copy their binary into a sealed memfd at start, before any thread exists,
+  and re-execute from it with the same pid and arguments (`engine: its code
+  runs from memory, N MiB copied from <path> into a sealed memfd`). It costs
+  the binary's size in RAM. A binary already on tmpfs or ramfs (the
+  initramfs) is not copied. `STORMBLOCK_EXEC_FROM_FILE=1` keeps the file. A
+  copy or exec that fails is a WARN, and the engine runs from the file. Any
+  file mapping left on a ublk device is a WARN too. Health says
+  `engine_code`: `memory`, `memory-fs` or `file` (with `engine_code_file`:
+  the path and why).
+- **A delete reads no slot entries under the extent map and registry**
+  (#805). It reads them before taking the locks (#438, #475). If a table
+  write moved the epoch in between, it lets both locks go, reads them again,
+  and tries again, up to `PREREAD_TRIES` (3). Only after that does it read
+  what is left under the locks, with a WARN.
 - Every API request ends with one line (#365): `api: <method> <path>
   [?<keys>] <status> <ms>ms lock-wait <ms>ms caller <admin|node|client-cert|bearer|
   anonymous|open> peer <addr> agent <User-Agent> req <id>`, INFO (WARN at 5xx or from 1 s, so

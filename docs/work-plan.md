@@ -2,6 +2,15 @@
 
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 
+## #805 — pvetest1 14.16: an export delete held the extent map, registry and manager 39+ min; engine workers in D on a page fault through its own ublk volume (2026-12-06, P1)
+
+**Read.** Two engine workers were in D in `filemap_fault` (a user fault on a file mapping; the engine is static musl, so its own binary), waiting on a folio whose read was queued on `/dev/ublkb2`. adopt-ublk had locked itself (`adopt: locked into memory`, 04:03Z). `mlockall` keeps resident pages but does not stop the kernel from reading a file page again (huge-page collapse of read-only file text reads under a locked folio, for example). The binary is `/pallets/stormblock` on a ublk volume this engine serves (README, #685). One of the faulting workers ran the export delete: it held the extent map, registry and manager, and the ublk read needed the extent map (gem.rs:259). That is a self-deadlock. Nothing in the delete's locked section did I/O this time. Its one device read (a stale pre-read, #438) is a drive read, never the engine's own volume, but it is still under the locks.
+
+**Plan.**
+1. `selfimage`: the daemon, `adopt-ublk` and `boot-local` re-execute from a sealed memfd copy of their binary before the runtime (same pid and args). Not when it is already on tmpfs or ramfs; `STORMBLOCK_EXEC_FROM_FILE=1` opts out. Report where the code runs from (log and health `engine_code`), and WARN on any file mapping on a ublk device.
+2. `delete_volume_preread`: a stale pre-read is redone with the extent map and registry dropped, up to 3 tries.
+3. Tests: `tests-runtime/tests/engine_code_in_memory.rs` (pid kept, `/proc/<pid>/exe` a memfd, no mapping of the file, the opt-out), `integration_locks::a_delete_whose_preread_went_stale_reads_again_without_the_extent_map`, and `selfimage::tests`.
+
 ## #804 — a local boot forwards no syslog: the install's collector is kept (2026-12-05, for stormcos#1729)
 
 C2NR0Q2 (`stormblock1`, 14.16) sent nothing but stormbootx's lines after its first local boot: nothing named a collector (no claim, no media install-config, no `stormpump.syslog=`), so logcast and stormpump sent to the group only.

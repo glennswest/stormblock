@@ -4,6 +4,13 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-06
+- **fix:** #805 (pvetest1 14.16): a serving engine's code is never read from a volume it serves. pvetest1's engine had two workers in D state in `filemap_fault` on a page of its own binary. That binary is `/pallets/stormblock`, a ublk volume the engine serves (`mlockall` does not stop the kernel from reading a file page again). One worker was running an export delete that held the extent map, the slab registry and the volume manager, and the ublk read needed the extent map. 1669 reads stayed unanswered for 39+ minutes, and the API and apiserver were down.
+  - The daemon, `adopt-ublk` and `boot-local` now copy their binary into a sealed memfd before any thread starts, and re-execute from it with the same pid and arguments. A binary already on tmpfs or ramfs is not copied. `STORMBLOCK_EXEC_FROM_FILE=1` opts out.
+  - Health has `engine_code` (`memory`, `memory-fs`, `file`) and `engine_code_file`. A file mapping left on a ublk device is a WARN.
+  - Test: `tests-runtime/tests/engine_code_in_memory.rs`.
+- **fix:** #805: a delete whose slot entries were read before a table write reads them again with the extent map and registry let go (up to `PREREAD_TRIES`, 3), never under them. Before, it read them off the drive with both locks held for writing. Test: `integration_locks::a_delete_whose_preread_went_stale_reads_again_without_the_extent_map`.
+
 ### 2026-12-05
 - **fix:** #804 (stormcos#1729): a local boot forwards its syslog to the collector the install named. Before, a local boot claims nothing and has no install-config, so logcast and stormpump sent to the multicast group only, which does not leave the subnet. C2NR0Q2 sent only stormbootx's lines after its first local reboot. Now:
   - logcast keeps the collector an install-config names (the address alone, or `off`) in system-data, `config/logcast.target`, once /init has mounted it. The next install-config that names one replaces it.

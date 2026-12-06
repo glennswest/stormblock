@@ -1020,3 +1020,86 @@ async fn setup_with_fast_disk(dir: &TempDir) -> Arc<AppState> {
     let gem = vm.gem().clone();
     Arc::new(AppState::new(config, vm, reg, gem))
 }
+
+/// #805 on pvetest1 (14.16, 2026-12-06): an export's delete held the extent
+/// map, the slab registry and the volume manager while it waited, and every
+/// volume's I/O waited behind it. A delete reads its slot entries before
+/// those locks (#438, #475); a table written between that read and the locks
+/// made it read them again under them, off the disk, with every reader of the
+/// extent map waiting. It now reads them again with the locks let go.
+///
+/// Here: a volume of 24,000 extents (more table pages than the 1 MiB cache
+/// holds), its entries read, then another volume's write moving the table's
+/// epoch, then the delete with that stale read, every device read 5 ms. A
+/// reader of the extent map never waits more than a moment, though the
+/// delete reads hundreds of pages again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_whose_preread_went_stale_reads_again_without_the_extent_map() {
+    std::env::set_var("STORMBLOCK_SLOT_CACHE_MB", "1");
+    const SLOT: u64 = 64 * 1024;
+    const EXTENTS: u64 = 24_000;
+    let dir = TempDir::new().unwrap();
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let devices = common::create_file_devices(&dir, 1, 2048 * 1024 * 1024).await;
+    let dev: Arc<dyn BlockDevice> =
+        Arc::new(ReadDelay { inner: devices[0].clone(), on: on.clone(), read_us: 5000, reads: reads.clone() });
+    let mut vm = VolumeManager::new(SLOT);
+    let slab = Slab::format_with(dev, SlabFormat::new(SLOT, StorageTier::Hot).with_role(SlabRole::System)).await.unwrap();
+    vm.add_slab(slab).await;
+    let doomed = vm.create_volume_any("export-clone", EXTENTS * SLOT).await.unwrap();
+    let other = vm.create_volume_any("other", 16 * SLOT).await.unwrap();
+    {
+        let d = vm.get_volume(&doomed).unwrap();
+        let block = vec![0x5Au8; 4096];
+        for e in 0..EXTENTS {
+            d.write(e * SLOT, &block).await.unwrap();
+        }
+        d.flush().await.unwrap();
+    }
+    vm.persist().await;
+    let gem = vm.gem().clone();
+    let vm = Arc::new(stormblock::lockwatch::TrackedMutex::new(vm));
+
+    // Read before the locks, as the export delete does; then a write of
+    // another volume publishes a slot entry, and the read is stale.
+    let pre = VolumeManager::preread_unlocked(&vm, doomed).await.unwrap();
+    {
+        let d = vm.lock().await.get_volume(&other).unwrap();
+        d.write(0, &[0xA5u8; 4096]).await.unwrap();
+        d.flush().await.unwrap();
+    }
+
+    let worst = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe = {
+        let (gem, worst, stop) = (gem.clone(), worst.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = Instant::now();
+                drop(gem.read().await);
+                let w = t.elapsed();
+                {
+                    let mut m = worst.lock().unwrap();
+                    if w > *m {
+                        *m = w;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+    on.store(true, std::sync::atomic::Ordering::Relaxed);
+    let t = Instant::now();
+    vm.lock().await.delete_volume_preread(doomed, None, Some(pre)).await.unwrap();
+    let took = t.elapsed();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let delete_worst = *worst.lock().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    probe.await.unwrap();
+    let n = reads.load(std::sync::atomic::Ordering::Relaxed);
+    println!("#805: delete with a stale read {took:?}, {n} device reads; a reader of the extent map waited at most {delete_worst:?}");
+    assert!(n > 0, "the stale entries were read again off the disk");
+    assert!(delete_worst < Duration::from_millis(100), "a reader of the extent map waited {delete_worst:?} behind a delete's table reads");
+    assert!(vm.lock().await.get_volume(&doomed).is_none(), "the volume is gone");
+}
