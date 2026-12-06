@@ -95,6 +95,8 @@ fn on_memory_fs(path: &str) -> bool {
     if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
         return false;
     }
+    // Its type differs by libc and target.
+    #[allow(clippy::unnecessary_cast)]
     let t = st.f_type as i64;
     t == TMPFS_MAGIC || t == RAMFS_MAGIC
 }
