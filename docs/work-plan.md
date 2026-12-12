@@ -2,6 +2,12 @@
 
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 
+## Batch 2026-12-12: #764, #599, #751
+
+- **#764:** closed. The owner chose option 3 (no bound now); the cancellation-safe write path, then the bound, is #807. Verified by check.sh at 4fd03559 and the short suite on pvetest1/pvetest3.
+- **#599:** code complete since f642ba4b. It is open until a join is seen on a test machine: a blank virtio disk hot-added to pvetest1 once a release carries ef7b118a, then `POST /api/v1/storage/candidates/{name}/join`. stormraid#123 covers the spare taking a missing member. `stormcentral wait-hardware` refused because no queued item exists; the hold is described on the issue.
+- **#751:** nothing to change here. Routed to stormupdate#91 (a handover swap, or stormblock left out of the stormd swap).
+
 ## #805 — pvetest1 14.16: an export delete held the extent map, registry and manager 39+ min; engine workers in D on a page fault through its own ublk volume (2026-12-06, P1)
 
 **Read.** Two engine workers were in D in `filemap_fault` (a user fault on a file mapping; the engine is static musl, so its own binary), waiting on a folio whose read was queued on `/dev/ublkb2`. adopt-ublk had locked itself (`adopt: locked into memory`, 04:03Z). `mlockall` keeps resident pages but does not stop the kernel from reading a file page again (huge-page collapse of read-only file text reads under a locked folio, for example). The binary is `/pallets/stormblock` on a ublk volume this engine serves (README, #685). One of the faulting workers ran the export delete: it held the extent map, registry and manager, and the ublk read needed the extent map (gem.rs:259). That is a self-deadlock. Nothing in the delete's locked section did I/O this time. Its one device read (a stale pre-read, #438) is a drive read, never the engine's own volume, but it is still under the locks.
