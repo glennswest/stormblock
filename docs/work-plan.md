@@ -7,6 +7,7 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 - **#764:** closed. The owner chose option 3 (no bound now); the cancellation-safe write path, then the bound, is #807. Verified by check.sh at 4fd03559 and the short suite on pvetest1/pvetest3.
 - **#599:** code complete since f642ba4b. It is open until a join is seen on a test machine: a blank virtio disk hot-added to pvetest1 once a release carries ef7b118a, then `POST /api/v1/storage/candidates/{name}/join`. stormraid#123 covers the spare taking a missing member. `stormcentral wait-hardware` refused because no queued item exists; the hold is described on the issue.
 - **#751:** nothing to change here. Routed to stormupdate#91 (a handover swap, or stormblock left out of the stormd swap).
+- Closed as duplicates of #751 (the same stormd-swap refusal): #765, #774, #779, #785, #790, #797. #806 (#805's clippy `zombie_processes`) closed: fixed in 4fd03559, check.sh ALL PASS.
 
 ## #805 — pvetest1 14.16: an export delete held the extent map, registry and manager 39+ min; engine workers in D on a page fault through its own ublk volume (2026-12-06, P1)
 
