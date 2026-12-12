@@ -137,7 +137,7 @@ Either needs a cancellation-safe write path or a choice to accept the risk.
 
 **Owner's decision (2026-12-12): option 3.** No bound now; the ERROR and health's `degraded` say a hung request at once. A cancellation-safe write path, then the bound, is #807. Ask 1's likely cause (a drive thread's lost wake) was fixed by #752 (407f8adb).
 
-**Check.** 97511523 and cd90dba5 are in 4fd03559, whose check.sh passed ALL PASS (the full nextest suite with `integration_auth::health_names_a_ublk_request_that_was_never_answered`, `ublk_hung_tests`, `off_worker_tests`); since then only docs changed. Test round: `stormcentral test run stormblock short --commit 4fd03559`.
+**Check.** 97511523 and cd90dba5 are in 4fd03559, whose check.sh passed ALL PASS (the full nextest suite with `integration_auth::health_names_a_ublk_request_that_was_never_answered`, `ublk_hung_tests`, `off_worker_tests`); since then only docs changed. Test round `stormcentral test run stormblock short --commit 4fd03559`: pvetest1 passed (851b12e27d), pvetest3 passed (b132598d94), 5 pass 0 fail. **DONE, closed 2026-12-12.**
 
 ## #763 — a root that would not mount; the fallback died on the failed engine's ublk ids (2026-12-03, P1; pvetest1 14.11, pvetest2 14.12)
 
