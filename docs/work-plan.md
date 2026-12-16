@@ -54,6 +54,7 @@ The line "Or via BMC if the board supports IPMI firmware update" (line 188, Phas
   - the install's and boot-local's refusals carry it whole, into `local_disk.reason` of the open `/api/v1/health`.
 
   Elsewhere: set offset → member LBA (for the drives' PI and error counters) is stormraid's (filed). The console's plain log view is stormconsole#411. Repair in place vs salvage and re-lay is the owner's (#775's open question, asked again on #809).
+  Owner, 2026-12-16 10:50 CT: "wipe it". forge1 was fresh-installed on 14.17-flowsdn (`forge1-1797436049` passed), and the torn slab no longer exists. **#809 closed**: the refusal's evidence (5281a40) was verified in d0570b4d (check.sh ALL PASS, short suite on pvetest2/3).
 - **#808 (P2): BIG TCP.**
   - Done: every NVMe/TCP and iSCSI data PDU is one vectored write (`write_parts`), and the iSCSI initiator reads 256 KiB per command. Socket buffers stay on autotuning (nothing sets SO_SNDBUF/RCVBUF). The blob stream is 1 MiB pieces, which hyper writes vectored.
   - Left: the measurement on the 25G blades, after network-operator#61.
