@@ -486,33 +486,22 @@ pub async fn write_pdu<W: AsyncWriteExt + Unpin>(
     header_digest: bool,
     data_digest: bool,
 ) -> std::io::Result<()> {
-    // Write BHS
-    stream.write_all(&pdu.bhs.raw).await?;
-
-    if header_digest {
-        let crc = crc32c::crc32c(&pdu.bhs.raw);
-        stream.write_all(&crc.to_le_bytes()).await?;
-    }
-
-    // Write AHS
-    if !pdu.ahs.is_empty() {
-        stream.write_all(&pdu.ahs).await?;
-    }
-
-    // Write data segment + padding
-    if !pdu.data.is_empty() {
-        stream.write_all(&pdu.data).await?;
-        let padding = pad4(pdu.data.len());
-        if padding > 0 {
-            stream.write_all(&vec![0u8; padding]).await?;
-        }
-
-        if data_digest {
-            let crc = crc32c::crc32c(&pdu.data);
-            stream.write_all(&crc.to_le_bytes()).await?;
-        }
-    }
-
+    // The BHS, its digest, the AHS, the data, its padding and digest: one
+    // vectored write (#808: BIG TCP), the data never split from its header.
+    let hcrc = if header_digest { crc32c::crc32c(&pdu.bhs.raw).to_le_bytes() } else { [0u8; 4] };
+    let pad = [0u8; 4];
+    let padding = if pdu.data.is_empty() { 0 } else { pad4(pdu.data.len()) };
+    let data_digest = data_digest && !pdu.data.is_empty();
+    let dcrc = if data_digest { crc32c::crc32c(&pdu.data).to_le_bytes() } else { [0u8; 4] };
+    let parts: [&[u8]; 6] = [
+        &pdu.bhs.raw,
+        &hcrc[..if header_digest { 4 } else { 0 }],
+        &pdu.ahs,
+        &pdu.data,
+        &pad[..padding],
+        &dcrc[..if data_digest { 4 } else { 0 }],
+    ];
+    stormblock_nvmeof::pdu::write_parts(stream, &parts).await?;
     stream.flush().await?;
     Ok(())
 }

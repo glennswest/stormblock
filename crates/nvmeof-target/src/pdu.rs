@@ -2,7 +2,7 @@
 //!
 //! Reference: NVMe/TCP Transport Specification 1.0
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// NVMe-oF/TCP PDU types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -710,6 +710,43 @@ pub fn check_icreq(ch: &CommonHeader, icreq: &ICReq) -> Result<(), Fatal> {
     Ok(())
 }
 
+/// Every byte of `parts`, in order, in as few writes as the stream takes
+/// (#808: BIG TCP). A PDU's header, data and digest go to the socket as one
+/// `writev` (tokio's `BufWriter` passes a vectored write at least its
+/// capacity straight to a `TcpStream`), so the stack gets one piece it may
+/// send as one GSO super-packet, never a lone header segment first under
+/// TCP_NODELAY.
+pub async fn write_parts<W: AsyncWrite + Unpin>(stream: &mut W, parts: &[&[u8]]) -> std::io::Result<()> {
+    let (mut i, mut off) = (0usize, 0usize);
+    loop {
+        while i < parts.len() && off >= parts[i].len() {
+            i += 1;
+            off = 0;
+        }
+        if i == parts.len() {
+            return Ok(());
+        }
+        let mut slices = Vec::with_capacity(parts.len() - i);
+        slices.push(std::io::IoSlice::new(&parts[i][off..]));
+        slices.extend(parts[i + 1..].iter().filter(|p| !p.is_empty()).map(|p| std::io::IoSlice::new(p)));
+        let mut n = stream.write_vectored(&slices).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the stream took no bytes of a PDU"));
+        }
+        while n > 0 && i < parts.len() {
+            let left = parts[i].len() - off;
+            if n >= left {
+                n -= left;
+                i += 1;
+                off = 0;
+            } else {
+                off += n;
+                n = 0;
+            }
+        }
+    }
+}
+
 /// Write ICResp PDU.
 pub async fn write_ic_resp<W: AsyncWriteExt + Unpin>(
     stream: &mut W,
@@ -800,24 +837,17 @@ pub async fn write_c2h_data<W: AsyncWriteExt + Unpin>(
     specific[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
     // reserved [12..16]
 
-    stream.write_all(&hdr_bytes).await?;
-    stream.write_all(&specific).await?;
-
+    // The header, its digest, the data and its digest: one vectored write
+    // (#808), the data never split from its header.
+    let mut head = Vec::with_capacity(28);
+    head.extend_from_slice(&hdr_bytes);
+    head.extend_from_slice(&specific);
     if hdgst {
-        let mut combined = Vec::with_capacity(24);
-        combined.extend_from_slice(&hdr_bytes);
-        combined.extend_from_slice(&specific);
-        let crc = crc32c::crc32c(&combined);
-        stream.write_all(&crc.to_le_bytes()).await?;
+        let crc = crc32c::crc32c(&head);
+        head.extend_from_slice(&crc.to_le_bytes());
     }
-
-    stream.write_all(data).await?;
-
-    if ddgst {
-        let crc = crc32c::crc32c(data);
-        stream.write_all(&crc.to_le_bytes()).await?;
-    }
-
+    let dcrc = if ddgst { crc32c::crc32c(data).to_le_bytes() } else { [0u8; 4] };
+    write_parts(stream, &[head.as_slice(), data, &dcrc[..if ddgst { 4 } else { 0 }]]).await?;
     stream.flush().await
 }
 
@@ -864,6 +894,82 @@ pub async fn write_r2t<W: AsyncWriteExt + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream that records each write it is handed, taking at most `max`
+    /// bytes of each: what the socket sees (#808).
+    struct Rec {
+        calls: Vec<Vec<u8>>,
+        max: usize,
+    }
+
+    impl tokio::io::AsyncWrite for Rec {
+        fn poll_write(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+            let n = b.len().min(self.max);
+            self.calls.push(b[..n].to_vec());
+            std::task::Poll::Ready(Ok(n))
+        }
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let mut got = Vec::new();
+            for b in bufs {
+                let take = (self.max - got.len()).min(b.len());
+                got.extend_from_slice(&b[..take]);
+                if got.len() == self.max {
+                    break;
+                }
+            }
+            let n = got.len();
+            self.calls.push(got);
+            std::task::Poll::Ready(Ok(n))
+        }
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// #808 (BIG TCP): a 1 MiB C2HData PDU through the target's BufWriter
+    /// reaches the socket as one vectored write, header and data together,
+    /// never a lone header first; with both digests too.
+    #[tokio::test]
+    async fn a_large_c2h_data_pdu_is_one_write_to_the_socket() {
+        let data: Vec<u8> = (0..1 << 20).map(|i| (i * 7) as u8).collect();
+        for (hd, dd) in [(false, false), (true, true)] {
+            let mut w = tokio::io::BufWriter::new(Rec { calls: Vec::new(), max: usize::MAX });
+            write_c2h_data(&mut w, 9, 0, &data, true, true, hd, dd).await.unwrap();
+            let rec = w.into_inner();
+            assert_eq!(rec.calls.len(), 1, "one write (digests {hd}/{dd})");
+            let head = C2H_DATA_HLEN as usize + if hd { 4 } else { 0 };
+            let pdu = &rec.calls[0];
+            assert_eq!(pdu.len(), head + data.len() + if dd { 4 } else { 0 });
+            assert_eq!(&pdu[head..head + data.len()], &data[..]);
+            let ch = CommonHeader::from_bytes(pdu[..8].try_into().unwrap());
+            assert_eq!(ch.plen as usize, pdu.len());
+            if dd {
+                assert_eq!(&pdu[head + data.len()..], &crc32c::crc32c(&data).to_le_bytes()[..]);
+            }
+        }
+    }
+
+    /// A stream that takes a few bytes at a time still gets every byte of
+    /// every part, in order, empty parts passed over.
+    #[tokio::test]
+    async fn write_parts_survives_short_writes() {
+        let parts: [&[u8]; 5] = [b"abc", b"", b"defghij", b"k", b"lmnopqrstuvwxyz"];
+        for max in [1, 2, 5, 7, 100] {
+            let mut r = Rec { calls: Vec::new(), max };
+            write_parts(&mut r, &parts).await.unwrap();
+            assert_eq!(r.calls.concat(), b"abcdefghijklmnopqrstuvwxyz", "max {max}");
+        }
+    }
 
     #[test]
     fn common_header_roundtrip() {

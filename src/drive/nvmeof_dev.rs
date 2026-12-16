@@ -642,11 +642,11 @@ impl Conn {
             plen: hlen as u32 + data.len() as u32,
         };
         self.busy = true;
-        self.writer.write_all(&ch.to_bytes()).await?;
-        self.writer.write_all(sqe).await?;
-        if !data.is_empty() {
-            self.writer.write_all(data).await?;
-        }
+        // The header, the SQE and the in-capsule data: one vectored write
+        // (#808: BIG TCP). Past the writer's 256 KiB it goes straight to the
+        // socket as one `writev`, never a lone 72-byte segment first.
+        let hdr = ch.to_bytes();
+        stormblock_nvmeof::pdu::write_parts(&mut self.writer, &[&hdr[..], &sqe[..], data]).await?;
         self.writer.flush().await
     }
 

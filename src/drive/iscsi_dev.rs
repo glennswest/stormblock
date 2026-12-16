@@ -40,6 +40,10 @@ static ISID_COUNTER: AtomicU32 = AtomicU32::new(1);
 ///
 /// All I/O is serialized through a Mutex-wrapped TCP stream. For higher
 /// throughput, multiple connections (MC/S) could be added later.
+/// The most one SCSI READ asks for (#808): the MaxBurstLength and
+/// MaxRecvDataSegmentLength this initiator negotiates.
+const READ_CHUNK: usize = 262144;
+
 pub struct IscsiDevice {
     /// Reader/writer protected by a mutex for serialized I/O; `None` after a
     /// failure, so the next use logs in again (#359).
@@ -95,7 +99,9 @@ impl IscsiConnection {
         vec![
             ("HeaderDigest", "None"),
             ("DataDigest", "None"),
-            ("MaxRecvDataSegmentLength", "65536"),
+            // A Data-In PDU as large as a read (#808: BIG TCP): the
+            // target sends each read of up to MaxBurstLength as one PDU.
+            ("MaxRecvDataSegmentLength", "262144"),
             ("MaxBurstLength", "262144"),
             ("FirstBurstLength", "65536"),
             ("DefaultTime2Wait", "2"),
@@ -832,8 +838,10 @@ impl IscsiDevice {
 
         while bytes_read < buf.len() {
             let remaining = buf.len() - bytes_read;
-            // Cap at 64KB per SCSI command (typical MaxBurstLength)
-            let chunk = remaining.min(65536);
+            // Up to MaxBurstLength (256 KiB) per SCSI command, one Data-In
+            // PDU (#808); READ(10)'s 16-bit count is never reached (512 B
+            // blocks: 512 of them).
+            let chunk = remaining.min(READ_CHUNK);
             let block_count = (chunk as u64 / bs) as u16;
             if block_count == 0 {
                 break;
