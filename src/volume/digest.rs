@@ -146,6 +146,59 @@ impl Drop for Run {
     }
 }
 
+/// `buf`, at byte `off` of a volume, into a digest of the scheme: each
+/// non-zero [`CHUNK`] with its offset.
+fn hash_at(hash: &mut Sha256, off: u64, buf: &[u8]) {
+    for (i, chunk) in buf.chunks(CHUNK as usize).enumerate() {
+        if chunk.iter().all(|b| *b == 0) {
+            continue;
+        }
+        hash.update((off + i as u64 * CHUNK).to_le_bytes());
+        hash.update(chunk);
+    }
+}
+
+/// The scheme's digest of a volume taken from the bytes as they are
+/// written into it (#810): a copy that writes every byte its volume holds,
+/// in order, knows its sha256 without reading it back. Ranges must come in
+/// ascending order, each starting on a [`CHUNK`]; one that does not spoils
+/// the digest, and [`finish`](Self::finish) answers `None`.
+pub struct Stream {
+    hash: Sha256,
+    next: u64,
+    ok: bool,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stream {
+    pub fn new() -> Self {
+        let mut hash = Sha256::new();
+        hash.update(SCHEME.as_bytes());
+        hash.update(b"\n");
+        Stream { hash, next: 0, ok: true }
+    }
+
+    /// The bytes at `off`, after every range before them.
+    pub fn take(&mut self, off: u64, buf: &[u8]) {
+        if !self.ok || off < self.next || off % CHUNK != 0 {
+            self.ok = false;
+            return;
+        }
+        hash_at(&mut self.hash, off, buf);
+        self.next = off + buf.len() as u64;
+    }
+
+    /// The digest, when every range came in order.
+    pub fn finish(self) -> Option<[u8; 32]> {
+        self.ok.then(|| self.hash.finalize().into())
+    }
+}
+
 /// How a content read paces itself against the node (#776).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pace {
@@ -197,13 +250,7 @@ pub async fn compute(vm: &TrackedMutex<VolumeManager>, id: VolumeId, pace: Pace)
     let mut out = Read::default();
     let mut take = |off: u64, buf: &[u8], out: &mut Read| {
         out.bytes += buf.len() as u64;
-        for (i, chunk) in buf.chunks(CHUNK as usize).enumerate() {
-            if chunk.iter().all(|b| *b == 0) {
-                continue;
-            }
-            hash.update((off + i as u64 * CHUNK).to_le_bytes());
-            hash.update(chunk);
-        }
+        hash_at(&mut hash, off, buf);
     };
     match pace {
         Pace::Now => {
@@ -570,6 +617,31 @@ mod tests {
         drop(busy);
         let bg = compute(&vm, id, Pace::Background).await.unwrap();
         assert_eq!(bg.sha256, want, "the same as the background digester's");
+    }
+
+    /// #810: the digest of the bytes as written is the one read back; out
+    /// of order, or off a chunk, it is none.
+    #[tokio::test]
+    async fn a_stream_digest_is_the_read_back_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vm, _dev) = manager(&dir).await;
+        let id = vm.lock().await.create_volume_any("copy", 12 * SLOT).await.unwrap();
+        let mut st = Stream::new();
+        for (e, b) in [(0u64, 0x31u8), (2, 0), (4, 0x33), (7, 0x37)] {
+            let mut bytes = vec![b; 2 * SLOT as usize];
+            bytes[..4096].fill(0); // a zero chunk inside
+            write(&vm, id, e * SLOT, &bytes).await;
+            st.take(e * SLOT, &bytes);
+        }
+        let back = compute(&vm, id, Pace::Now).await.unwrap();
+        assert_eq!(st.finish(), Some(back.sha256));
+        let mut late = Stream::new();
+        late.take(SLOT, &[1u8; 4096]);
+        late.take(0, &[1u8; 4096]);
+        assert_eq!(late.finish(), None, "out of order");
+        let mut off = Stream::new();
+        off.take(4096, &[1u8; 4096]);
+        assert_eq!(off.finish(), None, "off a chunk");
     }
 
     /// #384: a copy that came with a digest is read against it: intact when

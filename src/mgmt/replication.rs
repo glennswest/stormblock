@@ -158,7 +158,7 @@ pub async fn copy_writable(
     c: &crate::http::Client,
     base: &str,
     v: &PeerVol,
-    pace: &mut Pace,
+    pace: &Pace,
     hooks: &Hooks<'_>,
 ) -> Result<Copied, String> {
     let name = snapshot_name(&v.id, now());
@@ -1022,21 +1022,22 @@ async fn local_index(state: &AppState) -> HashMap<(String, String), (VolumeId, b
 /// A bandwidth limit, MiB/s (0: none), kept over a run.
 pub struct Pace {
     start: std::time::Instant,
-    bytes: u64,
+    /// Bytes moved, by every copy of the pass (#810: several at once).
+    bytes: std::sync::atomic::AtomicU64,
     limit: u64,
 }
 
 impl Pace {
     pub fn new(limit_mibps: u64) -> Self {
-        Pace { start: std::time::Instant::now(), bytes: 0, limit: limit_mibps }
+        Pace { start: std::time::Instant::now(), bytes: 0.into(), limit: limit_mibps }
     }
 
-    async fn took(&mut self, n: u64) {
-        self.bytes += n;
+    async fn took(&self, n: u64) {
+        let bytes = self.bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
         if self.limit == 0 {
             return;
         }
-        let want = self.bytes as f64 / (self.limit as f64 * 1048576.0);
+        let want = bytes as f64 / (self.limit as f64 * 1048576.0);
         let el = self.start.elapsed().as_secs_f64();
         if want > el {
             tokio::time::sleep(std::time::Duration::from_secs_f64(want - el)).await;
@@ -1182,7 +1183,7 @@ pub async fn copy_one(
     base: &str,
     v: &PeerVol,
     parent_here: Option<(VolumeId, Extents)>,
-    pace: &mut Pace,
+    pace: &Pace,
     hooks: &Hooks<'_>,
 ) -> Result<Copied, String> {
     let peer_id: uuid::Uuid = v.id.parse().map_err(|_| format!("{base} names volume {:?}, not a uuid", v.id))?;
@@ -1231,7 +1232,7 @@ async fn copy_into(
     mine: &Extents,
     copy: &[u64],
     zero: &[u64],
-    pace: &mut Pace,
+    pace: &Pace,
     hooks: &Hooks<'_>,
     times: &mut Times,
 ) -> Result<(VolumeId, u64, Sha), String> {
@@ -1289,6 +1290,12 @@ async fn copy_into(
         None => return fail("the new volume is gone".into()).await,
     };
     let mut bytes = 0u64;
+    // The copy's digest from the bytes as they are written (#810), when the
+    // copy writes every byte its volume holds: no parent here, a size of
+    // whole chunks (the read-back digest ends on the volume's capacity).
+    // Then nothing is read back before the seal: the digest is checked
+    // against the peer's now and against the drives by the digester after.
+    let mut stream = (parent_here.is_none() && v.size % crate::volume::digest::CHUNK == 0).then(crate::volume::digest::Stream::new);
     (hooks.step)("copy");
     let rs = ranges(copy, mine.extent_bytes, v.size, MAX_RANGE);
     if !rs.is_empty() && src.is_none() {
@@ -1336,6 +1343,9 @@ async fn copy_into(
                     ));
                     break;
                 }
+            }
+            if let Some(st) = stream.as_mut() {
+                st.take(a, &buf);
             }
             let dev = dev.clone();
             writes.push(async move {
@@ -1392,17 +1402,24 @@ async fn copy_into(
     // the peer's volume. Wherever the extents landed, `sb-seal-1` hashes the
     // content, so the two compare. Read now, never as background work that
     // waits on the API (#776: 74–98% of forge1's pass).
-    let t = std::time::Instant::now();
-    (hooks.step)("readback");
-    let read = match crate::volume::digest::compute(&state.volume_manager, id, crate::volume::digest::Pace::Now).await {
-        Ok(r) => r,
-        Err(e) => return fail(format!("reading the copy back for its sha256: {e}")).await,
-    };
-    times.readback = t.elapsed().as_secs_f64();
-    let here = crate::volume::metadata::SealDigest {
-        verdict: crate::volume::metadata::Verdict::Intact,
-        checked_at: now(),
-        ..crate::volume::metadata::SealDigest::new(read.sha256)
+    let here = match stream.and_then(crate::volume::digest::Stream::finish) {
+        // Of the bytes written (#810): `unchecked` until the digester has
+        // read them from the drives.
+        Some(sha) => crate::volume::metadata::SealDigest::new(sha),
+        None => {
+            let t = std::time::Instant::now();
+            (hooks.step)("readback");
+            let read = match crate::volume::digest::compute(&state.volume_manager, id, crate::volume::digest::Pace::Now).await {
+                Ok(r) => r,
+                Err(e) => return fail(format!("reading the copy back for its sha256: {e}")).await,
+            };
+            times.readback = t.elapsed().as_secs_f64();
+            crate::volume::metadata::SealDigest {
+                verdict: crate::volume::metadata::Verdict::Intact,
+                checked_at: now(),
+                ..crate::volume::metadata::SealDigest::new(read.sha256)
+            }
+        }
     };
     let sha = Sha { here: here.hex(), peer: v.seal_sha256.clone(), verified: v.seal_sha256.as_deref() == Some(here.hex().as_str()) };
     if let Some(p) = sha.peer.as_deref() {
@@ -1432,8 +1449,8 @@ async fn copy_into(
             vm.mark_template(id);
         }
         if v.sealed {
-            // The digest it was read back with, checked now: the digester need
-            // not read it again.
+            // The digest it was read back with, checked now, or the one of
+            // the bytes written, which the digester reads back later (#810).
             vm.set_seal_digest(id, Some(here));
             if let Err(e) = vm.seal_volume_checked(id, v.fs.clone()).await {
                 drop(vm);
@@ -1451,21 +1468,22 @@ async fn copy_into(
 /// How often a pass says where it stands (#776), seconds.
 const PROGRESS_EVERY: u64 = 60;
 
-/// Where a pass is (#776): the item and step now, and what the copies so
-/// far took.
+/// Where a pass is (#776): each copy in flight with its step and since
+/// when (#810: several at once), and what the copies so far took.
 #[derive(Default)]
 struct Live {
-    item: String,
-    step: &'static str,
-    since: Option<std::time::Instant>,
+    now: BTreeMap<String, (&'static str, std::time::Instant)>,
     sums: Times,
     copied: u64,
 }
 
 impl Live {
-    fn enter(&mut self, step: &'static str) {
-        self.step = step;
-        self.since = Some(std::time::Instant::now());
+    fn enter(&mut self, item: &str, step: &'static str) {
+        self.now.insert(item.to_string(), (step, std::time::Instant::now()));
+    }
+
+    fn leave(&mut self, item: &str) {
+        self.now.remove(item);
     }
 }
 
@@ -1493,9 +1511,14 @@ fn progress_words(name: &str, done: u64, failed: u64, total: u64, el: f64, done_
     let per_hour = (done + failed) as f64 / el * 3600.0;
     let left = total.saturating_sub(done + failed);
     let eta = if per_hour > 0.0 { format!("about {:.1} h left by volumes", left as f64 / per_hour) } else { "no volume finished yet".into() };
-    let now = match l.since {
-        Some(t) if !l.item.is_empty() => format!("; now {}: {} for {:.0}s", l.item, l.step, t.elapsed().as_secs_f64()),
-        _ => String::new(),
+    // The copy longest in its step, and how many others are in flight.
+    let now = match l.now.iter().min_by_key(|(_, (_, t))| *t) {
+        Some((item, (step, t))) => {
+            let more = l.now.len() - 1;
+            let more = if more > 0 { format!(" (+{more} more in flight)") } else { String::new() };
+            format!("; now {item}: {step} for {:.0}s{more}", t.elapsed().as_secs_f64())
+        }
+        None => String::new(),
     };
     let mut by: Vec<(&str, f64)> = l.sums.steps().to_vec();
     by.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1512,6 +1535,167 @@ fn progress_words(name: &str, done: u64, failed: u64, total: u64, el: f64, done_
         done_bytes as f64 / el / 1e6,
         l.copied,
     )
+}
+
+/// What every copy of a pass shares (#810: several run at once).
+struct Cx<'a> {
+    state: &'a Arc<AppState>,
+    name: &'a str,
+    generation: u64,
+    spec: &'a Spec,
+    c: &'a crate::http::Client,
+    base: &'a str,
+    pace: &'a Pace,
+    done_bytes: &'a std::sync::atomic::AtomicU64,
+    live: &'a Mutex<Live>,
+    started: std::time::Instant,
+    /// Each peer volume's extents, kept for its clones.
+    extents: Mutex<HashMap<String, Extents>>,
+    /// Every volume here by (namespace, name): (id, sealed, size).
+    index: Mutex<HashMap<(String, String), (VolumeId, bool, u64)>>,
+}
+
+/// Copies a pass runs at once (#810): each copy's fixed steps (legs,
+/// create, attach, seal, release) took 0.5-1.5 s, one after another, on
+/// 50 MB goldens.
+const COPIES: usize = 4;
+
+/// One item of a pass: checked, copied when it is not here, its outcome
+/// counted and the record kept.
+async fn pass_item(cx: &Cx<'_>, v: &PeerVol) {
+    let (state, name, generation, spec, done_bytes, live, started) = (cx.state, cx.name, cx.generation, cx.spec, cx.done_bytes, cx.live, cx.started);
+    let (c, base, pace) = (cx.c, cx.base, cx.pace);
+    let reference = format!("{}/{}", v.namespace, v.name);
+    let step = |st: &'static str| {
+        live.lock().unwrap_or_else(|e| e.into_inner()).enter(&reference, st);
+        set_status(state, name, generation, |s, _| {
+            s.current = Some(reference.clone());
+            s.step = Some(st.to_string());
+            s.step_since = Some(now());
+        });
+    };
+    let here = with(state, |m| m.get(name).and_then(|r| r.map.get(&v.id).cloned()));
+    let here_ok = match &here {
+        Some(l) => {
+            let id = l.parse().ok().map(VolumeId);
+            match id {
+                // A copy found broken (#665) is set aside: copied again.
+                Some(id) => state.volume_manager.lock().await.get_volume_handle(&id).is_some() && !crate::fs::template::is_broken_golden(&id),
+                None => false,
+            }
+        }
+        None => false,
+    };
+    let mut outcome: Result<(), String> = Ok(());
+    if !here_ok {
+        set_status(state, name, generation, |s, _| s.current = Some(reference.clone()));
+        step("check");
+        let found = cx.index.lock().unwrap_or_else(|e| e.into_inner()).get(&(v.namespace.clone(), v.name.clone())).copied();
+        let differs = match found {
+            Some((id, true, size)) if size == v.size => sha_differs(state, id, v).await,
+            _ => None,
+        };
+        match found {
+            Some((id, true, size)) if size == v.size && differs.is_some() => {
+                let here = differs.unwrap_or_default();
+                outcome = Err(format!(
+                    "a volume of this name is here ({}) with sha256 {here}, the peer's is {}: not the same, not overwritten",
+                    id.0,
+                    v.seal_sha256.as_deref().unwrap_or_default()
+                ));
+            }
+            Some((id, true, size)) if size == v.size => {
+                set_status(state, name, generation, |_, m| {
+                    m.insert(v.id.clone(), id.0.to_string());
+                });
+            }
+            Some((id, _, _)) => outcome = Err(format!("a different volume of this name is here ({}): not overwritten", id.0)),
+            None if !v.sealed && spec.writable.is_none() => {
+                outcome = Err("takes writes on the peer: copied only with `spec.writable: snapshot` (a snapshot taken on the peer, #660), or moved by the live mirror (#295)".into())
+            }
+            None => {
+                // Its parent here, when the parent was replicated.
+                let parent_here = match &v.parent {
+                    Some(p) => {
+                        let local = with(state, |m| m.get(name).and_then(|r| r.map.get(p).cloned())).and_then(|l| l.parse().ok()).map(VolumeId);
+                        match local {
+                            Some(l) => {
+                                let cached = cx.extents.lock().unwrap_or_else(|e| e.into_inner()).get(p).cloned();
+                                let ex = match cached {
+                                    Some(e) => Some(e),
+                                    None => legs(c, base, p).await.ok(),
+                                };
+                                ex.map(|e| (l, e))
+                            }
+                            None => None,
+                        }
+                    }
+                    None => None,
+                };
+                let moved = |n: u64| {
+                    done_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                    metrics::counter!("storm_replication_bytes_total", "replication" => name.to_string()).increment(n);
+                };
+                let (planned, made) = (|_: u64, _: u64, _: u64, _: u64| {}, |_: VolumeId| {});
+                let hooks = Hooks { planned: &planned, made: &made, moved: &moved, step: &step };
+                let copied = if v.sealed {
+                    copy_one(state, c, base, v, parent_here, pace, &hooks).await
+                } else {
+                    copy_writable(state, c, base, v, pace, &hooks).await
+                };
+                match copied {
+                    Ok(Copied { id, extents: mine, bytes, times, .. }) => {
+                        // Each copy's time by step (#776).
+                        let total = times.total().max(0.001);
+                        tracing::info!(
+                            "replication {name}: {reference}: {} in {total:.1}s ({:.1} MB/s): {} (#776)",
+                            crate::mgmt::config::human_size(bytes),
+                            bytes as f64 / total / 1e6,
+                            times.line()
+                        );
+                        for (step, t) in times.steps() {
+                            metrics::histogram!("storm_replication_step_seconds", "replication" => name.to_string(), "step" => step).record(t);
+                        }
+                        {
+                            let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+                            l.sums.add(&times);
+                            l.copied += 1;
+                        }
+                        cx.extents.lock().unwrap_or_else(|e| e.into_inner()).insert(v.id.clone(), mine);
+                        cx.index.lock().unwrap_or_else(|e| e.into_inner()).insert((v.namespace.clone(), v.name.clone()), (id, v.sealed, v.size));
+                        set_status(state, name, generation, |_, m| {
+                            m.insert(v.id.clone(), id.0.to_string());
+                        });
+                    }
+                    Err(e) => outcome = Err(e),
+                }
+            }
+        }
+    }
+    let db = done_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    let el = started.elapsed().as_secs_f64().max(0.001);
+    let result = if outcome.is_ok() { "done" } else { "failed" };
+    metrics::counter!("storm_replication_items_total", "replication" => name.to_string(), "result" => result).increment(1);
+    set_status(state, name, generation, |s, _| {
+        match &outcome {
+            Ok(()) => s.items.done += 1,
+            Err(e) => {
+                s.items.failed += 1;
+                s.errors.push(ItemError { reference: reference.clone(), reason: e.clone() });
+            }
+        }
+        s.bytes.done = db;
+        s.rate_mi_bps = db as f64 / el / 1048576.0;
+        let left = s.bytes.total.saturating_sub(db);
+        s.eta_secs = (db > 0).then(|| (left as f64 / (db as f64 / el)) as u64);
+    });
+    if let Err(e) = &outcome {
+        tracing::warn!("replication {name}: {reference}: {e} (#656)");
+        crate::mgmt::kube_publish::emit_replication_event(state, name, "Warning", "ItemFailed", &format!("{reference}: {e}"));
+    }
+    // Kept as it goes: a restart does not copy again what arrived.
+    save(state);
+    live.lock().unwrap_or_else(|e| e.into_inner()).leave(&reference);
 }
 
 /// One pass over the peer.
@@ -1575,7 +1759,7 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
         }
     });
     let started = std::time::Instant::now();
-    let mut pace = Pace { start: started, bytes: 0, limit: spec.bandwidth_mi_bps };
+    let pace = Pace { start: started, bytes: 0.into(), limit: spec.bandwidth_mi_bps };
     let done_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Where the pass is, said a minute by a timer of its own (#776): forge1's
     // pass of 2026-12-16 went silent after its second volume, because the
@@ -1595,142 +1779,48 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
             }
         }))
     };
-    let step = |st: &'static str| {
-        live.lock().unwrap_or_else(|e| e.into_inner()).enter(st);
-        set_status(state, name, generation, |s, _| {
-            s.step = Some(st.to_string());
-            s.step_since = Some(now());
-        });
+    let cx = Cx {
+        state,
+        name,
+        generation,
+        spec,
+        c: &c,
+        base: &base,
+        pace: &pace,
+        done_bytes: &done_bytes,
+        live: &live,
+        started,
+        extents: Mutex::new(HashMap::new()),
+        index: Mutex::new(local_index(state).await),
     };
-    // Each peer volume's extents, kept for its clones.
-    let mut extents: HashMap<String, Extents> = HashMap::new();
-    let mut index = local_index(state).await;
+    // Up to COPIES at once (#810), in the order chosen (parents ahead of
+    // their clones); a clone waits for its parent's copy to end. A pass no
+    // longer current starts nothing more and lets what runs end: a copy cut
+    // off would leave its volume half made.
+    let mut running = futures::stream::FuturesUnordered::new();
+    let mut flying: HashSet<String> = HashSet::new();
     for v in &chosen {
         if !current(state, name, generation) {
-            return Ok(());
+            break;
         }
-        let reference = format!("{}/{}", v.namespace, v.name);
-        let here = with(state, |m| m.get(name).and_then(|r| r.map.get(&v.id).cloned()));
-        let here_ok = match &here {
-            Some(l) => {
-                let id = l.parse().ok().map(VolumeId);
-                match id {
-                    // A copy found broken (#665) is set aside: copied again.
-                    Some(id) => state.volume_manager.lock().await.get_volume_handle(&id).is_some() && !crate::fs::template::is_broken_golden(&id),
-                    None => false,
+        while running.len() >= COPIES || v.parent.as_ref().is_some_and(|p| flying.contains(p)) {
+            match running.next().await {
+                Some(id) => {
+                    flying.remove(&id);
                 }
-            }
-            None => false,
-        };
-        let mut outcome: Result<(), String> = Ok(());
-        if !here_ok {
-            set_status(state, name, generation, |s, _| s.current = Some(reference.clone()));
-            live.lock().unwrap_or_else(|e| e.into_inner()).item = reference.clone();
-            step("check");
-            let found = index.get(&(v.namespace.clone(), v.name.clone())).copied();
-            let differs = match found {
-                Some((id, true, size)) if size == v.size => sha_differs(state, id, v).await,
-                _ => None,
-            };
-            match found {
-                Some((id, true, size)) if size == v.size && differs.is_some() => {
-                    let here = differs.unwrap_or_default();
-                    outcome = Err(format!(
-                        "a volume of this name is here ({}) with sha256 {here}, the peer's is {}: not the same, not overwritten",
-                        id.0,
-                        v.seal_sha256.as_deref().unwrap_or_default()
-                    ));
-                }
-                Some((id, true, size)) if size == v.size => {
-                    set_status(state, name, generation, |_, m| {
-                        m.insert(v.id.clone(), id.0.to_string());
-                    });
-                }
-                Some((id, _, _)) => outcome = Err(format!("a different volume of this name is here ({}): not overwritten", id.0)),
-                None if !v.sealed && spec.writable.is_none() => {
-                    outcome = Err("takes writes on the peer: copied only with `spec.writable: snapshot` (a snapshot taken on the peer, #660), or moved by the live mirror (#295)".into())
-                }
-                None => {
-                    // Its parent here, when the parent was replicated.
-                    let parent_here = match &v.parent {
-                        Some(p) => {
-                            let local = with(state, |m| m.get(name).and_then(|r| r.map.get(p).cloned())).and_then(|l| l.parse().ok()).map(VolumeId);
-                            match local {
-                                Some(l) => {
-                                    let ex = match extents.get(p) {
-                                        Some(e) => Some(e.clone()),
-                                        None => legs(&c, &base, p).await.ok(),
-                                    };
-                                    ex.map(|e| (l, e))
-                                }
-                                None => None,
-                            }
-                        }
-                        None => None,
-                    };
-                    let moved = |n: u64| {
-                        done_bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-                        metrics::counter!("storm_replication_bytes_total", "replication" => name.to_string()).increment(n);
-                    };
-                    let (planned, made) = (|_: u64, _: u64, _: u64, _: u64| {}, |_: VolumeId| {});
-                    let hooks = Hooks { planned: &planned, made: &made, moved: &moved, step: &step };
-                    let copied = if v.sealed {
-                        copy_one(state, &c, &base, v, parent_here, &mut pace, &hooks).await
-                    } else {
-                        copy_writable(state, &c, &base, v, &mut pace, &hooks).await
-                    };
-                    match copied {
-                        Ok(Copied { id, extents: mine, bytes, times, .. }) => {
-                            // Each copy's time by step (#776).
-                            let total = times.total().max(0.001);
-                            tracing::info!(
-                                "replication {name}: {reference}: {} in {total:.1}s ({:.1} MB/s): {} (#776)",
-                                crate::mgmt::config::human_size(bytes),
-                                bytes as f64 / total / 1e6,
-                                times.line()
-                            );
-                            for (step, t) in times.steps() {
-                                metrics::histogram!("storm_replication_step_seconds", "replication" => name.to_string(), "step" => step).record(t);
-                            }
-                            {
-                                let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
-                                l.sums.add(&times);
-                                l.copied += 1;
-                            }
-                            extents.insert(v.id.clone(), mine);
-                            index.insert((v.namespace.clone(), v.name.clone()), (id, v.sealed, v.size));
-                            set_status(state, name, generation, |_, m| {
-                                m.insert(v.id.clone(), id.0.to_string());
-                            });
-                        }
-                        Err(e) => outcome = Err(e),
-                    }
-                }
+                None => break,
             }
         }
-        let db = done_bytes.load(std::sync::atomic::Ordering::Relaxed);
-        let el = started.elapsed().as_secs_f64().max(0.001);
-        let result = if outcome.is_ok() { "done" } else { "failed" };
-        metrics::counter!("storm_replication_items_total", "replication" => name.to_string(), "result" => result).increment(1);
-        set_status(state, name, generation, |s, _| {
-            match &outcome {
-                Ok(()) => s.items.done += 1,
-                Err(e) => {
-                    s.items.failed += 1;
-                    s.errors.push(ItemError { reference: reference.clone(), reason: e.clone() });
-                }
-            }
-            s.bytes.done = db;
-            s.rate_mi_bps = db as f64 / el / 1048576.0;
-            let left = s.bytes.total.saturating_sub(db);
-            s.eta_secs = (db > 0).then(|| (left as f64 / (db as f64 / el)) as u64);
+        flying.insert(v.id.clone());
+        let cx = &cx;
+        running.push(async move {
+            pass_item(cx, v).await;
+            v.id.clone()
         });
-        if let Err(e) = &outcome {
-            tracing::warn!("replication {name}: {reference}: {e} (#656)");
-            crate::mgmt::kube_publish::emit_replication_event(state, name, "Warning", "ItemFailed", &format!("{reference}: {e}"));
-        }
-        // Kept as it goes: a restart does not copy again what arrived.
-        save(state);
+    }
+    while running.next().await.is_some() {}
+    if !current(state, name, generation) {
+        return Ok(());
     }
     let t = now();
     let (sums, copied_n) = {
@@ -2045,8 +2135,8 @@ mod times_tests {
     /// moving says where; once copies ended, where their time went.
     #[test]
     fn the_minute_line_names_the_step_now() {
-        let mut l = super::Live { item: "stormcos/blob-3".into(), ..Default::default() };
-        l.enter("copy");
+        let mut l = super::Live::default();
+        l.enter("stormcos/blob-3", "copy");
         let w = super::progress_words("forge", 2, 0, 4730, 600.0, 110_000_000, &l);
         assert!(w.starts_with("replication forge: 2 of 4730 (0 failed) in 10 min: 12 volume(s)/h, 0.2 MB/s"), "{w}");
         assert!(w.contains("now stormcos/blob-3: copy for 0s"), "{w}");
@@ -2056,6 +2146,16 @@ mod times_tests {
         l.copied = 1;
         let w = super::progress_words("forge", 1, 0, 4730, 60.0, 61_000_000, &l);
         assert!(w.contains("1 copied; their time: write 60%, readback 30%, read 10%"), "{w}");
+        // #810: several in flight, the one longest in its step named.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        l.enter("stormcos/blob-4", "write");
+        let w = super::progress_words("forge", 1, 0, 4730, 60.0, 61_000_000, &l);
+        assert!(w.contains("now stormcos/blob-3: copy for 0s (+1 more in flight)"), "{w}");
+        l.leave("stormcos/blob-3");
+        let w = super::progress_words("forge", 1, 0, 4730, 60.0, 61_000_000, &l);
+        assert!(w.contains("now stormcos/blob-4: write") && !w.contains("in flight"), "{w}");
+        l.leave("stormcos/blob-4");
+        assert!(!super::progress_words("forge", 1, 0, 4730, 60.0, 0, &l).contains("now "));
     }
 
     /// #776: a generation runs once at a time; a second start of it is

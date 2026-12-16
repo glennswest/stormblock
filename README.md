@@ -1396,6 +1396,15 @@ registry imported beside it (#776). A fresh volume's write over whole
 slots takes up to 8 of them together and writes them at once, mapping them
 once all have landed; one slot at a time under the volume's lock, a copy
 wrote at queue depth 1 (~7 MB/s on forge1's HDDs).
+A pass runs up to 4 copies at once, in the order chosen; a clone waits for
+its parent's copy (#810). Each copy's fixed steps took 0.5–1.5 s, one after
+another. Its minute line names the copy longest in its step and how many
+more are in flight. A copy with no parent here, of whole 64 KiB chunks,
+takes its sha256 from the bytes as it writes them and skips `readback`. The
+digest is checked against the peer's at once; it is `unchecked` until the
+background digester has read the copy from the drives and marked it
+`intact` or `mismatch`. A clone copied onto its parent here is still read
+back before its seal.
 `/metrics` has `storm_replication_step_seconds{replication, step}`.
 It also posts Events on its object (#660), in `default` as for any
 cluster-scoped object: `Started` when a pass starts, `ItemFailed` for each

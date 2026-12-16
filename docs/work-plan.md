@@ -146,6 +146,15 @@ forge1 over 15 min: NVMe/TCP write 241.7 ms mean (244), flush 74.6 ms, read 14.1
 - **#599 closed.** The code was verified at f642ba4b and 62cf8f8f. A join on pvetest1 was not seen: no hardware item is queued.
 - **#751:** proposed after stormupdate#91 (3f7c7cbfc17a).
 
+## #810 — replication copy rate (2026-12-16)
+forge1 on 09749602 (14.18, since 19:20Z): 2.4 MB/s, 195 volumes/h, about 23.5 h left; the pass's time: readback 55%, write 40%, read 2%, seal 1%. Ten items, 20:02–20:07Z: 50–61 MB each in 15–76 s, read 0.4–0.5 s, write 8–14 s, readback 4–62 s. 09749602 has neither dffac7ae (readback at full speed) nor 62cf8f8f (fresh-slot runs).
+
+**Plan:**
+1. Up to 4 copies at once; a clone waits for its parent.
+2. No readback for a copy that writes its whole volume: its sha comes from the write stream, checked against the peer's and left `unchecked` for the digester.
+
+**Target:** a 50 MB item under 3 s; `rateMiBps` over 100 MiB/s. **Proof:** forge1's `replication .* MB/s` syslog line on a release carrying it.
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**

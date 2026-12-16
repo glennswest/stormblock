@@ -403,7 +403,7 @@ async fn run(
         },
         None => None,
     };
-    let mut pace = Pace::new(bandwidth);
+    let pace = Pace::new(bandwidth);
     let planned = |bytes: u64, copied: u64, shared: u64, zeroed: u64| {
         update(state, id, |j| {
             j.bytes_total = bytes;
@@ -419,7 +419,7 @@ async fn run(
     };
     let moved = |n: u64| update(state, id, |j| j.bytes_done += n);
     let hooks = Hooks { planned: &planned, made: &made, moved: &moved, step: &|_| {} };
-    let r = replication::copy_one(state, c, from, &v, parent, &mut pace, &hooks).await;
+    let r = replication::copy_one(state, c, from, &v, parent, &pace, &hooks).await;
     match r {
         Ok(done) => {
             let allocated = match state.volume_manager.lock().await.get_volume_handle(&done.id) {

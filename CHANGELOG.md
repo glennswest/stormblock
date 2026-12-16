@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-16
+- **perf:** #810, the copy rate on forge1 (09749602: 2.4 MB/s, 195 volumes/h; readback 55%, write 40% of the pass).
+  - **Up to 4 copies at once** (`COPIES`); a clone waits for its parent's copy. The pass's item is `pass_item`, and the bandwidth limit (`Pace`) is shared by every copy. The minute line names the copy longest in its step, `(+N more in flight)`.
+  - **No readback for a copy that writes its whole volume.** With no parent here and a size of whole chunks, the copy's sha256 comes from the bytes as written (`digest::Stream`). It is checked against the peer's sha at once, and left `unchecked` for the background digester to read from the drives. A clone onto its parent here is still read back.
+  - With 62cf8f8f's fresh-slot runs and dffac7ae's readback at full speed, none of which forge1's 09749602 has.
+  - Tests: `volume::digest::tests::a_stream_digest_is_the_read_back_one`, `replication::times_tests::the_minute_line_names_the_step_now` (several in flight).
 - **perf/fix:** #776, measured on forge1's first pass after its reinstall (14.17, 4,730 volumes, 142.2 GB from forge, 16:07Z). The two copies that ended went 8.1 and 6.0 MB/s: write 5.8 s and 4.3 s, read 0.5 s and 0.4 s, readback 1.5 s and 3.5 s. Over the same 15 min, forge1's NVMe/TCP writes averaged 241.7 ms. Then the pass said nothing more.
   - A copy writes up to 4 of its 8 MiB ranges at once (`WRITE_AHEAD`), not one at a time. `write` counts the time spent waiting on them; every write in flight ends before a failed copy is deleted.
   - The pass's minute line comes from a timer of its own, not only as a volume ends. It names the volume now, its step and how long it has been in it. The Replication's status carries `step` and `stepSince`, and each copy step is announced through the new `Hooks::step`.
