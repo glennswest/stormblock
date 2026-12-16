@@ -105,6 +105,8 @@ The line "Or via BMC if the board supports IPMI firmware update" (line 188, Phas
 
 **Landed:** `?limit=N` on the REST list. `count` is every match, only N described. Test: `integration_placement::a_limited_listing_counts_every_volume_and_gives_n`.
 
+**Check.** check.sh ALL PASS at e956a0ee (1826 tests). Short suite queued at e956a0ee: dbfc0d423c (C2NR0Q2), a96df361ef (pvetest1), 060e958de4 (pvetest3). Commented on #776 and stormcos#1711. Parked until forge1 boots on its own data half (probe: health's `local_disk.state` not `failed` and `slabs.diskless` false), then steps 1-3 and the close.
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**
