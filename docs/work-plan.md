@@ -139,6 +139,13 @@ forge1 over 15 min: NVMe/TCP write 241.7 ms mean (244), flush 74.6 ms, read 14.1
 
 **Left:** the "after" numbers and the ETA from the next pass on a build with this change (forge1's upgrade is the master's), and where the 16:07 pass stopped, from the new line.
 
+**2026-12-16, batch end:**
+- **#776 closed.**
+  - Verified: check.sh ALL PASS at 62cf8f8f (1835 tests); the short suite passed on pvetest1 (f59b3d4112); image `6dd2bd3135d2`.
+  - Not yet measured: forge1's rate on a release carrying 62cf8f8f.
+- **#599 closed.** The code was verified at f642ba4b and 62cf8f8f. A join on pvetest1 was not seen: no hardware item is queued.
+- **#751:** proposed after stormupdate#91 (3f7c7cbfc17a).
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**
