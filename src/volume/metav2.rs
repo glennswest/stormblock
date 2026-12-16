@@ -473,6 +473,32 @@ pub struct Usage {
 }
 
 /// A v2 metadata store over one region. See the module documentation.
+/// Who named a tree page, for the refusal's evidence (#809).
+#[derive(Debug, Clone, Copy)]
+enum Namer {
+    Superblock,
+    Page { page: u64, level: u8 },
+}
+
+impl std::fmt::Display for Namer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Namer::Superblock => write!(f, "the superblock (the root)"),
+            Namer::Page { page, level } => write!(f, "page {page} (level {level})"),
+        }
+    }
+}
+
+/// The superblock slot a generation is written to: `A` (the region's first
+/// page) for an even one, `B` for an odd one.
+fn slot_of(gen: u64) -> char {
+    if gen % 2 == 0 {
+        'A'
+    } else {
+        'B'
+    }
+}
+
 pub struct MetaV2 {
     dev: Arc<dyn BlockDevice>,
     base: u64,
@@ -555,6 +581,7 @@ impl MetaV2 {
     pub async fn open(dev: Arc<dyn BlockDevice>, base: u64, size: u64) -> io::Result<Option<MetaV2>> {
         let layout = Layout::for_size(size)?;
         let mut best: Option<Superblock> = None;
+        let mut other: Option<Superblock> = None;
         let mut b = vec![0u8; PAGE as usize];
         for i in 0..2 {
             if dev.read(base + i * PAGE, &mut b).await.is_err() {
@@ -568,14 +595,36 @@ impl MetaV2 {
                     )));
                 }
                 if best.is_none_or(|x| sb.gen > x.gen) {
+                    other = best.take();
                     best = Some(sb);
+                } else {
+                    other = Some(sb);
                 }
             }
         }
         let Some(sb) = best else { return Ok(None) };
-        let mut s = MetaV2::at(dev, base, layout, sb);
+        let mut s = MetaV2::at(dev.clone(), base, layout, sb);
         if s.root != EMPTY {
-            s.mark_reachable().await?;
+            if let Err(e) = s.mark_reachable().await {
+                // The older superblock's tree, said beside the refusal (#809):
+                // whether the records an engine wrote before still read. The
+                // store is refused either way: the older tree lacks what was
+                // written since, and its pages may be reused by the newer one.
+                let older = match other {
+                    None => "no other superblock checks".to_string(),
+                    Some(o) if o.root == EMPTY => format!("superblock {} generation {} names an empty tree", slot_of(o.gen), o.gen),
+                    Some(o) => match MetaV2::at(dev, base, layout, o).mark_reachable().await {
+                        Ok(()) => format!("superblock {} generation {} (older): its tree reads", slot_of(o.gen), o.gen),
+                        Err(e2) => format!(
+                            "superblock {} generation {} (older) is refused too: {}",
+                            slot_of(o.gen),
+                            o.gen,
+                            e2.to_string().split_once(": ").map_or(e2.to_string(), |(_, w)| w.to_string())
+                        ),
+                    },
+                };
+                return Err(err(format!("{e}; {older}")));
+            }
         }
         s.replay().await?;
         Ok(Some(s))
@@ -746,32 +795,98 @@ impl MetaV2 {
     /// Mark every page the tree names; leaves are named by their parents, so
     /// only internal pages are read.
     async fn mark_reachable(&mut self) -> io::Result<()> {
-        let mut stack = vec![self.root];
         let root_node = self.node(self.root).await?;
         if matches!(*root_node, Node::Leaf(_)) {
             self.set_used(self.root, true);
             return Ok(());
         }
-        while let Some(p) = stack.pop() {
+        // A page named twice is said with both parents, one past the region
+        // with its parent (#809), so the fault can be told from a format the
+        // reader does not know. Who named it is found once, on the refusal.
+        let mut stack = vec![(self.root, Namer::Superblock)];
+        while let Some((p, by)) = stack.pop() {
             if p >= self.layout.page_count || self.is_used(p) {
-                return Err(err(format!("metadata page {p} is named twice or past the region")));
+                return Err(self.unreadable(p, by).await);
             }
             self.set_used(p, true);
             let n = self.node(p).await?;
             if let Node::Internal { level, children } = &*n {
                 for (_, c) in children {
+                    let by = Namer::Page { page: p, level: *level };
                     if *level == 1 {
                         if *c >= self.layout.page_count || self.is_used(*c) {
-                            return Err(err(format!("metadata page {c} is named twice or past the region")));
+                            return Err(self.unreadable(*c, by).await);
                         }
                         self.set_used(*c, true);
                     } else {
-                        stack.push(*c);
+                        stack.push((*c, by));
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Every name `p` has in the tree (#809): each internal page that lists
+    /// it, once for each time it does (a page listing it twice is there
+    /// twice), the superblock when it is the root. At most 8. Only internal
+    /// pages are read; one that does not read is passed over.
+    async fn namers(&mut self, p: u64) -> Vec<Namer> {
+        let mut out = Vec::new();
+        if p == self.root {
+            out.push(Namer::Superblock);
+        }
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut stack = vec![self.root];
+        while let Some(q) = stack.pop() {
+            if q >= self.layout.page_count || !seen.insert(q) || out.len() >= 8 {
+                continue;
+            }
+            let Ok(n) = self.node(q).await else { continue };
+            if let Node::Internal { level, children } = &*n {
+                for (_, c) in children {
+                    if *c == p && out.len() < 8 {
+                        out.push(Namer::Page { page: q, level: *level });
+                    }
+                }
+                if *level > 1 {
+                    stack.extend(children.iter().map(|(_, c)| *c));
+                }
+            }
+        }
+        out
+    }
+
+    /// The refusal of a tree whose page `p` is named twice or past the
+    /// region, with the evidence (#809): who named it, where it is on the
+    /// device, the region's bound and the superblock read. The words before
+    /// the colon are the ones /init and the install match (#756, #775).
+    async fn unreadable(&mut self, p: u64, again: Namer) -> io::Error {
+        let n = self.layout.page_count;
+        let first_page = self.base + self.layout.page_off;
+        let at = |q: u64| {
+            let b = first_page + q * PAGE;
+            format!("byte {b} of the device (4 KiB block {})", b / PAGE)
+        };
+        let what = if p >= n {
+            format!("page {p} is past the region's {n} pages (they end at {}), named by {again}", at(n))
+        } else {
+            let names = self.namers(p).await;
+            if names.len() >= 2 {
+                let list: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                format!("page {p} at {} is named by {}", at(p), list.join(", "))
+            } else {
+                format!("page {p} at {} is named again by {again}", at(p))
+            }
+        };
+        err(format!(
+            "metadata page {p} is named twice or past the region: {what}; superblock {} generation {}, root page {}, \
+             the region's pages from {} ({n} pages)",
+            slot_of(self.sb_gen),
+            self.sb_gen,
+            self.root,
+            at(0)
+        ))
     }
 
     /// Every page of a subtree, for a drop that does not read its leaves.
@@ -2607,6 +2722,56 @@ mod tests {
         let mut s = MetaV2::open(dev, 0, size).await.unwrap().unwrap();
         assert_eq!(s.check().await.unwrap(), want.len());
         assert!(s.usage().pages_used > 1);
+    }
+
+    /// #809 (forge1): a refused tree is said with its evidence: the page,
+    /// both of its names, where it is on the device, the superblock read, and
+    /// whether the older superblock's tree still reads. The words /init and
+    /// the install match come first, unchanged.
+    #[tokio::test]
+    async fn a_refused_tree_says_who_named_the_page_and_where_it_is() {
+        let size = 4 << 20;
+        let dev = mem(size).await;
+        let mut s = MetaV2::format(dev.clone(), 0, size).await.unwrap();
+        for r in 0..4u64 {
+            s.append((0..300u64).map(|i| Op::Put(k(1, r * 300 + i), vec![r as u8; 40])).collect()).await.unwrap();
+            s.checkpoint().await.unwrap();
+        }
+        let good_gen = s.sb_gen;
+        let page_off = s.layout.page_off;
+        let n = s.layout.page_count;
+        drop(s);
+        let twice = name_a_page_twice(dev.clone(), 0, size).await.unwrap();
+        let e = MetaV2::open(dev.clone(), 0, size).await.err().expect("refused").to_string();
+        assert!(e.starts_with(&format!("metadata page {twice} is named twice or past the region: ")), "{e}");
+        let at = page_off + twice * PAGE;
+        assert!(e.contains(&format!("page {twice} at byte {at} of the device (4 KiB block {})", at / PAGE)), "{e}");
+        // The damage's new root, the region's last page, names it twice.
+        let by = format!("page {} (level ", n - 1);
+        assert_eq!(e.matches(&by).count(), 2, "both names: {e}");
+        let bad_gen = good_gen + 1;
+        assert!(e.contains(&format!("superblock {} generation {bad_gen}, root page {}", slot_of(bad_gen), n - 1)), "{e}");
+        assert!(e.contains(&format!("({n} pages)")), "the region's bound: {e}");
+        assert!(
+            e.contains(&format!("; superblock {} generation {good_gen} (older): its tree reads", slot_of(good_gen))),
+            "the older superblock's verdict: {e}"
+        );
+
+        // A page past the region: its parent and the bound.
+        let mut s = MetaV2::format(dev.clone(), 0, size).await.unwrap();
+        s.append(vec![Op::Put(k(2, 1), vec![1; 10])]).await.unwrap();
+        s.checkpoint().await.unwrap();
+        let (gen, nonce, log_start, log_seq) = (s.sb_gen, s.nonce, s.log_start, s.next_seq);
+        let past = n + 5;
+        let root = n - 1;
+        let node = Node::Internal { level: 1, children: vec![(None, past)] };
+        dev.write(page_off + root * PAGE, &node.encode()).await.unwrap();
+        let sb = Superblock { gen: gen + 1, root, log_start, log_seq, layout: s.layout, nonce };
+        dev.write((sb.gen % 2) * PAGE, &sb.to_bytes()).await.unwrap();
+        dev.flush().await.unwrap();
+        let e = MetaV2::open(dev.clone(), 0, size).await.err().expect("refused").to_string();
+        assert!(e.starts_with(&format!("metadata page {past} is named twice or past the region: page {past} is past the region's {n} pages")), "{e}");
+        assert!(e.contains(&format!("named by page {root} (level 1)")), "{e}");
     }
 
     #[tokio::test]
