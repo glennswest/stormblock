@@ -149,6 +149,38 @@ async fn the_listing_has_a_generation_to_ask_changed_of() {
     server.abort();
 }
 
+/// `?limit=N` gives at most N items and still counts every match (#776):
+/// stormpump's probe (`?limit=1`) and a panel that wants only how many
+/// (`?limit=0`) no longer carry thousands of volumes (forge1: 4392).
+#[tokio::test]
+async fn a_limited_listing_counts_every_volume_and_gives_n() {
+    let dir = TempDir::new().unwrap();
+    let mut vm = VolumeManager::new(SLOT);
+    vm.add_slab(file_slab(&dir, "a").await).await;
+    let (state, base, server) = serve(&dir, vm).await;
+    for n in ["v1", "v2", "v3"] {
+        state.volume_manager.lock().await.create_volume_any(n, 1 << 20).await.unwrap();
+    }
+    let c = reqwest::Client::new();
+    let get = |q: &'static str| {
+        let (c, base) = (c.clone(), base.clone());
+        async move { c.get(format!("{base}/api/v1/volumes{q}")).send().await.unwrap().json::<serde_json::Value>().await.unwrap() }
+    };
+    let all = get("").await;
+    assert_eq!((all["items"].as_array().unwrap().len(), all["count"].as_u64()), (3, Some(3)));
+    let one = get("?limit=1").await;
+    assert_eq!((one["items"].as_array().unwrap().len(), one["count"].as_u64()), (1, Some(3)));
+    assert_eq!(one["generation"], all["generation"], "the same listing, cut short");
+    let none = get("?limit=0").await;
+    assert_eq!((none["items"].as_array().unwrap().len(), none["count"].as_u64()), (0, Some(3)));
+    let more = get("?limit=10").await;
+    assert_eq!((more["items"].as_array().unwrap().len(), more["count"].as_u64()), (3, Some(3)));
+    // The filters count before the limit: nothing is in use.
+    let used = get("?in_use=true&limit=1").await;
+    assert_eq!((used["items"].as_array().unwrap().len(), used["count"].as_u64()), (0, Some(0)));
+    server.abort();
+}
+
 /// Two slabs in two partitions of one drive are one failure domain, so a
 /// mirror is refused rather than put both copies on one spindle (#136).
 #[tokio::test]

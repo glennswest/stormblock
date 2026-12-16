@@ -4,6 +4,10 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-16
+- **perf:** #776: `GET /api/v1/volumes?limit=N` gives at most N items, and `count` is still every volume the filters match. Only the items given are described. stormpump's health probe already sent `?limit=1` and got the whole list: 4392 volumes on forge1, every probe. `?limit=0` answers how many. Test: `integration_placement::a_limited_listing_counts_every_volume_and_gives_n`.
+  - The pollers named (API lines' `agent`, pvetest1 14.17, 30 min, 9,681 lists): 6,228 `?in_use=true` from the node's own address, 18 every 5 s, each on a new connection with no User-Agent. That is stormd's `GET /api/v1/volumes` (stormd#75), which asks the engine on every call, polled per service. Also stormpanel/0.1.5, the whole list every 5 s only to count it; stormpump's probe, 120. The fixes are the callers': stormd#119, stormpanel#19.
+
 ### 2026-12-06
 - **fix:** #805 (pvetest1 14.16): a serving engine's code is never read from a volume it serves. pvetest1's engine had two workers in D state in `filemap_fault` on a page of its own binary. That binary is `/pallets/stormblock`, a ublk volume the engine serves (`mlockall` does not stop the kernel from reading a file page again). One worker was running an export delete that held the extent map, the slab registry and the volume manager, and the ublk read needed the extent map. 1669 reads stayed unanswered for 39+ minutes, and the API and apiserver were down.
   - The daemon, `adopt-ublk` and `boot-local` now copy their binary into a sealed memfd before any thread starts, and re-execute from it with the same pid and arguments. A binary already on tmpfs or ramfs is not copied. `STORMBLOCK_EXEC_FROM_FILE=1` opts out.

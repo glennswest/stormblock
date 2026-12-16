@@ -411,6 +411,12 @@ pub struct ListVolumesQuery {
     /// caller may list.
     #[serde(default)]
     pub namespace: Option<String>,
+    /// At most this many items (#776): `count` is still every volume the
+    /// filters match, so `?limit=0` is how many, and stormpump's probe
+    /// (`?limit=1`) no longer carries the whole list. Only the items given
+    /// are described. Absent: all of them, as before.
+    #[serde(default)]
+    pub limit: Option<usize>,
     /// The namespaces a Kubernetes bearer may list in, when it may not list
     /// cluster-wide (#408): set by the auth layer, never by the query.
     #[serde(skip)]
@@ -433,6 +439,8 @@ pub struct ListVolumesQuery {
 #[derive(Debug, Serialize)]
 struct VolumeList {
     items: Vec<VolumeResponse>,
+    /// Every volume the filters match: `items.len()` unless `?limit` cut
+    /// the items short (#776).
     count: usize,
     generation: u64,
 }
@@ -561,7 +569,9 @@ async fn list_from(
     }
     let vols = crate::volume::catalog::list_volumes(vm).await;
     crate::lockwatch::step("names");
-    let mut items: Vec<VolumeResponse> = Vec::with_capacity(vols.len());
+    let limit = q.limit.unwrap_or(usize::MAX);
+    let mut items: Vec<VolumeResponse> = Vec::with_capacity(vols.len().min(limit));
+    let mut matched = 0usize;
     for (id, name, vsize, allocated) in &vols {
         let usage = ctx.usage(vm, id);
         if !super::usage::matches(&usage, vm.owner(id).is_some(), q.kind.as_deref(), q.in_use, q.unowned) {
@@ -572,6 +582,10 @@ async fn list_from(
         }
         if q.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == vm.namespace(id))) {
             continue;
+        }
+        matched += 1;
+        if items.len() >= limit {
+            continue; // counted, not described (#776)
         }
         let d = describe(vm, id).await;
         items.push(VolumeResponse {
@@ -614,7 +628,7 @@ async fn list_from(
             }
         }
     }
-    let count = items.len();
+    let count = matched;
     (
         [(axum::http::header::ETAG, etag)],
         Json(VolumeList { items, count, generation }),

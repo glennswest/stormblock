@@ -96,6 +96,15 @@ The line "Or via BMC if the board supports IPMI firmware update" (line 188, Phas
 
 **Check.** check.sh ALL PASS at 530ccfb4 (1679 tests); test round queued (pvetest2, 36fdf717ed). Commented on #776 with the measurements and step 6's question (2026-12-03). Test round passed on pvetest2 (36fdf717ed, 5 passed, 0 failed). 278b3dfe adds the query's keys to the API line, check.sh ALL PASS (1679). The poller is not in the registry: its catalog lists volumes per request, 392 in 3 h; the bursts (~20 every 5 s on new connections) look like a per-PVC check, most likely the kubelet's volume driver, named by the first sample after a deploy. Owner, 2026-12-04: step 6's recommendation approved (no forge upgrade for the copy; forge1 gets this build, forge its own window). Parked until forge1's :9090 answers (stormcentral#2047): then its upgrade, steps 1-3 from the new lines, the poller named, and the close.
 
+**2026-12-16: forge1 answers again, but the copy cannot run.** forge1 booted at 14:14Z (14.17-flowsdn upgrade, stormcos#1711) on engine 5ed12daa (has 530ccfb4 and 278b3dfe). Its data half still does not read: `the records of slab 7d729055… do not read (metadata page 4 is named twice or past the region)`, #775's torn records. So it runs **diskless from the appliance**: install `failed`, no stormcert CA (the apiserver down), no Replication lines. The copy's target and its progress are on that data half. Steps 1-3 wait for **the data half restored** (#775's salvage, the master's on stormcos#1711), not just `:9090` answering. That was the wrong probe.
+
+**The pollers, named** (the API line's `agent`; pvetest1 14.17, 13:50-14:20Z, 9,681 lists in 30 min):
+- 6,228 `?in_use=true` from the node's own address, no User-Agent, 18 every 5 s on new connections. This is stormd's own `GET /api/v1/volumes` (stormd#75, `engine_in_use`), which rustkube-node's mirror pass reads per service. → stormd#119.
+- stormpanel/0.1.5: volumes, slabs and arrays every 5 s, the whole list only to count it (354). → stormpanel#19.
+- stormpump's probe, `?limit=1` (120): the engine ignored `limit` and sent every volume.
+
+**Landed:** `?limit=N` on the REST list. `count` is every match, only N described. Test: `integration_placement::a_limited_listing_counts_every_volume_and_gives_n`.
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**
