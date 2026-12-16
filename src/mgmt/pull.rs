@@ -418,7 +418,7 @@ async fn run(
         save(state);
     };
     let moved = |n: u64| update(state, id, |j| j.bytes_done += n);
-    let hooks = Hooks { planned: &planned, made: &made, moved: &moved };
+    let hooks = Hooks { planned: &planned, made: &made, moved: &moved, step: &|_| {} };
     let r = replication::copy_one(state, c, from, &v, parent, &mut pace, &hooks).await;
     match r {
         Ok(done) => {

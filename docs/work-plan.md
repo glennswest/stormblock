@@ -118,6 +118,22 @@ The line "Or via BMC if the board supports IPMI firmware update" (line 188, Phas
 
 **Check.** check.sh ALL PASS at e956a0ee (1826 tests). Short suite queued at e956a0ee: dbfc0d423c (C2NR0Q2), a96df361ef (pvetest1), 060e958de4 (pvetest3). Commented on #776 and stormcos#1711. Parked until forge1 boots on its own data half (probe: health's `local_disk.state` not `failed` and `slabs.diskless` false), then steps 1-3 and the close.
 
+**2026-12-16 16:07Z: forge1's first pass, measured** (14.17 after the owner's wipe, #809). 4,730 volumes and 142.2 GB selected from forge.
+
+| copy | MB | total | read | write | readback | seal |
+|---|---|---|---|---|---|---|
+| blob-00062eed | 61.0 | 7.9 s (8.1 MB/s) | 0.5 s | **5.8 s** | 1.5 s | — |
+| blob-00f8015e | 49.0 | 8.5 s (6.0 MB/s) | 0.4 s | **4.3 s** | 3.5 s | 0.2 s |
+
+forge1 over 15 min: NVMe/TCP write 241.7 ms mean (244), flush 74.6 ms, read 14.1 ms; `volumes.list` 424/min (stormd#119); the flow-over ran at 58.8 MB/s (io p90 82 ms). After the second copy the pass said nothing for 8+ minutes: no third attach and no minute line. The line was only said as a volume ended. Meanwhile sbregistry's raw import (req 8244) stalled 460 s+ on I/O, and test images were building on the registry.
+
+**Landed:**
+1. Up to 4 writes in flight per copy (write was 70% of the time).
+2. The minute line on a timer, naming the volume and step now; `status.step`/`stepSince`.
+3. One run per generation (an unchanged `put` started a second pass).
+
+**Left:** the "after" numbers and the ETA from the next pass on a build with this change (forge1's upgrade is the master's), and where the 16:07 pass stopped, from the new line.
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**

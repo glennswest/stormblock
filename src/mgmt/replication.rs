@@ -234,6 +234,13 @@ pub struct Status {
     /// What is being copied now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<String>,
+    /// The step `current` is in (#776): `check`, `legs`, `attach`,
+    /// `create`, `copy`, `flush`, `readback`, `seal`, `release`; and since
+    /// when (unix seconds). A pass that stops moving says where.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_since: Option<u64>,
     pub errors: Vec<ItemError>,
     /// What the spec asked that this engine does not do yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -949,6 +956,9 @@ pub struct Hooks<'a> {
     pub planned: &'a (dyn Fn(u64, u64, u64, u64) + Sync),
     pub made: &'a (dyn Fn(VolumeId) + Sync),
     pub moved: &'a (dyn Fn(u64) + Sync),
+    /// The step the copy enters (#776): what a pass's minute line and its
+    /// status name while one copy takes long.
+    pub step: &'a (dyn Fn(&'static str) + Sync),
 }
 
 /// What one copy did.
@@ -1034,8 +1044,12 @@ impl Times {
 
 /// Ranges read ahead of the one being written (#776). The copy read a range,
 /// wrote it, then read the next: each range paid the network's round trip
-/// and the write in turn. 4 × 8 MiB in memory at most.
+/// and the write in turn.
 const READ_AHEAD: usize = 4;
+
+/// Ranges written here at once by a copy (#776): with [`READ_AHEAD`],
+/// 8 × 8 MiB in memory at most.
+const WRITE_AHEAD: usize = 4;
 
 /// The copy's sha256 (`sb-seal-1`) read back here, beside the peer's (#656;
 /// owner, 2026-11-18: "each has a sha, we can verify by sha"). `verified`
@@ -1073,6 +1087,7 @@ pub async fn copy_one(
     let peer_id: uuid::Uuid = v.id.parse().map_err(|_| format!("{base} names volume {:?}, not a uuid", v.id))?;
     let mut times = Times::default();
     let t = std::time::Instant::now();
+    (hooks.step)("legs");
     let mine = legs(c, base, &v.id).await?;
     times.legs = t.elapsed().as_secs_f64();
     let (copy, zero) = plan(&mine, parent_here.as_ref().map(|p| &p.1));
@@ -1082,6 +1097,7 @@ pub async fn copy_one(
     // Connected before anything is made here: a peer that will not serve it
     // leaves nothing behind.
     let t = std::time::Instant::now();
+    (hooks.step)("attach");
     let (src, att) = if copy.is_empty() {
         (None, None)
     } else {
@@ -1094,6 +1110,7 @@ pub async fn copy_one(
     let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &mine, &copy, &zero, pace, hooks, &mut times).await;
     drop(src);
     let t = std::time::Instant::now();
+    (hooks.step)("release");
     if let Some(a) = att {
         crate::mgmt::peers::release(state, &a.peer, a.volume, &a.host_nqn, &a.holder).await;
     }
@@ -1117,6 +1134,7 @@ async fn copy_into(
 ) -> Result<(VolumeId, u64, Sha), String> {
     use futures::stream::StreamExt;
     let t = std::time::Instant::now();
+    (hooks.step)("create");
     // Made under the manager's lock, its record written with none held
     // (#776): forge1's lock was held 1-2 s a volume here, 53 s once.
     let id = {
@@ -1168,6 +1186,7 @@ async fn copy_into(
         None => return fail("the new volume is gone".into()).await,
     };
     let mut bytes = 0u64;
+    (hooks.step)("copy");
     let rs = ranges(copy, mine.extent_bytes, v.size, MAX_RANGE);
     if !rs.is_empty() && src.is_none() {
         return fail("nothing to read it from".into()).await;
@@ -1182,26 +1201,65 @@ async fn copy_into(
                 (a, b, buf, r)
             })
             .buffered(READ_AHEAD);
+        // Up to WRITE_AHEAD ranges written here at once (#776): forge1's
+        // copies spent 70% of their time writing one 8 MiB range at a time
+        // onto four HDDs (241 ms a write). `write` counts the time spent
+        // waiting on them, so read and write still add up to the wall time.
+        let mut writes = futures::stream::FuturesUnordered::new();
+        let mut failed: Option<String> = None;
         loop {
             let t = std::time::Instant::now();
             let Some((a, b, buf, r)) = reads.next().await else { break };
             times.read += t.elapsed().as_secs_f64();
             match r {
                 Ok(n) if n as u64 == b - a => {}
-                Ok(n) => return fail(format!("reading bytes {a}-{} over NVMe/TCP: {n} came", b - 1)).await,
-                Err(e) => return fail(format!("reading bytes {a}-{} over NVMe/TCP: {e}", b - 1)).await,
+                Ok(n) => {
+                    failed = Some(format!("reading bytes {a}-{} over NVMe/TCP: {n} came", b - 1));
+                    break;
+                }
+                Err(e) => {
+                    failed = Some(format!("reading bytes {a}-{} over NVMe/TCP: {e}", b - 1));
+                    break;
+                }
             }
+            let dev = dev.clone();
+            writes.push(async move {
+                let r = dev.write(a, &buf).await;
+                (a, buf.len() as u64, r)
+            });
             let t = std::time::Instant::now();
-            if let Err(e) = dev.write(a, &buf).await {
-                return fail(format!("writing {} bytes at {a}: {e}", buf.len())).await;
+            while writes.len() >= WRITE_AHEAD {
+                let Some((a, n, r)) = writes.next().await else { break };
+                if let Err(e) = r {
+                    failed.get_or_insert(format!("writing {n} bytes at {a}: {e}"));
+                }
+                bytes += n;
+                (hooks.moved)(n);
+                pace.took(n).await;
             }
             times.write += t.elapsed().as_secs_f64();
-            bytes += buf.len() as u64;
-            (hooks.moved)(buf.len() as u64);
-            pace.took(buf.len() as u64).await;
+            if failed.is_some() {
+                break;
+            }
+        }
+        // Every write in flight ends before anything else, a failure's
+        // delete included.
+        let t = std::time::Instant::now();
+        while let Some((a, n, r)) = writes.next().await {
+            if let Err(e) = r {
+                failed.get_or_insert(format!("writing {n} bytes at {a}: {e}"));
+            }
+            bytes += n;
+            (hooks.moved)(n);
+        }
+        times.write += t.elapsed().as_secs_f64();
+        drop(reads);
+        if let Some(e) = failed {
+            return fail(e).await;
         }
     }
     let t = std::time::Instant::now();
+    (hooks.step)("flush");
     for (a, b) in ranges(zero, mine.extent_bytes, v.size, MAX_RANGE) {
         if let Err(e) = dev.write_zeroes(a, b - a).await {
             return fail(format!("zeroing {} bytes at {a}: {e}", b - a)).await;
@@ -1219,6 +1277,7 @@ async fn copy_into(
     // the peer's volume. Wherever the extents landed, `sb-seal-1` hashes the
     // content, so the two compare.
     let t = std::time::Instant::now();
+    (hooks.step)("readback");
     let read = match crate::volume::digest::compute(&state.volume_manager, id).await {
         Ok(r) => r,
         Err(e) => return fail(format!("reading the copy back for its sha256: {e}")).await,
@@ -1240,6 +1299,7 @@ async fn copy_into(
         }
     }
     let t = std::time::Instant::now();
+    (hooks.step)("seal");
     // The golden's slots checked with no lock held (#418), as the API's
     // seal does: under the lock it was part of forge1's 1-2 s holds (#776).
     if v.sealed {
@@ -1270,6 +1330,72 @@ async fn copy_into(
     }
     times.seal = t.elapsed().as_secs_f64();
     Ok((id, bytes, sha))
+}
+
+/// How often a pass says where it stands (#776), seconds.
+const PROGRESS_EVERY: u64 = 60;
+
+/// Where a pass is (#776): the item and step now, and what the copies so
+/// far took.
+#[derive(Default)]
+struct Live {
+    item: String,
+    step: &'static str,
+    since: Option<std::time::Instant>,
+    sums: Times,
+    copied: u64,
+}
+
+impl Live {
+    fn enter(&mut self, step: &'static str) {
+        self.step = step;
+        self.since = Some(std::time::Instant::now());
+    }
+}
+
+/// A task stopped when its owner is dropped, however the owner ends.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A pass's minute line (#776): items done of all, volumes an hour, MB/s,
+/// the hours left, the item now and how long it has been in its step, and
+/// which steps the copies' time went to.
+fn progress_line(state: &AppState, name: &str, started: std::time::Instant, done_bytes: u64, live: &Mutex<Live>) -> String {
+    let (done, failed, total) =
+        with(state, |m| m.get(name).map(|r| (r.status.items.done, r.status.items.failed, r.status.items.total)).unwrap_or_default());
+    let el = started.elapsed().as_secs_f64().max(0.001);
+    let l = live.lock().unwrap_or_else(|e| e.into_inner());
+    progress_words(name, done, failed, total, el, done_bytes, &l)
+}
+
+fn progress_words(name: &str, done: u64, failed: u64, total: u64, el: f64, done_bytes: u64, l: &Live) -> String {
+    let per_hour = (done + failed) as f64 / el * 3600.0;
+    let left = total.saturating_sub(done + failed);
+    let eta = if per_hour > 0.0 { format!("about {:.1} h left by volumes", left as f64 / per_hour) } else { "no volume finished yet".into() };
+    let now = match l.since {
+        Some(t) if !l.item.is_empty() => format!("; now {}: {} for {:.0}s", l.item, l.step, t.elapsed().as_secs_f64()),
+        _ => String::new(),
+    };
+    let mut by: Vec<(&str, f64)> = l.sums.steps().to_vec();
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let all = l.sums.total();
+    let went = if all > 0.0 {
+        format!("; their time: {}", by.iter().take(4).map(|(n, t)| format!("{n} {:.0}%", t / all * 100.0)).collect::<Vec<_>>().join(", "))
+    } else {
+        String::new()
+    };
+    format!(
+        "replication {name}: {} of {total} ({failed} failed) in {:.0} min: {per_hour:.0} volume(s)/h, {:.1} MB/s, {eta}; {} copied{went}{now} (#776)",
+        done + failed,
+        el / 60.0,
+        done_bytes as f64 / el / 1e6,
+        l.copied,
+    )
 }
 
 /// One pass over the peer.
@@ -1334,14 +1460,35 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     });
     let started = std::time::Instant::now();
     let mut pace = Pace { start: started, bytes: 0, limit: spec.bandwidth_mi_bps };
-    let done_bytes = std::sync::atomic::AtomicU64::new(0);
+    let done_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Where the pass is, said a minute by a timer of its own (#776): forge1's
+    // pass of 2026-12-16 went silent after its second volume, because the
+    // line was said only as a volume ended.
+    let live = Arc::new(Mutex::new(Live::default()));
+    let _ticker = {
+        let (state, name, live, done) = (state.clone(), name.to_string(), live.clone(), done_bytes.clone());
+        AbortOnDrop(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(PROGRESS_EVERY));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if !current(&state, &name, generation) {
+                    return;
+                }
+                tracing::info!("{}", progress_line(&state, &name, started, done.load(std::sync::atomic::Ordering::Relaxed), &live));
+            }
+        }))
+    };
+    let step = |st: &'static str| {
+        live.lock().unwrap_or_else(|e| e.into_inner()).enter(st);
+        set_status(state, name, generation, |s, _| {
+            s.step = Some(st.to_string());
+            s.step_since = Some(now());
+        });
+    };
     // Each peer volume's extents, kept for its clones.
     let mut extents: HashMap<String, Extents> = HashMap::new();
     let mut index = local_index(state).await;
-    // Every copy's step times, summed for the pass (#776).
-    let mut sums = Times::default();
-    let mut copied_n = 0u64;
-    let mut last_said = std::time::Instant::now();
     for v in &chosen {
         if !current(state, name, generation) {
             return Ok(());
@@ -1362,6 +1509,8 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
         let mut outcome: Result<(), String> = Ok(());
         if !here_ok {
             set_status(state, name, generation, |s, _| s.current = Some(reference.clone()));
+            live.lock().unwrap_or_else(|e| e.into_inner()).item = reference.clone();
+            step("check");
             let found = index.get(&(v.namespace.clone(), v.name.clone())).copied();
             let differs = match found {
                 Some((id, true, size)) if size == v.size => sha_differs(state, id, v).await,
@@ -1408,7 +1557,7 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                         metrics::counter!("storm_replication_bytes_total", "replication" => name.to_string()).increment(n);
                     };
                     let (planned, made) = (|_: u64, _: u64, _: u64, _: u64| {}, |_: VolumeId| {});
-                    let hooks = Hooks { planned: &planned, made: &made, moved: &moved };
+                    let hooks = Hooks { planned: &planned, made: &made, moved: &moved, step: &step };
                     let copied = if v.sealed {
                         copy_one(state, &c, &base, v, parent_here, &mut pace, &hooks).await
                     } else {
@@ -1427,8 +1576,11 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                             for (step, t) in times.steps() {
                                 metrics::histogram!("storm_replication_step_seconds", "replication" => name.to_string(), "step" => step).record(t);
                             }
-                            sums.add(&times);
-                            copied_n += 1;
+                            {
+                                let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+                                l.sums.add(&times);
+                                l.copied += 1;
+                            }
                             extents.insert(v.id.clone(), mine);
                             index.insert((v.namespace.clone(), v.name.clone()), (id, v.sealed, v.size));
                             set_status(state, name, generation, |_, m| {
@@ -1461,33 +1613,18 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
             tracing::warn!("replication {name}: {reference}: {e} (#656)");
             crate::mgmt::kube_publish::emit_replication_event(state, name, "Warning", "ItemFailed", &format!("{reference}: {e}"));
         }
-        // Where the pass stands, a line a minute (#776): volumes an hour,
-        // MB/s, when it ends, and which step the time goes to.
-        if last_said.elapsed() >= std::time::Duration::from_secs(60) {
-            last_said = std::time::Instant::now();
-            let (done, failed, total) = with(state, |m| {
-                m.get(name).map(|r| (r.status.items.done, r.status.items.failed, r.status.items.total)).unwrap_or_default()
-            });
-            let per_hour = (done + failed) as f64 / el * 3600.0;
-            let left = total.saturating_sub(done + failed);
-            let eta_h = if per_hour > 0.0 { left as f64 / per_hour } else { f64::INFINITY };
-            let mut by: Vec<(&str, f64)> = sums.steps().to_vec();
-            by.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let all = sums.total().max(0.001);
-            tracing::info!(
-                "replication {name}: {} of {total} ({failed} failed) in {:.0} min: {per_hour:.0} volume(s)/h, {:.1} MB/s, about {eta_h:.1} h left by volumes; {copied_n} copied, their time: {} (#776)",
-                done + failed,
-                el / 60.0,
-                db as f64 / el / 1e6,
-                by.iter().take(4).map(|(n, t)| format!("{n} {:.0}%", t / all * 100.0)).collect::<Vec<_>>().join(", ")
-            );
-        }
         // Kept as it goes: a restart does not copy again what arrived.
         save(state);
     }
     let t = now();
+    let (sums, copied_n) = {
+        let l = live.lock().unwrap_or_else(|e| e.into_inner());
+        (l.sums.clone(), l.copied)
+    };
     set_status(state, name, generation, |s, _| {
         s.current = None;
+        s.step = None;
+        s.step_since = None;
         let ok = s.items.failed == 0;
         s.phase = if ok { "Synced" } else { "Failed" }.into();
         if ok {
@@ -1527,7 +1664,15 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
 /// Run a replication of `generation` until it is done (once) or replaced or
 /// deleted (mirror).
 pub fn start(state: Arc<AppState>, name: String, generation: u64) {
+    // One run of a generation at a time (#776): `put` with an unchanged spec
+    // keeps the generation and starts it again, which ran a second pass over
+    // the same list beside the first.
+    let Some(running) = Running::claim(&name, generation) else {
+        tracing::info!("replication {name}: generation {generation} runs already; not started twice (#776)");
+        return;
+    };
     tokio::spawn(async move {
+        let _running = running;
         loop {
             let Some(spec) = with(&state, |m| m.get(&name).filter(|r| r.generation == generation).map(|r| r.spec.clone())) else { return };
             if let Err(e) = pass(&state, &name, generation, &spec).await {
@@ -1561,6 +1706,28 @@ pub fn start(state: Arc<AppState>, name: String, generation: u64) {
             }
         }
     });
+}
+
+/// The runs going now, by name and generation (#776).
+static RUNNING: Mutex<Option<HashSet<(String, u64)>>> = Mutex::new(None);
+
+/// A claim on one run of a generation, let go when the run ends.
+struct Running(String, u64);
+
+impl Running {
+    fn claim(name: &str, generation: u64) -> Option<Running> {
+        let mut g = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(HashSet::new).insert((name.to_string(), generation)).then(|| Running(name.to_string(), generation))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut g = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = g.as_mut() {
+            s.remove(&(std::mem::take(&mut self.0), self.1));
+        }
+    }
 }
 
 /// At the engine's start: every replication not finished is run again
@@ -1742,6 +1909,36 @@ mod tests {
 #[cfg(test)]
 mod times_tests {
     use super::Times;
+
+    /// #776 (forge1, 2026-12-16): the minute line names the item and the
+    /// step it has been in, before any copy ended, so a pass that stops
+    /// moving says where; once copies ended, where their time went.
+    #[test]
+    fn the_minute_line_names_the_step_now() {
+        let mut l = super::Live { item: "stormcos/blob-3".into(), ..Default::default() };
+        l.enter("copy");
+        let w = super::progress_words("forge", 2, 0, 4730, 600.0, 110_000_000, &l);
+        assert!(w.starts_with("replication forge: 2 of 4730 (0 failed) in 10 min: 12 volume(s)/h, 0.2 MB/s"), "{w}");
+        assert!(w.contains("now stormcos/blob-3: copy for 0s"), "{w}");
+        let w = super::progress_words("forge", 0, 0, 4730, 60.0, 0, &l);
+        assert!(w.contains("no volume finished yet") && w.contains("now stormcos/blob-3: copy"), "{w}");
+        l.sums.add(&Times { write: 6.0, read: 1.0, readback: 3.0, ..Default::default() });
+        l.copied = 1;
+        let w = super::progress_words("forge", 1, 0, 4730, 60.0, 61_000_000, &l);
+        assert!(w.contains("1 copied; their time: write 60%, readback 30%, read 10%"), "{w}");
+    }
+
+    /// #776: a generation runs once at a time; a second start of it is
+    /// refused until the first run ends; another generation is its own.
+    #[test]
+    fn a_generation_is_not_run_twice_at_once() {
+        let a = super::Running::claim("rt-twice", 1).expect("the first run");
+        assert!(super::Running::claim("rt-twice", 1).is_none(), "the same generation again");
+        let b = super::Running::claim("rt-twice", 2).expect("a new generation");
+        drop(a);
+        assert!(super::Running::claim("rt-twice", 1).is_some(), "once the first run ended");
+        drop(b);
+    }
 
     /// #776: a copy's steps add up, the line names the ones that took time,
     /// and a pass's sums add each copy's.

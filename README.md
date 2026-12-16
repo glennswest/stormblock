@@ -1338,8 +1338,9 @@ How a pull runs:
    #328's attach: its per-host subsystem, with the DH-HMAC-CHAP secret it
    hands out.
 3. The engine's own initiator reads only the extents that need to move. It
-   keeps up to 4 ranges of up to 8 MiB in flight ahead of the one being
-   written, and writes them in order (#776).
+   keeps up to 4 ranges of up to 8 MiB in flight ahead of the ones being
+   written, and writes up to 4 of them here at once (#776: forge1's copies
+   spent 70% of their time writing one range at a time onto four HDDs).
 4. The peer's namespace is let go of when the copy ends, however it ends.
 
 The volume is made under the volume manager's lock, and its record is
@@ -1367,15 +1368,22 @@ The job says what moved: `virtual_bytes`, `peer_allocated_bytes`,
 - `create`: the volume made here and recorded;
 - `attach`: connected over NVMe/TCP, an export on the peer;
 - `read`: waiting on the peer's next range;
-- `write`: writing it here;
+- `write`: waiting on the writes here;
 - `flush`: the zeroes, the flush and the namespace;
 - `readback`: the copy read back for its sha256;
 - `seal`;
 - `release`: the peer's export let go.
 
-A Replication logs a line for each volume with these steps and its MB/s. Each
-minute it logs where its pass stands: volumes an hour, MB/s, the hours left,
-and which steps the time goes to. At its end it logs the pass's sums.
+A Replication logs a line for each volume with these steps and its MB/s. A
+timer of the pass's own logs, each minute, where the pass stands: volumes an
+hour, MB/s, the hours left, which steps the copies' time went to, and the
+volume being copied now with the step it is in and for how long. The line
+comes even while one copy takes long, so a pass that stops moving says where.
+Before, it came only as a volume ended: forge1's pass of 2026-12-16 went
+silent after its second volume. The object's status carries the same:
+`current`, `step` and `stepSince`. At its end the pass logs its sums. A
+generation runs once at a time: a `put` with an unchanged spec no longer
+starts a second pass beside the first.
 `/metrics` has `storm_replication_step_seconds{replication, step}`.
 It also posts Events on its object (#660), in `default` as for any
 cluster-scoped object: `Started` when a pass starts, `ItemFailed` for each

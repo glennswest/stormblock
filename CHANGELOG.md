@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-16
+- **perf/fix:** #776, measured on forge1's first pass after its reinstall (14.17, 4,730 volumes, 142.2 GB from forge, 16:07Z). The two copies that ended went 8.1 and 6.0 MB/s: write 5.8 s and 4.3 s, read 0.5 s and 0.4 s, readback 1.5 s and 3.5 s. Over the same 15 min, forge1's NVMe/TCP writes averaged 241.7 ms. Then the pass said nothing more.
+  - A copy writes up to 4 of its 8 MiB ranges at once (`WRITE_AHEAD`), not one at a time. `write` counts the time spent waiting on them; every write in flight ends before a failed copy is deleted.
+  - The pass's minute line comes from a timer of its own, not only as a volume ends. It names the volume now, its step and how long it has been in it. The Replication's status carries `step` and `stepSince`, and each copy step is announced through the new `Hooks::step`.
+  - A generation runs once at a time. `put` with an unchanged spec started a second pass of the same generation beside the first.
+  - Tests: `replication::times_tests::{the_minute_line_names_the_step_now, a_generation_is_not_run_twice_at_once}`, and `integration_pull` with the writes in flight.
 - **fix:** #809 (forge1 14.13 → 14.17): a metadata tree an engine refuses is said with its evidence. The words before the colon are unchanged (`metadata page N is named twice or past the region`). After them come:
   - every internal page that names the page (with its level), or the superblock for the root;
   - where the page is (`byte B of the device (4 KiB block N)`);
