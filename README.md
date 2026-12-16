@@ -1383,7 +1383,10 @@ Before, it came only as a volume ended: forge1's pass of 2026-12-16 went
 silent after its second volume. The object's status carries the same:
 `current`, `step` and `stepSince`. At its end the pass logs its sums. A
 generation runs once at a time: a `put` with an unchanged spec no longer
-starts a second pass beside the first.
+starts a second pass beside the first. The record of what arrived
+(`replications.json`) is written by a thread of its own, never in the pass's
+path: on a node it is on a volume this engine serves, and a write waiting on
+that volume's I/O held the pass. A write past 30 s is said.
 `/metrics` has `storm_replication_step_seconds{replication, step}`.
 It also posts Events on its object (#660), in `default` as for any
 cluster-scoped object: `Started` when a pass starts, `ItemFailed` for each

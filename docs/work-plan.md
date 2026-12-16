@@ -131,6 +131,7 @@ forge1 over 15 min: NVMe/TCP write 241.7 ms mean (244), flush 74.6 ms, read 14.1
 1. Up to 4 writes in flight per copy (write was 70% of the time).
 2. The minute line on a timer, naming the volume and step now; `status.step`/`stepSince`.
 3. One run per generation (an unchanged `put` started a second pass).
+4. The record written by a thread of its own. The pass's silence came right after a volume's line, where `save` wrote `replications.json` (a volume this engine serves) in the pass's path. The registry's raw import into an engine volume was stuck on I/O at the same time.
 
 **Left:** the "after" numbers and the ETA from the next pass on a build with this change (forge1's upgrade is the master's), and where the 16:07 pass stopped, from the new line.
 

@@ -477,7 +477,6 @@ fn now() -> u64 {
 
 /// Every replication by data dir (tests run several engines in a process).
 static STORE: Mutex<Option<HashMap<String, BTreeMap<String, Record>>>> = Mutex::new(None);
-static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 fn dir_key(state: &AppState) -> String {
     state.config.management.data_dir.clone().unwrap_or_default()
@@ -501,15 +500,105 @@ fn with<R>(state: &AppState, f: impl FnOnce(&mut BTreeMap<String, Record>) -> R)
 /// Write the records out (after a change).
 fn save(state: &AppState) {
     let Some(d) = state.config.management.data_dir.clone() else { return };
-    let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let body = with(state, |m| serde_json::to_vec_pretty(m).unwrap_or_default());
-    let p = std::path::Path::new(&d).join(FILE);
-    let tmp = p.with_extension("json.tmp");
-    // Off the runtime's worker (#776, #764): on a node this file is on a
-    // volume this engine serves, and it was written after every volume.
-    let wrote = crate::mgmt::kubeauth::off_worker(|| std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &p)));
-    if wrote.is_err() {
-        tracing::warn!("replication: {} not written", p.display());
+    record_writer::put(std::path::Path::new(&d).join(FILE), body);
+}
+
+/// The record's writes, on a thread of their own (#776). On a node the
+/// file is on a volume this engine serves; a write that waits on that
+/// volume's I/O held the pass with it (forge1, 2026-12-16: silent after its
+/// second copy, while a raw import into an engine volume waited on I/O for
+/// minutes). The pass hands over the newest record and goes on; only the
+/// newest of each file is written, and a write past 30 s is said.
+mod record_writer {
+    use std::path::PathBuf;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct Q {
+        /// The newest body of each file not yet written.
+        next: Vec<(PathBuf, Vec<u8>)>,
+        writing: Option<(PathBuf, Instant)>,
+        started: bool,
+        warned: Option<Instant>,
+    }
+
+    static Q: Mutex<Q> = Mutex::new(Q { next: Vec::new(), writing: None, started: false, warned: None });
+    static WAKE: Condvar = Condvar::new();
+    const SLOW: Duration = Duration::from_secs(30);
+
+    pub fn put(path: PathBuf, body: Vec<u8>) {
+        let mut q = Q.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((p, since)) = &q.writing {
+            let late = since.elapsed();
+            if late >= SLOW && q.warned.is_none_or(|w| w.elapsed() >= SLOW) {
+                tracing::warn!("replication: writing {} has taken {:.0}s: the pass goes on, the newest record is written after it (#776)", p.display(), late.as_secs_f64());
+                q.warned = Some(Instant::now());
+            }
+        }
+        match q.next.iter_mut().find(|(p, _)| *p == path) {
+            Some(e) => e.1 = body,
+            None => q.next.push((path, body)),
+        }
+        if !q.started {
+            q.started = true;
+            if let Err(e) = std::thread::Builder::new().name("replication-record".into()).spawn(run) {
+                q.started = false;
+                // No thread: written here, as before.
+                let next = std::mem::take(&mut q.next);
+                drop(q);
+                tracing::warn!("replication: no record writer thread ({e}); written in place");
+                for (p, b) in next {
+                    write(&p, &b);
+                }
+                return;
+            }
+        }
+        WAKE.notify_one();
+    }
+
+    fn run() {
+        loop {
+            let (p, b) = {
+                let mut q = Q.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if !q.next.is_empty() {
+                        let (k, b) = q.next.remove(0);
+                        q.writing = Some((k.clone(), Instant::now()));
+                        break (k, b);
+                    }
+                    q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let t = Instant::now();
+            write(&p, &b);
+            let took = t.elapsed();
+            if took >= SLOW {
+                tracing::warn!("replication: {} written after {:.0}s (#776)", p.display(), took.as_secs_f64());
+            }
+            Q.lock().unwrap_or_else(|e| e.into_inner()).writing = None;
+        }
+    }
+
+    fn write(p: &std::path::Path, body: &[u8]) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, p)).is_err() {
+            tracing::warn!("replication: {} not written", p.display());
+        }
+    }
+
+    /// Wait until every record handed over is written (tests).
+    #[cfg(test)]
+    pub fn settle() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let q = Q.lock().unwrap_or_else(|e| e.into_inner());
+            if q.next.is_empty() && q.writing.is_none() {
+                return;
+            }
+            drop(q);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -1909,6 +1998,20 @@ mod tests {
 #[cfg(test)]
 mod times_tests {
     use super::Times;
+
+    /// #776: the record is written off the caller's path, the newest body
+    /// of each file last, whatever was handed over before it.
+    #[test]
+    fn the_record_writer_writes_the_newest_body() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("replications.json");
+        for i in 0..50u32 {
+            super::record_writer::put(p.clone(), format!("{{\"n\": {i}}}").into_bytes());
+        }
+        super::record_writer::settle();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"n\": 49}");
+        assert!(!p.with_extension("json.tmp").exists());
+    }
 
     /// #776 (forge1, 2026-12-16): the minute line names the item and the
     /// step it has been in, before any copy ended, so a pass that stops
