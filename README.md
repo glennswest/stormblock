@@ -1419,6 +1419,13 @@ list those slots as shared. So either may be the donor: whichever arrived
 first is copied and the other shares from it. A copy that still reads
 extents a shared-only volume holds on the peer says how many. The seal's
 sha256 is read back and checked against the peer's.
+A volume of the peer's name already here, pulled by name or copied by an
+earlier pass, is held and counted done when it is sealed, of the peer's
+size (or rounded up to a whole extent) and of the peer's sha256 when the
+peer gives one. It is read as it is when the pass reaches it, not as at the
+pass's start. One a pull is copying now is left for the next pass. Anything
+else of that name is an error that says why, and is never overwritten
+(#813).
 `/metrics` has `storm_replication_step_seconds{replication, step}`.
 It also posts Events on its object (#660), in `default` as for any
 cluster-scoped object: `Started` when a pass starts, `ItemFailed` for each

@@ -1109,6 +1109,20 @@ pub(crate) async fn local_index(state: &AppState) -> HashMap<(String, String), (
     out
 }
 
+/// A volume here as it is now: (id, sealed, size) (#813).
+async fn here_now(state: &AppState, id: VolumeId) -> Option<(VolumeId, bool, u64)> {
+    let vm = state.volume_manager.lock().await;
+    let h = vm.get_volume_handle(&id)?;
+    Some((id, h.is_sealed(), h.capacity_bytes()))
+}
+
+/// A size here that is the peer's (#813): the same, or the peer's rounded
+/// up to a whole extent, as a volume made of that size is.
+pub fn same_size(here: u64, peer: u64) -> bool {
+    let x = crate::volume::DEFAULT_EXTENT_SIZE;
+    here == peer || (peer % x != 0 && here == peer.div_ceil(x) * x)
+}
+
 /// A bandwidth limit, MiB/s (0: none), kept over a run.
 pub struct Pace {
     start: std::time::Instant,
@@ -1797,12 +1811,18 @@ async fn pass_item(cx: &Cx<'_>, v: &PeerVol) {
         set_status(state, name, generation, |s, _| s.current = Some(reference.clone()));
         step("check");
         let found = cx.index.lock().unwrap_or_else(|e| e.into_inner()).get(&(v.namespace.clone(), v.name.clone())).copied();
+        // As it is now, not as the pass's index read it at its start (#813):
+        // a pull by name may have sealed it since.
+        let found = match found {
+            Some((id, _, _)) => here_now(state, id).await,
+            None => None,
+        };
         let differs = match found {
-            Some((id, true, size)) if size == v.size => sha_differs(state, id, v).await,
+            Some((id, true, size)) if same_size(size, v.size) => sha_differs(state, id, v).await,
             _ => None,
         };
         match found {
-            Some((id, true, size)) if size == v.size && differs.is_some() => {
+            Some((id, true, size)) if same_size(size, v.size) && differs.is_some() => {
                 let here = differs.unwrap_or_default();
                 outcome = Err(format!(
                     "a volume of this name is here ({}) with sha256 {here}, the peer's is {}: not the same, not overwritten",
@@ -1810,12 +1830,26 @@ async fn pass_item(cx: &Cx<'_>, v: &PeerVol) {
                     v.seal_sha256.as_deref().unwrap_or_default()
                 ));
             }
-            Some((id, true, size)) if size == v.size => {
+            Some((id, true, size)) if same_size(size, v.size) => {
+                // Held (#813): the same name, sealed, of its size, and its
+                // seal digest the peer's when the peer gives one.
+                tracing::info!("replication {name}: {reference}: here already as {} (sealed, same size{}): held (#813)", id.0, if v.seal_sha256.is_some() { ", same sha256" } else { "" });
+                cx.index.lock().unwrap_or_else(|e| e.into_inner()).insert((v.namespace.clone(), v.name.clone()), (id, true, size));
                 set_status(state, name, generation, |_, m| {
                     m.insert(v.id.clone(), id.0.to_string());
                 });
             }
-            Some((id, _, _)) => outcome = Err(format!("a different volume of this name is here ({}): not overwritten", id.0)),
+            // Being pulled here now (#813): the next pass holds it.
+            Some((id, false, _)) if crate::mgmt::pull::copying(state, id) => {
+                tracing::info!("replication {name}: {reference}: a pull is copying it here now ({}): held by the next pass (#813)", id.0);
+            }
+            Some((id, sealed, size)) => {
+                let why = match (sealed, same_size(size, v.size)) {
+                    (false, _) => "it is not sealed here".to_string(),
+                    (true, _) => format!("it is {} here and {} on the peer", size, v.size),
+                };
+                outcome = Err(format!("a different volume of this name is here ({}): {why}: not overwritten", id.0))
+            }
             None if !v.sealed && spec.writable.is_none() => {
                 outcome = Err("takes writes on the peer: copied only with `spec.writable: snapshot` (a snapshot taken on the peer, #660), or moved by the live mirror (#295)".into())
             }
@@ -2370,6 +2404,17 @@ mod times_tests {
         assert!(w.contains("now stormcos/blob-4: write") && !w.contains("in flight"), "{w}");
         l.leave("stormcos/blob-4");
         assert!(!super::progress_words("forge", 1, 0, 4730, 60.0, 0, &l).contains("now "));
+    }
+
+    /// #813: a size here is the peer's when equal, or the peer's rounded up
+    /// to a whole extent; anything else is not.
+    #[test]
+    fn a_size_rounded_up_to_an_extent_is_the_same() {
+        let x = crate::volume::DEFAULT_EXTENT_SIZE;
+        assert!(super::same_size(316 * x, 316 * x));
+        assert!(super::same_size(4 * x, 3 * x + 4096));
+        assert!(!super::same_size(4 * x, 3 * x));
+        assert!(!super::same_size(5 * x, 3 * x + 4096));
     }
 
     /// #776: a generation runs once at a time; a second start of it is

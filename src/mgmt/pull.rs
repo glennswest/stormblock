@@ -191,6 +191,12 @@ pub fn list(state: &AppState) -> Vec<Job> {
 // ------------------------------------------------------------------ the peer
 
 /// The peer's answer for one volume, as a listing item reads.
+/// Whether a pull is copying into `id` now (#813): a Replication pass that
+/// meets it by name holds it, never a failure.
+pub fn copying(state: &AppState, id: VolumeId) -> bool {
+    with(state, |m| m.values().any(|j| j.state == "copying" && j.volume == Some(id.0)))
+}
+
 pub fn peer_volume(v: &Value) -> Option<PeerVol> {
     replication::parse_listing(&serde_json::json!({ "items": [v] })).into_iter().next()
 }

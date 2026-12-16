@@ -278,3 +278,61 @@ async fn images_are_synced_through_the_node_registry() {
     rh.abort();
     hh.abort();
 }
+
+/// #813: a volume pulled here by name before the mirror reached it is held
+/// (done, never failed), the same pass after pass; a volume of that name
+/// that is not the peer's (here not sealed) is an error that says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_pulled_by_name_is_held_by_the_mirror() {
+    let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (peer, here) = (engine(&da, true).await, engine(&db, false).await);
+    let x = DEFAULT_EXTENT_SIZE;
+    let a = peer.volume_manager.lock().await.create_volume_any("fstemplate-a-root-raw", 3 * x).await.unwrap();
+    put(&peer, a, 0, 0x5A, 4096).await;
+    peer.volume_manager.lock().await.seal_volume(a, None).await.unwrap();
+    let b = peer.volume_manager.lock().await.create_volume_any("fstemplate-b-root-raw", 2 * x).await.unwrap();
+    put(&peer, b, 0, 0x5B, 4096).await;
+    peer.volume_manager.lock().await.seal_volume(b, None).await.unwrap();
+    // Here: `b`'s name on a volume of its own, never sealed.
+    here.volume_manager.lock().await.create_volume_any("fstemplate-b-root-raw", 2 * x).await.unwrap();
+
+    let (purl, ph) = serve(peer.clone()).await;
+    let (hurl, hh) = serve(here.clone()).await;
+    let c = reqwest::Client::new();
+    // The release-first pull: `a` by name.
+    let r = c.post(format!("{hurl}/api/v1/volumes/pull")).json(&serde_json::json!({ "from": purl, "volume": "fstemplate-a-root-raw" })).send().await.unwrap();
+    assert_eq!(r.status(), 202, "{}", r.text().await.unwrap());
+    let mut pulled = None;
+    for _ in 0..200 {
+        if let Some(id) = by_name(&here, "fstemplate-a-root-raw").await {
+            if here.volume_manager.lock().await.is_sealed(&id) {
+                pulled = Some(id);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let pulled = pulled.expect("pulled and sealed");
+
+    let made = c
+        .post(format!("{hurl}/apis/storage.storm.io/v1/replications"))
+        .json(&serde_json::json!({ "metadata": { "name": "forge" }, "spec": { "from": { "engine": purl }, "what": ["goldens"] } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201, "{}", made.text().await.unwrap());
+    let mut last = String::new();
+    for _ in 0..200 {
+        last = c.get(format!("{hurl}/apis/storage.storm.io/v1/replications/forge")).send().await.unwrap().text().await.unwrap();
+        if last.contains(r#""phase":"Synced""#) || last.contains(r#""phase":"Failed""#) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(last.contains(r#""items":{"total":2,"done":1,"failed":1}"#), "the pulled one held, the other refused: {last}");
+    assert!(last.contains("fstemplate-b-root-raw") && last.contains("it is not sealed here: not overwritten"), "{last}");
+    assert!(!last.contains("fstemplate-a-root-raw\",\"reason"), "the pulled one is no error: {last}");
+    assert_eq!(by_name(&here, "fstemplate-a-root-raw").await, Some(pulled), "held, not copied again");
+    ph.abort();
+    hh.abort();
+}

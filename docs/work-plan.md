@@ -162,6 +162,9 @@ The owner: "the composed, would you not put the parts first, then the top level 
 - No volume records a composition's members. forge (24.2.2) cannot be changed, and on the peer a member and its composition both list those slots as shared. So the receiver matches extents by peer slot (`/legs`) against the volumes it already copied from that peer, and shares the matches (`share_extents`/`share_some`). Only the rest is read; the seal sha is read back and checked.
 - `#810` is shipped (image da83b53a1987; short passed on pvetest1/pvetest3: 1fe8ed7137, be65842a4a).
 
+## #813: a by-name pull counted a failure by the mirror (2026-12-16, P1)
+forge1: 12 `fstemplate-img-*-root-raw` failed "a different volume of this name is here" in one 161-min pass. On forge they are sealed blanks of 316 MiB with no seal digest. The pass's index of local volumes was read at its start, while the release-first pull still had them unsealed, and never again. Now a name match is read again when reached; a pull's copy in flight is left to the next pass; a size rounded to an extent is the same; a mismatch says why.
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**

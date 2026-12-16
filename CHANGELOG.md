@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-16
+- **fix:** #813, a volume pulled here by name before the mirror reached it was counted a failure all the pass long (forge1: 12 `fstemplate-img-*-root-raw`, "a different volume of this name is here").
+  - The pass's index of local volumes is read at its start, while the release-first pull was still copying them, unsealed. A name match is now read again as it is now: sealed, of the peer's size (or rounded up to a whole extent) and of the peer's sha256 when it gives one, it is held and counted done.
+  - One a pull is copying now is left for the next pass, never a failure. A real mismatch says why: not sealed here, or both sizes; a different sha256 names both, as before.
+  - Tests: `integration_replication::a_volume_pulled_by_name_is_held_by_the_mirror`, `replication::times_tests::a_size_rounded_up_to_an_extent_is_the_same`.
 - **feat:** #812, a composed volume pulled as a composition, not a byte copy. forge1 re-copied 31 GB of pallets, system slabs and install media whose extents were its goldens'.
   - The copy's extents are matched by their slot on the peer to the extents of volumes already copied here (`replication::Donors`, `donors_from`); matches are shared (`GlobalExtentMap::share_extents`, `compose::share_some`) and only the rest is read.
   - A pass reads its earlier copies' extents once, at its first volume with shared extents, and adds each copy as it lands. `POST /api/v1/volumes/pull` takes the peer's goldens, media and blanks here by name.
