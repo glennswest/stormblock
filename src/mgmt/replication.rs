@@ -1797,6 +1797,7 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     // their clones); a clone waits for its parent's copy to end. A pass no
     // longer current starts nothing more and lets what runs end: a copy cut
     // off would leave its volume half made.
+    use futures::stream::StreamExt;
     let mut running = futures::stream::FuturesUnordered::new();
     let mut flying: HashSet<String> = HashSet::new();
     for v in &chosen {
