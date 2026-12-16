@@ -1392,7 +1392,10 @@ fails, naming its bytes, extents and the target, and the pass goes on.
 the digester's background read, which waits for the API to be still before
 each extent (up to 30 s) and takes a quarter of a rotating disk. On forge1
 that wait was 74–98% of a pass: 1,477 s for a 49 MB golden while the
-registry imported beside it (#776).
+registry imported beside it (#776). A fresh volume's write over whole
+slots takes up to 8 of them together and writes them at once, mapping them
+once all have landed; one slot at a time under the volume's lock, a copy
+wrote at queue depth 1 (~7 MB/s on forge1's HDDs).
 `/metrics` has `storm_replication_step_seconds{replication, step}`.
 It also posts Events on its object (#660), in `default` as for any
 cluster-scoped object: `Started` when a pass starts, `ItemFailed` for each

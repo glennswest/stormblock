@@ -253,6 +253,9 @@ impl From<VolumeError> for DriveError {
     }
 }
 
+/// Whole fresh slots one write takes and writes at once (#776).
+const FRESH_RUN: usize = 8;
+
 /// A thin-provisioned volume backed by slabs via the Global Extent Map.
 ///
 /// Virtual blocks are mapped to slab slots on demand. Implements `BlockDevice`
@@ -3456,6 +3459,17 @@ impl ThinVolumeHandle {
                 continue;
             }
 
+            // Whole slots this volume has not mapped yet, several in a row
+            // (#776): taken and written together, the slots' writes at once.
+            if policy.is_none() && off_in_slot == 0 && remaining_in_buf >= 2 * self.slot_size {
+                let k = (remaining_in_buf / self.slot_size).min(FRESH_RUN as u64);
+                if let Some(n) = self.write_fresh_run(vext_idx, k, &buf[buf_start..buf_start + (k * self.slot_size) as usize]).await? {
+                    bytes_written += n;
+                    pos += n;
+                    continue;
+                }
+            }
+
             // A mirrored extent is serialised per extent so a resync copying
             // it cannot miss a write; an unreplicated one keeps the lock-free
             // steady state.
@@ -3518,6 +3532,65 @@ impl ThinVolumeHandle {
         }
 
         Ok(bytes_written as usize)
+    }
+
+    /// `k` whole slots from extent `first`, none mapped yet, unreplicated:
+    /// allocated and written together under the volume's lock, their writes
+    /// at once, and mapped once all have landed (#776). One extent at a time
+    /// a fresh volume's writes went to the drives at queue depth 1: forge1's
+    /// replication wrote ~7 MB/s onto four HDDs, an 8 MiB range as eight
+    /// 1 MiB writes one after another, its writes in flight queued on this
+    /// lock. Answers `None`, having done nothing, when any of them is mapped:
+    /// the extent-at-a-time path takes the range.
+    ///
+    /// The same rules as [`allocate_and_write`](Self::allocate_and_write):
+    /// a slot is mapped only once its data is there, and a failed write gives
+    /// every slot of the run back, none mapped.
+    async fn write_fresh_run(&self, first: u64, k: u64, buf: &[u8]) -> DriveResult<Option<u64>> {
+        let unmapped = |gem: &GlobalExtentMap| (first..first + k).all(|v| gem.lookup(self.id, v).is_none());
+        if !unmapped(&*self.gem.read().await) {
+            return Ok(None);
+        }
+        let _vol = self.inner.lock().await;
+        if !unmapped(&*self.gem.read().await) {
+            return Ok(None);
+        }
+        let mut legs = Vec::with_capacity(k as usize);
+        {
+            let mut reg = self.registry.write().await;
+            for v in first..first + k {
+                match self.allocate_slot(&mut reg, v, 1).await {
+                    Ok((slab_id, slot_idx)) => legs.push(Leg::new(slab_id, slot_idx)),
+                    Err(e) => {
+                        drop(reg);
+                        self.give_back(&legs).await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let slot = self.slot_size as usize;
+        let results = futures_util::future::join_all(
+            legs.iter().enumerate().map(|(i, leg)| self.write_fresh(*leg, 0, &buf[i * slot..(i + 1) * slot])),
+        )
+        .await;
+        if let Some(e) = results.into_iter().find_map(Result::err) {
+            self.give_back(&legs).await;
+            return Err(e);
+        }
+        {
+            let mut gem = self.gem.write().await;
+            for (i, leg) in legs.iter().enumerate() {
+                gem.insert(self.id, first + i as u64, ExtentLocation::new(leg.slab_id, leg.slot_idx));
+            }
+        }
+        {
+            let mut reg = self.registry.write().await;
+            for leg in &legs {
+                reg.commit(leg.slab_id, leg.slot_idx);
+            }
+        }
+        Ok(Some(k * self.slot_size))
     }
 
     /// A short write, padded out to the blocks it lands in.
@@ -4278,6 +4351,38 @@ mod tests {
         handle.read(0, &mut buf).await.unwrap();
         assert!(buf.iter().all(|&b| b == 0xA7));
 
+        cleanup(&paths);
+    }
+
+    /// #776: a write over fresh slots takes them as runs of FRESH_RUN, each
+    /// slot with its own bytes in its place; a run with a slot already mapped
+    /// goes extent by extent and keeps what that slot held around the write;
+    /// a range that does not start on a slot is unchanged.
+    #[tokio::test]
+    async fn fresh_runs_land_each_slot_in_its_place() {
+        let slot = 1024 * 1024usize;
+        let (handle, paths) = setup_test_volume(slot as u64).await;
+        let pattern = |n: usize, at: usize| -> Vec<u8> { (0..n).map(|i| (((at + i) / 4096) % 251) as u8 ^ 0x5A).collect() };
+        // Extent 3 mapped first, with its own byte at its end.
+        handle.write(3 * slot as u64 + slot as u64 - 4096, &[0xEEu8; 4096]).await.unwrap();
+        // 20 slots from 0: every run that holds extent 3 (from 0, 1, 2, 3)
+        // goes extent by extent; then 4..12 and 12..20 are runs.
+        let data = pattern(20 * slot, 0);
+        assert_eq!(handle.write(0, &data).await.unwrap(), data.len());
+        assert_eq!(handle.extent_count().await, 20);
+        assert_eq!(handle.allocated().await, 20 * slot as u64);
+        let mut back = vec![0u8; data.len()];
+        handle.read(0, &mut back).await.unwrap();
+        assert!(back == data, "every slot's bytes in its place");
+        // Off a slot boundary, across fresh slots: as before.
+        let data2 = pattern(3 * slot, 7 * 4096);
+        handle.write(30 * slot as u64 + 7 * 4096, &data2).await.unwrap();
+        let mut back2 = vec![0u8; data2.len()];
+        handle.read(30 * slot as u64 + 7 * 4096, &mut back2).await.unwrap();
+        assert!(back2 == data2);
+        let mut head = vec![1u8; 7 * 4096];
+        handle.read(30 * slot as u64, &mut head).await.unwrap();
+        assert!(head.iter().all(|&b| b == 0), "the slot's head reads as zeros");
         cleanup(&paths);
     }
 
