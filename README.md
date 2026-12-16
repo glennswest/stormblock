@@ -1811,6 +1811,22 @@ curl -X POST http://node:9090/api/v1/exports \
 # → {"nqn":"nqn.…:host:1f2e…","port":4420,"nsid":1,"dhchap_secret":"DHHC-1:01:…:",…}
 ```
 
+**Large PDUs, one write each (#808: BIG TCP).** Every data PDU goes to the
+socket as one vectored write: header, header digest, data and data digest.
+That covers a C2HData of up to the 8 MiB transfer, an initiator's capsule
+with in-capsule data, and an iSCSI Data-In or Data-Out. So the stack gets one
+piece it may send as one GSO super-packet past 64 KB once the NIC allows it
+(network-operator#61). Before, a PDU larger than the writer's buffer (8 KiB on the
+target, 256 KiB on the initiator) went as a lone header segment
+under `TCP_NODELAY`, then the data. The iSCSI initiator reads 256 KiB per
+command (its MaxBurstLength and MaxRecvDataSegmentLength; it was 64 KiB);
+its writes stay at the 64 KiB of immediate data. Socket buffers are left to
+the kernel's autotuning. Replication, pulls and the flow-over all run over
+these PDUs. The engine's blob reads stream 1 MiB pieces, and hyper's HTTP/1
+writes each with its chunk header in one vectored write. Not measured yet:
+throughput and CPU per GB on the 25G blades, before and after the NIC's
+gso/gro max is raised (#808, after network-operator#61).
+
 ### A volume on another node, as a device here (#328)
 
 stormvm and the kubelet attach and clone through their own node's engine, by
@@ -2957,6 +2973,20 @@ count), extent by extent from the first of
 its legs on the device, unmapped ranges zero; never over a file that is
 there, never a volume with parity stripes.
 
+The refusal itself carries its evidence (#809): who names the page (each
+internal page that lists it, with its level, or the superblock for the
+root), where it is (`byte B of the device (4 KiB block N)`), the region's
+bound (its page count and first page), the superblock read (slot and
+generation), and the older superblock's verdict (`its tree reads`, or why
+not). An engine still opens only the newest: the older tree lacks what was
+written since and its pages may have been reused. The install's refusal and
+boot-local's say it whole, so `local_disk.reason` in the open
+`GET /api/v1/health` shows it with no token. Its shape (the numbers are illustrative, not forge1's):
+
+```
+metadata page 4 is named twice or past the region: page 4 at byte 69468160 of the device (4 KiB block 16960) is named by page 1023 (level 2), page 1023 (level 2); superblock B generation 813, root page 1023, the region's pages from byte 69451776 of the device (4 KiB block 16956) (4092 pages); superblock A generation 812 (older): its tree reads
+```
+
 ```
 $ stormblock slab salvage /dev/ublkb65535
 /dev/ublkb65535: slab 7d729055-… (data), superblock A generation 812 (the newest): an engine refuses its tree: metadata page 4 is named twice or past the region
@@ -3802,6 +3832,7 @@ every unit there and fails one at or below the budget.
 
 What earlier docs described and the code does not do, each with its issue:
 
+- **BIG TCP's numbers** (#808): the PDUs go out in one piece each, but no throughput or CPU-per-GB run on the 25G blades exists yet. It waits for the NICs' gso/gro max (network-operator#61).
 - **The ISO install's firmware boot** (#442): `stormdist://` and
   `rd.stormblock.iso` read the ISO from a file, a CD or a USB stick, and the
   release ISO carries each flavour's disk (stormcentral#1556). A machine

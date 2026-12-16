@@ -5,6 +5,15 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-16
+- **fix:** #809 (forge1 14.13 → 14.17): a metadata tree an engine refuses is said with its evidence. The words before the colon are unchanged (`metadata page N is named twice or past the region`). After them come:
+  - every internal page that names the page (with its level), or the superblock for the root;
+  - where the page is (`byte B of the device (4 KiB block N)`);
+  - the region's bound (its pages and the first one's place);
+  - the superblock read (slot A/B and generation);
+  - the older superblock's verdict (`its tree reads`, or why not). An engine still opens only the newest.
+
+  The install's refusal and boot-local's carry it whole, so `local_disk.reason` in the open `GET /api/v1/health` shows it with no token. The cause on forge1 is not a format change: the same slab refused on 12-03 (#775) with the same page. These are the records torn at the 01:19Z stop (stormcos#1715), and forge1 has not run on its data half since. Test: `volume::metav2::tests::a_refused_tree_says_who_named_the_page_and_where_it_is`.
+- **perf:** #808 (BIG TCP): every NVMe/TCP and iSCSI data PDU goes to the socket as one vectored write (header, digests, data), never a lone header segment first under TCP_NODELAY. This covers the target's C2HData (up to 8 MiB), the initiator's capsule with in-capsule data, and iSCSI Data-In and Data-Out (`stormblock_nvmeof::pdu::write_parts`). iSCSI digests are computed only when they are negotiated. The iSCSI initiator reads 256 KiB per command (MaxRecvDataSegmentLength 262144; it was 64 KiB). Tests: `pdu::tests::{a_large_c2h_data_pdu_is_one_write_to_the_socket, write_parts_survives_short_writes}`. The measurement waits for network-operator#61.
 - **perf:** #776: `GET /api/v1/volumes?limit=N` gives at most N items, and `count` is still every volume the filters match. Only the items given are described. stormpump's health probe already sent `?limit=1` and got the whole list: 4392 volumes on forge1, every probe. `?limit=0` answers how many. Test: `integration_placement::a_limited_listing_counts_every_volume_and_gives_n`.
   - The pollers named (API lines' `agent`, pvetest1 14.17, 30 min, 9,681 lists): 6,228 `?in_use=true` from the node's own address, 18 every 5 s, each on a new connection with no User-Agent. That is stormd's `GET /api/v1/volumes` (stormd#75), which asks the engine on every call, polled per service. Also stormpanel/0.1.5, the whole list every 5 s only to count it; stormpump's probe, 120. The fixes are the callers': stormd#119, stormpanel#19.
 

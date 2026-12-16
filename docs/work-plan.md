@@ -47,6 +47,17 @@ The headline "iSCSI costs about 2.6× more — but it is 91 ms versus 35 ms" is 
 
 The line "Or via BMC if the board supports IPMI firmware update" (line 188, Phase 4 of a superseded design) is removed: no BMC flash was built or run. The same claim's table row ("BMC flash | If supported") is removed too (00811d75). A doc change only: check.sh ALL PASS at 10da6759 and 00811d75 (1679 tests each); no test-machine round, as no code changed. Closed 2026-12-03.
 
+## Batch 2026-12-16: #808, #809
+
+- **#809 (P0): forge1's data half refused by 24.47.0.** Not a format change. The same slab 7d729055 refused with the same page 4 on 12-03 13:47Z (#775). These are the records torn at the 12-03 01:19Z stop (stormcos#1715), and forge1 has not run on its data half since: it ran diskless, then was off. Fixed here:
+  - the refusal carries its evidence: every namer of the page and its level, the byte and 4 KiB block on the device, the region's bound, the superblock read (slot, generation), and the older superblock's verdict;
+  - the install's and boot-local's refusals carry it whole, into `local_disk.reason` of the open `/api/v1/health`.
+
+  Elsewhere: set offset → member LBA (for the drives' PI and error counters) is stormraid's (filed). The console's plain log view is stormconsole#411. Repair in place vs salvage and re-lay is the owner's (#775's open question, asked again on #809).
+- **#808 (P2): BIG TCP.**
+  - Done: every NVMe/TCP and iSCSI data PDU is one vectored write (`write_parts`), and the iSCSI initiator reads 256 KiB per command. Socket buffers stay on autotuning (nothing sets SO_SNDBUF/RCVBUF). The blob stream is 1 MiB pieces, which hyper writes vectored.
+  - Left: the measurement on the 25G blades, after network-operator#61.
+
 ## #776 — forge → forge1 replication speed: measure, then fix the slowest steps (2026-12-03, P1)
 
 **Measured (read-only: stormcentral's syslog and /metrics; forge1 off since 2026-12-03 20:52Z, stormcentral#2047).**
