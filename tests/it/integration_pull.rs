@@ -241,6 +241,55 @@ async fn a_golden_and_its_clone_pulled_over_nvme_tcp() {
     hh.abort();
 }
 
+/// #776 (forge → forge1): a volume every extent of which is shared on the
+/// peer, none its own (`allocated_bytes` 0, `shared_bytes` > 0; 2,091 of
+/// forge's 4,730 goldens), pulled with no parent here: a 24.47 target serves
+/// each shared extent on the read-only per-host namespace, and the copy is
+/// the peer's byte for byte, its sha verified. Forge's 24.2.2 target never
+/// answered the first such read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_only_volume_is_read_whole_from_a_current_target() {
+    let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (peer, here) = (engine(&da, true).await, engine(&db, false).await);
+    let x = DEFAULT_EXTENT_SIZE;
+    let golden = peer.volume_manager.lock().await.create_volume_any("blob-origin-1111", 4 * x).await.unwrap();
+    for (i, b) in [(0u64, 0x61u8), (1, 0x62), (3, 0x64)] {
+        put(&peer, golden, i * x + 4096, b, 8192).await;
+    }
+    peer.volume_manager.lock().await.seal_volume(golden, None).await.unwrap();
+    let shared = peer.volume_manager.lock().await.create_snapshot(golden, "blob-shared-2222").await.unwrap();
+    peer.volume_manager.lock().await.seal_volume(shared, None).await.unwrap();
+    stormblock::volume::digest::digest_sealed(&peer.volume_manager).await;
+    let want_sha = peer.volume_manager.lock().await.seal_digest(&shared).unwrap().hex();
+
+    let (purl, ph) = serve(peer.clone()).await;
+    let (hurl, hh) = serve(here.clone()).await;
+    let c = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    // The peer lists it as shared-only.
+    let list: serde_json::Value = c.get(format!("{purl}/api/v1/volumes")).send().await.unwrap().json().await.unwrap();
+    let item = list["items"].as_array().unwrap().iter().find(|i| i["name"] == "blob-shared-2222").unwrap().clone();
+    assert_eq!(item["allocated_bytes"], 0, "{item}");
+    assert!(item["shared_bytes"].as_u64().is_some_and(|b| b > 0), "{item}");
+    let pv = stormblock::mgmt::replication::parse_listing(&serde_json::json!({ "items": [item] })).remove(0);
+    assert!(pv.shared_only(), "the shape forge1's mirror stopped on");
+
+    let pull = format!("{hurl}/api/v1/volumes/pull");
+    let r = c.post(&pull).json(&serde_json::json!({ "from": purl, "volume": shared.0 })).send().await.unwrap();
+    assert_eq!(r.status(), 202, "{}", r.text().await.unwrap());
+    let job: serde_json::Value = r.json().await.unwrap();
+    assert!(job["parent"].is_null(), "its parent is not here: {job}");
+    let job = wait_job(&c, &format!("{pull}/{}", job["id"].as_str().unwrap())).await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["extents_copied"], 3, "every shared extent read: {job}");
+    assert_eq!(job["bytes_done"], 3 * x, "{job}");
+    assert_eq!((job["sha256"].as_str(), job["verified"].as_bool()), (Some(want_sha.as_str()), Some(true)), "{job}");
+    let k = by_name(&here, "blob-shared-2222").await.expect("it is here");
+    assert!(all_of(&here, k).await == all_of(&peer, shared).await, "the peer's bytes");
+    assert_eq!(served_here(&peer).await, 0, "the namespace let go of");
+    ph.abort();
+    hh.abort();
+}
+
 /// A copy a restart cut short: its half-made volume deleted, the job failed.
 #[tokio::test]
 async fn a_pull_cut_short_by_a_restart_leaves_nothing_half_made() {

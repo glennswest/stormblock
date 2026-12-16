@@ -741,6 +741,18 @@ pub struct PeerVol {
     /// The peer's seal digest (`sb-seal-1`, #384), when it gives one: what
     /// the copy here is checked against (#656).
     pub seal_sha256: Option<String>,
+    /// What it holds shared with another volume on the peer
+    /// (`shared_bytes`): with `allocated` 0, every extent it maps is shared
+    /// (#776: 2,091 of forge's 4,730 goldens).
+    pub shared: u64,
+}
+
+impl PeerVol {
+    /// Every extent it maps is shared with another volume on the peer, and
+    /// none is its own (#776).
+    pub fn shared_only(&self) -> bool {
+        self.allocated == 0 && self.shared > 0
+    }
 }
 
 /// A volume's seal digest as its answer gives it, in the scheme this engine
@@ -781,6 +793,7 @@ pub fn parse_listing(v: &Value) -> Vec<PeerVol> {
                         namespace: i["namespace"].as_str().unwrap_or(crate::volume::metadata::DEFAULT_NAMESPACE).to_string(),
                         size: i["virtual_size_bytes"].as_u64()?,
                         allocated: i["allocated_bytes"].as_u64().unwrap_or(0),
+                        shared: i["shared_bytes"].as_u64().unwrap_or(0),
                         sealed: i["sealed"].as_bool().unwrap_or(false),
                         parent: i["parent"].as_str().map(str::to_string),
                         kind: i["kind"].as_str().unwrap_or("volume").to_string(),
@@ -1136,6 +1149,18 @@ impl Times {
 /// and the write in turn.
 const READ_AHEAD: usize = 4;
 
+/// How long one range's read may take before the copy is failed (#776):
+/// an 8 MiB range at 1 MB/s takes 8 s.
+const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The words of a read that did not answer (#776): what a pass counts.
+pub const READ_HUNG: &str = "the read did not answer";
+
+/// After this many copies in a pass failed on a read that did not answer,
+/// the peer's shared-only volumes are skipped and reported (#776): forge's
+/// 24.2.2 target hung on them, and 2,091 of its goldens are of that shape.
+const HUNG_BEFORE_SKIP: u32 = 2;
+
 /// Ranges written here at once by a copy (#776): with [`READ_AHEAD`],
 /// 8 × 8 MiB in memory at most.
 const WRITE_AHEAD: usize = 4;
@@ -1196,7 +1221,8 @@ pub async fn copy_one(
         (Some(d), Some(a))
     };
     times.attach = t.elapsed().as_secs_f64();
-    let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &mine, &copy, &zero, pace, hooks, &mut times).await;
+    let target = att.as_ref().map(|a| a.uri.clone()).unwrap_or_else(|| base.to_string());
+    let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &target, &mine, &copy, &zero, pace, hooks, &mut times).await;
     drop(src);
     let t = std::time::Instant::now();
     (hooks.step)("release");
@@ -1214,6 +1240,7 @@ async fn copy_into(
     v: &PeerVol,
     parent_here: Option<VolumeId>,
     src: Option<&dyn BlockDevice>,
+    target: &str,
     mine: &Extents,
     copy: &[u64],
     zero: &[u64],
@@ -1286,7 +1313,13 @@ async fn copy_into(
         let mut reads = futures::stream::iter(rs)
             .map(|(a, b)| async move {
                 let mut buf = vec![0u8; (b - a) as usize];
-                let r = src.read(a, &mut buf).await;
+                // A deadline on each range (#776): forge1's mirror waited
+                // forever on the first range of a shared-only golden from
+                // forge's 24.2.2 target, with no condition and no error.
+                let r = match tokio::time::timeout(READ_DEADLINE, src.read(a, &mut buf)).await {
+                    Ok(r) => r.map_err(|e| e.to_string()),
+                    Err(_) => Err(format!("{READ_HUNG}: no answer in {}s", READ_DEADLINE.as_secs())),
+                };
                 (a, b, buf, r)
             })
             .buffered(READ_AHEAD);
@@ -1307,7 +1340,13 @@ async fn copy_into(
                     break;
                 }
                 Err(e) => {
-                    failed = Some(format!("reading bytes {a}-{} over NVMe/TCP: {e}", b - 1));
+                    let x = mine.extent_bytes.max(1);
+                    failed = Some(format!(
+                        "reading bytes {a}-{} (extents {}-{}) over NVMe/TCP from {target}: {e}",
+                        b - 1,
+                        a / x,
+                        (b - 1) / x
+                    ));
                     break;
                 }
             }
@@ -1578,6 +1617,8 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     // Each peer volume's extents, kept for its clones.
     let mut extents: HashMap<String, Extents> = HashMap::new();
     let mut index = local_index(state).await;
+    // Copies failed on a read that did not answer (#776).
+    let mut hung = 0u32;
     for v in &chosen {
         if !current(state, name, generation) {
             return Ok(());
@@ -1622,6 +1663,13 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                 Some((id, _, _)) => outcome = Err(format!("a different volume of this name is here ({}): not overwritten", id.0)),
                 None if !v.sealed && spec.writable.is_none() => {
                     outcome = Err("takes writes on the peer: copied only with `spec.writable: snapshot` (a snapshot taken on the peer, #660), or moved by the live mirror (#295)".into())
+                }
+                None if hung >= HUNG_BEFORE_SKIP && v.shared_only() && v.parent.is_none() => {
+                    outcome = Err(format!(
+                        "skipped: every extent it maps is shared on the peer ({} shared, none its own), and {hung} such read(s) \
+                         from this peer did not answer in this pass; tried again next pass (#776)",
+                        crate::mgmt::config::human_size(v.shared)
+                    ));
                 }
                 None => {
                     // Its parent here, when the parent was replicated.
@@ -1676,7 +1724,12 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                                 m.insert(v.id.clone(), id.0.to_string());
                             });
                         }
-                        Err(e) => outcome = Err(e),
+                        Err(e) => {
+                            if e.contains(READ_HUNG) {
+                                hung += 1;
+                            }
+                            outcome = Err(e)
+                        }
                     }
                 }
             }

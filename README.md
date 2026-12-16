@@ -1387,6 +1387,11 @@ starts a second pass beside the first. The record of what arrived
 (`replications.json`) is written by a thread of its own, never in the pass's
 path: on a node it is on a volume this engine serves, and a write waiting on
 that volume's I/O held the pass. A write past 30 s is said.
+Each range a copy reads has a 60 s deadline: past it the item fails, naming
+its bytes, extents and the target, and the pass goes on. After two such
+items in a pass, the peer's volumes whose every extent is shared (allocated
+0, shared > 0, no parent) are skipped and reported, and tried again the next
+pass. forge's 24.2.2 target never answered such a read (#776).
 `/metrics` has `storm_replication_step_seconds{replication, step}`.
 It also posts Events on its object (#660), in `default` as for any
 cluster-scoped object: `Started` when a pass starts, `ItemFailed` for each
