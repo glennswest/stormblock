@@ -92,6 +92,35 @@ pub(crate) async fn share_into(
     Ok(count)
 }
 
+/// Share the `pairs` of `source`'s extents into `dest` (#812), raising
+/// the slabs' reference counts as [`share_into`] does. `Ok(None)`, changing
+/// nothing, when the source has parity groups or a pair names an extent it
+/// does not map.
+pub(crate) async fn share_some(
+    dest_id: VolumeId,
+    source: VolumeId,
+    pairs: &[(u64, u64)],
+    gem: &mut GlobalExtentMap,
+    registry: &mut SlabRegistry,
+) -> Result<Option<usize>, VolumeError> {
+    let Some(legs) = gem.share_extents(source, dest_id, pairs) else {
+        return Ok(None);
+    };
+    let count = pairs.len();
+    let mut shared: HashMap<SlabId, Vec<u64>> = HashMap::new();
+    for leg in legs {
+        shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
+    }
+    for (slab_id, slots) in shared {
+        if let Some(slab) = registry.get_mut(&slab_id) {
+            slab.inc_ref_batch(&slots).await.map_err(VolumeError::Drive)?;
+        } else {
+            tracing::warn!(volume = %dest_id, slab = %slab_id, extents = slots.len(), "slab not in registry while sharing a member's extents (#812)");
+        }
+    }
+    Ok(Some(count))
+}
+
 /// Share `source`'s mapped extents into `dest`, each at the virtual extent
 /// `place` gives it (#362), raising the slabs' reference counts as
 /// [`share_into`] does. `Ok(None)`, changing nothing, for a source with

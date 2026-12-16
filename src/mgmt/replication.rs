@@ -163,7 +163,7 @@ pub async fn copy_writable(
 ) -> Result<Copied, String> {
     let name = snapshot_name(&v.id, now());
     let snap = peer_snapshot(c, base, &v.id, &name).await?;
-    let r = copy_one(state, c, base, &as_snapshot(v, &snap), None, pace, hooks).await;
+    let r = copy_one(state, c, base, &as_snapshot(v, &snap), None, &std::sync::RwLock::new(Donors::default()), pace, hooks).await;
     match peer_drop(c, base, &snap).await {
         Ok(()) => r,
         Err(e) => {
@@ -874,6 +874,96 @@ pub fn plan(own: &Extents, parent: Option<&Extents>) -> (Vec<u64>, Vec<u64>) {
     }
 }
 
+/// The extents of volumes already here, by the slot they hold on the peer
+/// (#812): a composed volume (a pallet, a system slab, install media, laid
+/// out by `compose` from goldens) holds no slot of its own on the peer, only
+/// its members'. Each of its extents whose peer slot a volume here holds is
+/// shared from that volume's copy, not read; only the rest is copied. It
+/// works either way round: a member that comes after its composition shares
+/// from the composition's copy. No record names a composition's members, and
+/// the slots say it whatever the engine that composed it.
+#[derive(Default)]
+pub struct Donors {
+    by_slot: HashMap<(String, u64), (VolumeId, u64)>,
+    extent_bytes: u64,
+}
+
+impl Donors {
+    /// `local`, the copy here of a peer volume whose extents are `peer`.
+    pub fn add(&mut self, local: VolumeId, peer: &Extents) {
+        if self.extent_bytes == 0 {
+            self.extent_bytes = peer.extent_bytes;
+        }
+        if peer.extent_bytes != self.extent_bytes {
+            return;
+        }
+        for (vext, slot) in &peer.at {
+            self.by_slot.entry(slot.clone()).or_insert((local, *vext));
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_slot.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_slot.is_empty()
+    }
+
+    /// Of the extents `copy` would read, the ones a volume here holds:
+    /// `(what is still to copy, [(the volume here, its extent, the extent
+    /// they become)])`. The volume being copied is never its own donor.
+    pub fn lend(&self, own: &Extents, copy: Vec<u64>, not: Option<VolumeId>) -> (Vec<u64>, Vec<(VolumeId, u64, u64)>) {
+        if self.by_slot.is_empty() || own.extent_bytes != self.extent_bytes {
+            return (copy, Vec::new());
+        }
+        let mut still = Vec::new();
+        let mut lent = Vec::new();
+        for e in copy {
+            match own.at.get(&e).and_then(|slot| self.by_slot.get(slot)) {
+                Some(&(local, at)) if Some(local) != not => lent.push((local, at, e)),
+                _ => still.push(e),
+            }
+        }
+        (still, lent)
+    }
+}
+
+/// The donors of a peer volume's members here (#812): each `(volume here,
+/// its peer id)`'s extents on the peer, 8 asked at once. A peer volume whose
+/// extents cannot be had is left out: its slots are copied.
+pub async fn donors_from(c: &crate::http::Client, base: &str, pairs: Vec<(VolumeId, String)>) -> Donors {
+    use futures::stream::StreamExt;
+    let mut d = Donors::default();
+    let mut got = futures::stream::iter(pairs).map(|(local, peer)| async move { (local, legs(c, base, &peer).await) }).buffer_unordered(8);
+    while let Some((local, r)) = got.next().await {
+        if let Ok(e) = r {
+            d.add(local, &e);
+        }
+    }
+    d
+}
+
+/// The donors for one pulled volume (#812): the peer's goldens, media and
+/// blanks that are here by name, sealed, of their size. On the peer a
+/// member and its composition each list the shared slots as shared, so
+/// either may be the donor: whichever came first.
+pub async fn donors_for_pull(state: &AppState, c: &crate::http::Client, base: &str, not: &str) -> Donors {
+    let Ok(list) = get_json(c, &format!("{base}/api/v1/volumes?kind=golden,media,blank")).await else {
+        return Donors::default();
+    };
+    let here = local_index(state).await;
+    let pairs: Vec<(VolumeId, String)> = parse_listing(&list)
+        .into_iter()
+        .filter(|p| p.sealed && p.id != not)
+        .filter_map(|p| match here.get(&(p.namespace.clone(), p.name.clone())) {
+            Some(&(id, true, size)) if size == p.size => Some((id, p.id)),
+            _ => None,
+        })
+        .collect();
+    donors_from(c, base, pairs).await
+}
+
 /// Contiguous extents as byte ranges, none longer than `max`, clipped to `size`.
 pub fn ranges(extents: &[u64], extent_bytes: u64, size: u64, max: u64) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
@@ -1008,7 +1098,7 @@ pub async fn legs(c: &crate::http::Client, base: &str, id: &str) -> Result<Exten
 
 /// Every volume here by (namespace, name): (id, sealed, size). Read once a
 /// pass, not once a volume (forge holds 2,466).
-async fn local_index(state: &AppState) -> HashMap<(String, String), (VolumeId, bool, u64)> {
+pub(crate) async fn local_index(state: &AppState) -> HashMap<(String, String), (VolumeId, bool, u64)> {
     let vm = state.volume_manager.lock().await;
     let mut out = HashMap::new();
     for id in vm.volume_ids() {
@@ -1183,6 +1273,7 @@ pub async fn copy_one(
     base: &str,
     v: &PeerVol,
     parent_here: Option<(VolumeId, Extents)>,
+    donors: &std::sync::RwLock<Donors>,
     pace: &Pace,
     hooks: &Hooks<'_>,
 ) -> Result<Copied, String> {
@@ -1193,6 +1284,19 @@ pub async fn copy_one(
     let mine = legs(c, base, &v.id).await?;
     times.legs = t.elapsed().as_secs_f64();
     let (copy, zero) = plan(&mine, parent_here.as_ref().map(|p| &p.1));
+    // The members' extents here, shared rather than read (#812).
+    let (copy, lent) = donors.read().unwrap_or_else(|e| e.into_inner()).lend(&mine, copy, parent_here.as_ref().map(|p| p.0));
+    let (copy, lent) = lendable(state, copy, lent).await;
+    if v.shared > 0 && v.allocated == 0 && !copy.is_empty() {
+        tracing::info!(
+            "copy of {}/{}: {} of its {} extent(s) are held on the peer by volumes that are not here (or by its parent there): read, not shared ({} shared from members here) (#812)",
+            v.namespace,
+            v.name,
+            copy.len(),
+            mine.at.len(),
+            lent.len()
+        );
+    }
     let shared = (mine.at.len() as u64).saturating_sub(copy.len() as u64);
     let to_read: u64 = ranges(&copy, mine.extent_bytes, v.size, MAX_RANGE).iter().map(|(a, b)| b - a).sum();
     (hooks.planned)(to_read, copy.len() as u64, shared, zero.len() as u64);
@@ -1210,7 +1314,7 @@ pub async fn copy_one(
     };
     times.attach = t.elapsed().as_secs_f64();
     let target = att.as_ref().map(|a| a.uri.clone()).unwrap_or_else(|| base.to_string());
-    let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &target, &mine, &copy, &zero, pace, hooks, &mut times).await;
+    let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &target, &mine, &copy, &zero, &lent, pace, hooks, &mut times).await;
     drop(src);
     let t = std::time::Instant::now();
     (hooks.step)("release");
@@ -1220,6 +1324,60 @@ pub async fn copy_one(
     times.release = t.elapsed().as_secs_f64();
     let (id, bytes, sha) = r?;
     Ok(Copied { id, bytes, extents: mine, copied: copy.len() as u64, zeroed: zero.len() as u64, shared, sha, times })
+}
+
+/// Of the extents lent, the ones whose donor here maps them (#812); the
+/// rest go back to be copied.
+async fn lendable(state: &AppState, mut copy: Vec<u64>, lent: Vec<(VolumeId, u64, u64)>) -> (Vec<u64>, Vec<(VolumeId, u64, u64)>) {
+    if lent.is_empty() {
+        return (copy, lent);
+    }
+    let gem = state.volume_manager.lock().await.gem().clone();
+    let _pin = gem.read().await.pin();
+    let mut ok = Vec::with_capacity(lent.len());
+    let mut resident: HashSet<VolumeId> = HashSet::new();
+    for (local, at, to) in lent {
+        if !resident.contains(&local) {
+            if crate::volume::gem::ensure_resident(&gem, local).await.is_err() {
+                copy.push(to);
+                continue;
+            }
+            resident.insert(local);
+        }
+        let mapped = gem.read().await.lookup(local, at).is_some();
+        if mapped {
+            ok.push((local, at, to));
+        } else {
+            copy.push(to);
+        }
+    }
+    copy.sort_unstable();
+    (copy, ok)
+}
+
+/// Share the extents lent into `id`, one member at a time (#812).
+async fn share_lent(state: &AppState, id: VolumeId, lent: &[(VolumeId, u64, u64)]) -> Result<(), String> {
+    let mut by: HashMap<VolumeId, Vec<(u64, u64)>> = HashMap::new();
+    for &(local, at, to) in lent {
+        by.entry(local).or_default().push((at, to));
+    }
+    let (gem, registry) = {
+        let vm = state.volume_manager.lock().await;
+        (vm.gem().clone(), vm.registry().clone())
+    };
+    let _pin = gem.read().await.pin();
+    for (local, pairs) in by {
+        crate::volume::gem::ensure_resident(&gem, local).await.map_err(|e| format!("{}: {e}", local.0))?;
+        crate::volume::gem::ensure_resident(&gem, id).await.map_err(|e| format!("{}: {e}", id.0))?;
+        let mut g = gem.write().await;
+        let mut r = registry.write().await;
+        match crate::volume::compose::share_some(id, local, &pairs, &mut g, &mut r).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(format!("{} no longer maps the extents it lent, or has parity", local.0)),
+            Err(e) => return Err(format!("{}: {e}", local.0)),
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1232,6 +1390,7 @@ async fn copy_into(
     mine: &Extents,
     copy: &[u64],
     zero: &[u64],
+    lent: &[(VolumeId, u64, u64)],
     pace: &Pace,
     hooks: &Hooks<'_>,
     times: &mut Times,
@@ -1284,6 +1443,13 @@ async fn copy_into(
     if let Err(e) = crate::volume::VolumeManager::persist_detached_checked(&state.volume_manager).await {
         return fail(format!("its record: {e}")).await;
     }
+    // The members' extents (#812): shared from their copies here, per member.
+    if !lent.is_empty() {
+        (hooks.step)("compose");
+        if let Err(e) = share_lent(state, id, lent).await {
+            return fail(format!("sharing its members' extents here: {e}")).await;
+        }
+    }
     times.create = t.elapsed().as_secs_f64();
     let dev = match state.volume_manager.lock().await.get_volume(&id) {
         Some(d) => d,
@@ -1295,7 +1461,7 @@ async fn copy_into(
     // whole chunks (the read-back digest ends on the volume's capacity).
     // Then nothing is read back before the seal: the digest is checked
     // against the peer's now and against the drives by the digester after.
-    let mut stream = (parent_here.is_none() && v.size % crate::volume::digest::CHUNK == 0).then(crate::volume::digest::Stream::new);
+    let mut stream = (parent_here.is_none() && lent.is_empty() && v.size % crate::volume::digest::CHUNK == 0).then(crate::volume::digest::Stream::new);
     (hooks.step)("copy");
     let rs = ranges(copy, mine.extent_bytes, v.size, MAX_RANGE);
     if !rs.is_empty() && src.is_none() {
@@ -1553,6 +1719,46 @@ struct Cx<'a> {
     extents: Mutex<HashMap<String, Extents>>,
     /// Every volume here by (namespace, name): (id, sealed, size).
     index: Mutex<HashMap<(String, String), (VolumeId, bool, u64)>>,
+    /// The extents of the volumes here by their slots on the peer (#812).
+    donors: std::sync::RwLock<Donors>,
+    /// Whether `donors` holds the volumes a past pass copied: read once,
+    /// at the first volume with shared extents.
+    donors_read: tokio::sync::Mutex<bool>,
+    /// The chosen volumes: the ones whose copies here may be donors.
+    owners: HashSet<String>,
+}
+
+impl Cx<'_> {
+    /// The donors from past passes, read once (#812).
+    async fn read_donors(&self) {
+        let mut read = self.donors_read.lock().await;
+        if *read {
+            return;
+        }
+        *read = true;
+        let map = with(self.state, |m| m.get(self.name).map(|r| r.map.clone())).unwrap_or_default();
+        let pairs: Vec<(VolumeId, String)> = map
+            .into_iter()
+            .filter(|(peer, _)| self.owners.contains(peer))
+            .filter_map(|(peer, local)| local.parse().ok().map(|l| (VolumeId(l), peer)))
+            .collect();
+        let n = pairs.len();
+        let t = std::time::Instant::now();
+        let d = donors_from(self.c, self.base, pairs).await;
+        tracing::info!(
+            "replication {}: the extents of {n} volume(s) here read from the peer in {:.1}s, {} slot(s): a composed volume's members are shared from them, not copied (#812)",
+            self.name,
+            t.elapsed().as_secs_f64(),
+            d.len()
+        );
+        let mut w = self.donors.write().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in d.by_slot {
+            w.by_slot.entry(k).or_insert(v);
+        }
+        if w.extent_bytes == 0 {
+            w.extent_bytes = d.extent_bytes;
+        }
+    }
 }
 
 /// Copies a pass runs at once (#810): each copy's fixed steps (legs,
@@ -1638,8 +1844,11 @@ async fn pass_item(cx: &Cx<'_>, v: &PeerVol) {
                 };
                 let (planned, made) = (|_: u64, _: u64, _: u64, _: u64| {}, |_: VolumeId| {});
                 let hooks = Hooks { planned: &planned, made: &made, moved: &moved, step: &step };
+                if v.shared > 0 {
+                    cx.read_donors().await;
+                }
                 let copied = if v.sealed {
-                    copy_one(state, c, base, v, parent_here, pace, &hooks).await
+                    copy_one(state, c, base, v, parent_here, &cx.donors, pace, &hooks).await
                 } else {
                     copy_writable(state, c, base, v, pace, &hooks).await
                 };
@@ -1661,6 +1870,7 @@ async fn pass_item(cx: &Cx<'_>, v: &PeerVol) {
                             l.sums.add(&times);
                             l.copied += 1;
                         }
+                        cx.donors.write().unwrap_or_else(|e| e.into_inner()).add(id, &mine);
                         cx.extents.lock().unwrap_or_else(|e| e.into_inner()).insert(v.id.clone(), mine);
                         cx.index.lock().unwrap_or_else(|e| e.into_inner()).insert((v.namespace.clone(), v.name.clone()), (id, v.sealed, v.size));
                         set_status(state, name, generation, |_, m| {
@@ -1792,6 +2002,9 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
         started,
         extents: Mutex::new(HashMap::new()),
         index: Mutex::new(local_index(state).await),
+        donors: std::sync::RwLock::new(Donors::default()),
+        donors_read: tokio::sync::Mutex::new(false),
+        owners: chosen.iter().map(|v| v.id.clone()).collect(),
     };
     // Up to COPIES at once (#810), in the order chosen (parents ahead of
     // their clones); a clone waits for its parent's copy to end. A pass no

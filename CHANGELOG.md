@@ -5,6 +5,12 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-16
+- **feat:** #812, a composed volume pulled as a composition, not a byte copy. forge1 re-copied 31 GB of pallets, system slabs and install media whose extents were its goldens'.
+  - The copy's extents are matched by their slot on the peer to the extents of volumes already copied here (`replication::Donors`, `donors_from`); matches are shared (`GlobalExtentMap::share_extents`, `compose::share_some`) and only the rest is read.
+  - A pass reads its earlier copies' extents once, at its first volume with shared extents, and adds each copy as it lands. `POST /api/v1/volumes/pull` takes the peer's goldens, media and blanks here by name.
+  - Either order works: a member after its composition shares from the composition's copy.
+  - The seal's sha256 is read back and checked against the peer's. A copy that still reads extents of a shared-only volume says how many and why.
+  - Test: `integration_pull::a_composed_volume_is_made_here_from_its_members` (two goldens composed with one extent of its own: 1 extent read, 4 shared, the bytes and sha the peer's).
 - **perf:** #810, the copy rate on forge1 (09749602: 2.4 MB/s, 195 volumes/h; readback 55%, write 40% of the pass).
   - **Up to 4 copies at once** (`COPIES`); a clone waits for its parent's copy. The pass's item is `pass_item`, and the bandwidth limit (`Pace`) is shared by every copy. The minute line names the copy longest in its step, `(+N more in flight)`.
   - **No readback for a copy that writes its whole volume.** With no parent here and a size of whole chunks, the copy's sha256 comes from the bytes as written (`digest::Stream`). It is checked against the peer's sha at once, and left `unchecked` for the background digester to read from the drives. A clone onto its parent here is still read back.

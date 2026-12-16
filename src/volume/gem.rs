@@ -1077,6 +1077,40 @@ impl GlobalExtentMap {
         Some(legs)
     }
 
+    /// Share some of `source`'s extents into `dest`: each `(at the
+    /// source, at the dest)` pair maps the source's slot at the dest's
+    /// extent, one reference more on both entries (#812: a composed volume
+    /// pulled as its members' extents). `None`, changing nothing, when the
+    /// source has parity groups or any pair's source extent is not mapped.
+    pub fn share_extents(&mut self, source_id: VolumeId, dest_id: VolumeId, pairs: &[(u64, u64)]) -> Option<Vec<Leg>> {
+        self.check(&dest_id);
+        self.check(&source_id);
+        let src = self.volumes.get(&source_id)?;
+        if !src.parity.is_empty() {
+            return None;
+        }
+        let mut locs = Vec::with_capacity(pairs.len());
+        for &(at, to) in pairs {
+            let mut loc = src.extents.get(&at)?;
+            loc.ref_count += 1;
+            locs.push((at, to, loc));
+        }
+        let mut legs = Vec::new();
+        let dest = self.volumes.entry(dest_id).or_default();
+        for (_, to, loc) in &locs {
+            legs.extend(loc.legs());
+            dest.extents.insert(*to, loc.clone());
+        }
+        if let Some(m) = self.volumes.get_mut(&source_id) {
+            for (at, _, _) in &locs {
+                m.extents.update(*at, |l| l.ref_count += 1);
+            }
+        }
+        self.touch_whole(source_id);
+        self.touch_whole(dest_id);
+        Some(legs)
+    }
+
     /// Number of tracked volumes.
     pub fn volume_count(&self) -> usize {
         self.volumes.len() + self.cold.len()

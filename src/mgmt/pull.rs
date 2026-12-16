@@ -403,6 +403,17 @@ async fn run(
         },
         None => None,
     };
+    // A composed volume's members here (#812): its extents that they hold
+    // on the peer are shared from them, not read.
+    let donors = if v.shared > 0 {
+        replication::donors_for_pull(state, c, from, &v.id).await
+    } else {
+        replication::Donors::default()
+    };
+    if !donors.is_empty() {
+        tracing::info!("pull {id}: {} slot(s) of volumes here that it may share rather than read (#812)", donors.len());
+    }
+    let donors = std::sync::RwLock::new(donors);
     let pace = Pace::new(bandwidth);
     let planned = |bytes: u64, copied: u64, shared: u64, zeroed: u64| {
         update(state, id, |j| {
@@ -419,7 +430,7 @@ async fn run(
     };
     let moved = |n: u64| update(state, id, |j| j.bytes_done += n);
     let hooks = Hooks { planned: &planned, made: &made, moved: &moved, step: &|_| {} };
-    let r = replication::copy_one(state, c, from, &v, parent, &pace, &hooks).await;
+    let r = replication::copy_one(state, c, from, &v, parent, &donors, &pace, &hooks).await;
     match r {
         Ok(done) => {
             let allocated = match state.volume_manager.lock().await.get_volume_handle(&done.id) {

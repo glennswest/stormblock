@@ -155,6 +155,13 @@ forge1 on 09749602 (14.18, since 19:20Z): 2.4 MB/s, 195 volumes/h, about 23.5 h 
 
 **Target:** a 50 MB item under 3 s; `rateMiBps` over 100 MiB/s. **Proof:** forge1's `replication .* MB/s` syslog line on a release carrying it.
 
+## #812: composed volumes pulled as compositions (2026-12-16, P0)
+The owner: "the composed, would you not put the parts first, then the top level would use them." forge1 re-copied 31 GB of pallets, slabs and media whose extents are its goldens'.
+
+**Done:**
+- No volume records a composition's members. forge (24.2.2) cannot be changed, and on the peer a member and its composition both list those slots as shared. So the receiver matches extents by peer slot (`/legs`) against the volumes it already copied from that peer, and shares the matches (`share_extents`/`share_some`). Only the rest is read; the seal sha is read back and checked.
+- `#810` is shipped (image da83b53a1987; short passed on pvetest1/pvetest3: 1fe8ed7137, be65842a4a).
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**

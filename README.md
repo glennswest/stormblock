@@ -1405,6 +1405,20 @@ digest is checked against the peer's at once; it is `unchecked` until the
 background digester has read the copy from the drives and marked it
 `intact` or `mismatch`. A clone copied onto its parent here is still read
 back before its seal.
+A composed volume (a pallet, a system slab or install media, laid out by
+`compose` from goldens) is made here from what is already here, not copied
+(#812). Its peer extents' slots (`/legs`) are matched against the slots of
+the volumes this node has copied from that peer: each match is shared from
+the copy here (`share_some`, a reference more on the slot), and only the
+extents nothing here holds are read. A pass reads the extents of the
+volumes it copied before once, at its first volume with shared extents,
+and adds each copy as it lands; `POST /api/v1/volumes/pull` uses the peer's
+goldens, media and blanks that are here by name. No record names a
+composition's members, and on the peer a member and its composition both
+list those slots as shared. So either may be the donor: whichever arrived
+first is copied and the other shares from it. A copy that still reads
+extents a shared-only volume holds on the peer says how many. The seal's
+sha256 is read back and checked against the peer's.
 `/metrics` has `storm_replication_step_seconds{replication, step}`.
 It also posts Events on its object (#660), in `default` as for any
 cluster-scoped object: `Started` when a pass starts, `ItemFailed` for each

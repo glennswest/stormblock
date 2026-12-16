@@ -290,6 +290,58 @@ async fn a_shared_only_volume_is_read_whole_from_a_current_target() {
     hh.abort();
 }
 
+/// #812: a composed volume (two goldens laid out by `compose`, one extent
+/// written over) pulled after its members is made here from their copies:
+/// only the extent it holds of its own is read, the members' are shared, the
+/// bytes and the seal's sha are the peer's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_composed_volume_is_made_here_from_its_members() {
+    let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (peer, here) = (engine(&da, true).await, engine(&db, false).await);
+    let x = DEFAULT_EXTENT_SIZE;
+    let g1 = peer.volume_manager.lock().await.create_volume_any("golden-one-1111", 4 * x).await.unwrap();
+    let g2 = peer.volume_manager.lock().await.create_volume_any("golden-two-2222", 4 * x).await.unwrap();
+    for (g, e, b) in [(g1, 0u64, 0x11u8), (g1, 1, 0x12), (g2, 0, 0x21), (g2, 2, 0x23)] {
+        put(&peer, g, e * x + 8192, b, 16384).await;
+    }
+    for g in [g1, g2] {
+        peer.volume_manager.lock().await.seal_volume(g, None).await.unwrap();
+    }
+    let composed = peer.volume_manager.lock().await.compose_volume("pallet-both-3333", Some(8 * x), &[(g1, 0), (g2, 4 * x)]).await.unwrap();
+    // One extent its own: written over a hole of the second member.
+    put(&peer, composed, 7 * x, 0x77, 4096).await;
+    peer.volume_manager.lock().await.seal_volume(composed, None).await.unwrap();
+    stormblock::volume::digest::digest_sealed(&peer.volume_manager).await;
+    let want_sha = peer.volume_manager.lock().await.seal_digest(&composed).unwrap().hex();
+
+    let (purl, ph) = serve(peer.clone()).await;
+    let (hurl, hh) = serve(here.clone()).await;
+    let c = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let pull = format!("{hurl}/api/v1/volumes/pull");
+    for g in [g1, g2] {
+        let r = c.post(&pull).json(&serde_json::json!({ "from": purl, "volume": g.0 })).send().await.unwrap();
+        assert_eq!(r.status(), 202, "{}", r.text().await.unwrap());
+        let job: serde_json::Value = r.json().await.unwrap();
+        let job = wait_job(&c, &format!("{pull}/{}", job["id"].as_str().unwrap())).await;
+        assert_eq!(job["state"], "done", "{job}");
+    }
+    let r = c.post(&pull).json(&serde_json::json!({ "from": purl, "volume": composed.0 })).send().await.unwrap();
+    assert_eq!(r.status(), 202, "{}", r.text().await.unwrap());
+    let job: serde_json::Value = r.json().await.unwrap();
+    let job = wait_job(&c, &format!("{pull}/{}", job["id"].as_str().unwrap())).await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["extents_copied"], 1, "only its own extent read: {job}");
+    assert_eq!(job["extents_shared"], 4, "the members' four shared from their copies here: {job}");
+    assert_eq!(job["bytes_done"], x, "{job}");
+    assert_eq!((job["sha256"].as_str(), job["verified"].as_bool()), (Some(want_sha.as_str()), Some(true)), "{job}");
+    let k = by_name(&here, "pallet-both-3333").await.expect("it is here");
+    assert!(all_of(&here, k).await == all_of(&peer, composed).await, "the peer's bytes");
+    assert_eq!(job["allocated_bytes"], x, "it holds only its own extent here: {job}");
+    assert_eq!(served_here(&peer).await, 0);
+    ph.abort();
+    hh.abort();
+}
+
 /// A copy a restart cut short: its half-made volume deleted, the job failed.
 #[tokio::test]
 async fn a_pull_cut_short_by_a_restart_leaves_nothing_half_made() {
