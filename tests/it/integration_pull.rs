@@ -271,7 +271,7 @@ async fn a_shared_only_volume_is_read_whole_from_a_current_target() {
     assert_eq!(item["allocated_bytes"], 0, "{item}");
     assert!(item["shared_bytes"].as_u64().is_some_and(|b| b > 0), "{item}");
     let pv = stormblock::mgmt::replication::parse_listing(&serde_json::json!({ "items": [item] })).remove(0);
-    assert!(pv.shared_only(), "the shape forge1's mirror stopped on");
+    assert!(pv.allocated == 0 && pv.shared > 0, "forge's 2,091 shared-only goldens: {pv:?}");
 
     let pull = format!("{hurl}/api/v1/volumes/pull");
     let r = c.post(&pull).json(&serde_json::json!({ "from": purl, "volume": shared.0 })).send().await.unwrap();

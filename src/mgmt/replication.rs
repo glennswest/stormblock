@@ -743,16 +743,8 @@ pub struct PeerVol {
     pub seal_sha256: Option<String>,
     /// What it holds shared with another volume on the peer
     /// (`shared_bytes`): with `allocated` 0, every extent it maps is shared
-    /// (#776: 2,091 of forge's 4,730 goldens).
+    /// (2,091 of forge's 4,730 goldens).
     pub shared: u64,
-}
-
-impl PeerVol {
-    /// Every extent it maps is shared with another volume on the peer, and
-    /// none is its own (#776).
-    pub fn shared_only(&self) -> bool {
-        self.allocated == 0 && self.shared > 0
-    }
 }
 
 /// A volume's seal digest as its answer gives it, in the scheme this engine
@@ -1153,13 +1145,8 @@ const READ_AHEAD: usize = 4;
 /// an 8 MiB range at 1 MB/s takes 8 s.
 const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The words of a read that did not answer (#776): what a pass counts.
+/// The words of a read that did not answer (#776).
 pub const READ_HUNG: &str = "the read did not answer";
-
-/// After this many copies in a pass failed on a read that did not answer,
-/// the peer's shared-only volumes are skipped and reported (#776): forge's
-/// 24.2.2 target hung on them, and 2,091 of its goldens are of that shape.
-const HUNG_BEFORE_SKIP: u32 = 2;
 
 /// Ranges written here at once by a copy (#776): with [`READ_AHEAD`],
 /// 8 × 8 MiB in memory at most.
@@ -1403,10 +1390,11 @@ async fn copy_into(
     times.flush = t.elapsed().as_secs_f64();
     // Read back and hashed before the seal (#656): only the peer's sha is
     // the peer's volume. Wherever the extents landed, `sb-seal-1` hashes the
-    // content, so the two compare.
+    // content, so the two compare. Read now, never as background work that
+    // waits on the API (#776: 74–98% of forge1's pass).
     let t = std::time::Instant::now();
     (hooks.step)("readback");
-    let read = match crate::volume::digest::compute(&state.volume_manager, id).await {
+    let read = match crate::volume::digest::compute(&state.volume_manager, id, crate::volume::digest::Pace::Now).await {
         Ok(r) => r,
         Err(e) => return fail(format!("reading the copy back for its sha256: {e}")).await,
     };
@@ -1617,8 +1605,6 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
     // Each peer volume's extents, kept for its clones.
     let mut extents: HashMap<String, Extents> = HashMap::new();
     let mut index = local_index(state).await;
-    // Copies failed on a read that did not answer (#776).
-    let mut hung = 0u32;
     for v in &chosen {
         if !current(state, name, generation) {
             return Ok(());
@@ -1663,13 +1649,6 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                 Some((id, _, _)) => outcome = Err(format!("a different volume of this name is here ({}): not overwritten", id.0)),
                 None if !v.sealed && spec.writable.is_none() => {
                     outcome = Err("takes writes on the peer: copied only with `spec.writable: snapshot` (a snapshot taken on the peer, #660), or moved by the live mirror (#295)".into())
-                }
-                None if hung >= HUNG_BEFORE_SKIP && v.shared_only() && v.parent.is_none() => {
-                    outcome = Err(format!(
-                        "skipped: every extent it maps is shared on the peer ({} shared, none its own), and {hung} such read(s) \
-                         from this peer did not answer in this pass; tried again next pass (#776)",
-                        crate::mgmt::config::human_size(v.shared)
-                    ));
                 }
                 None => {
                     // Its parent here, when the parent was replicated.
@@ -1724,12 +1703,7 @@ async fn pass(state: &Arc<AppState>, name: &str, generation: u64, spec: &Spec) -
                                 m.insert(v.id.clone(), id.0.to_string());
                             });
                         }
-                        Err(e) => {
-                            if e.contains(READ_HUNG) {
-                                hung += 1;
-                            }
-                            outcome = Err(e)
-                        }
+                        Err(e) => outcome = Err(e),
                     }
                 }
             }

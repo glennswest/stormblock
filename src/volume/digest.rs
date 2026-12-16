@@ -146,15 +146,31 @@ impl Drop for Run {
     }
 }
 
+/// How a content read paces itself against the node (#776).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// Background work nothing waits on (#475): before each extent it waits
+    /// for the API's changes to be answered ([`bgio::wait_clear`](crate::volume::bgio)),
+    /// after it gives way to the node's own volume I/O, and on a rotating
+    /// disk it keeps to its share of the disk's time.
+    Background,
+    /// Work someone waits on, a copy's readback (#776): read straight
+    /// through, [`READ_AHEAD`] extents in flight. forge1's replication read
+    /// each 1 MiB extent of its fresh copies back as background work beside
+    /// a busy registry: up to 30 s of [`bgio::MAX_WAIT`] each, 1,477 s for a
+    /// 49 MB golden, 74–98% of its pass.
+    Now,
+}
+
+/// Extents a [`Pace::Now`] read keeps in flight.
+const READ_AHEAD: usize = 4;
+
 /// The sha256 of a sealed volume's content (see the module). Reads with no
-/// lock held but the volume manager's, briefly, to find the volume.
-///
-/// A background read (#475): before each extent it waits for the API's
-/// changes to be answered ([`bgio::wait_clear`](crate::volume::bgio)), after
-/// it gives way to the node's own volume I/O, and on a rotating disk it keeps
-/// to its share of the disk's time.
-pub async fn compute(vm: &TrackedMutex<VolumeManager>, id: VolumeId) -> anyhow::Result<Read> {
+/// lock held but the volume manager's, briefly, to find the volume, at the
+/// [`Pace`] asked.
+pub async fn compute(vm: &TrackedMutex<VolumeManager>, id: VolumeId, pace: Pace) -> anyhow::Result<Read> {
     use crate::volume::bgio;
+    use futures::StreamExt;
     let (dev, extent_size, capacity, gem) = {
         let m = vm.lock().await;
         let h = m.get_volume_handle(&id).ok_or_else(|| anyhow::anyhow!("volume {} is gone", id.0))?;
@@ -169,42 +185,66 @@ pub async fn compute(vm: &TrackedMutex<VolumeManager>, id: VolumeId) -> anyhow::
         g.volume_extents(&id).map(|it| it.map(|(v, _)| v).collect()).unwrap_or_default()
     };
     extents.sort_unstable();
+    let ranges: Vec<(u64, usize)> = extents
+        .into_iter()
+        .map(|e| e * extent_size)
+        .filter(|off| *off < capacity)
+        .map(|off| (off, extent_size.min(capacity - off) as usize))
+        .collect();
     let mut hash = Sha256::new();
     hash.update(SCHEME.as_bytes());
     hash.update(b"\n");
-    let mut buf = vec![0u8; extent_size as usize];
     let mut out = Read::default();
-    for e in extents {
-        let off = e * extent_size;
-        if off >= capacity {
-            continue;
-        }
-        let len = extent_size.min(capacity - off) as usize;
-        out.yielded += bgio::wait_clear(rotational).await;
-        let before = crate::volume::thin::FOREGROUND_IO.load(Relaxed);
-        let t = std::time::Instant::now();
-        dev.read(off, &mut buf[..len]).await.map_err(|err| anyhow::anyhow!("reading at {off}: {err}"))?;
-        let took = t.elapsed();
-        out.reading += took;
-        out.bytes += len as u64;
-        for (i, chunk) in buf[..len].chunks(CHUNK as usize).enumerate() {
+    let mut take = |off: u64, buf: &[u8], out: &mut Read| {
+        out.bytes += buf.len() as u64;
+        for (i, chunk) in buf.chunks(CHUNK as usize).enumerate() {
             if chunk.iter().all(|b| *b == 0) {
                 continue;
             }
             hash.update((off + i as u64 * CHUNK).to_le_bytes());
             hash.update(chunk);
         }
-        // Our own read counts once; anything more is the node's (#269's
-        // signal, as the flow-over reads it): give it the disk for as long
-        // as one of our reads takes. On a rotating disk, keep to the
-        // reader's share of it besides (#475).
-        let mut pause = bgio::duty_pause(took, rotational);
-        if crate::volume::thin::FOREGROUND_IO.load(Relaxed).saturating_sub(before) > 1 {
-            pause = pause.max(took.min(YIELD_MAX));
+    };
+    match pace {
+        Pace::Now => {
+            let t = std::time::Instant::now();
+            let dev = &dev;
+            let mut reads = futures::stream::iter(ranges)
+                .map(|(off, len)| async move {
+                    let mut buf = vec![0u8; len];
+                    dev.read(off, &mut buf).await.map_err(|err| anyhow::anyhow!("reading at {off}: {err}"))?;
+                    Ok::<_, anyhow::Error>((off, buf))
+                })
+                .buffered(READ_AHEAD);
+            while let Some(r) = reads.next().await {
+                let (off, buf) = r?;
+                take(off, &buf, &mut out);
+            }
+            out.reading = t.elapsed();
         }
-        if !pause.is_zero() {
-            tokio::time::sleep(pause).await;
-            out.yielded += pause;
+        Pace::Background => {
+            let mut buf = vec![0u8; extent_size as usize];
+            for (off, len) in ranges {
+                out.yielded += bgio::wait_clear(rotational).await;
+                let before = crate::volume::thin::FOREGROUND_IO.load(Relaxed);
+                let t = std::time::Instant::now();
+                dev.read(off, &mut buf[..len]).await.map_err(|err| anyhow::anyhow!("reading at {off}: {err}"))?;
+                let took = t.elapsed();
+                out.reading += took;
+                take(off, &buf[..len], &mut out);
+                // Our own read counts once; anything more is the node's (#269's
+                // signal, as the flow-over reads it): give it the disk for as long
+                // as one of our reads takes. On a rotating disk, keep to the
+                // reader's share of it besides (#475).
+                let mut pause = bgio::duty_pause(took, rotational);
+                if crate::volume::thin::FOREGROUND_IO.load(Relaxed).saturating_sub(before) > 1 {
+                    pause = pause.max(took.min(YIELD_MAX));
+                }
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                    out.yielded += pause;
+                }
+            }
         }
     }
     out.sha256 = hash.finalize().into();
@@ -240,7 +280,7 @@ pub async fn digest_sealed(vm: &TrackedMutex<VolumeManager>) -> usize {
     let mut run = Run::start("digester", ids.len());
     let mut done = 0;
     for id in ids {
-        match compute(vm, id).await {
+        match compute(vm, id, Pace::Background).await {
             Ok(r) => {
                 run.add(&r);
                 // Taken of this copy just now: intact here. A copy of it
@@ -285,7 +325,7 @@ pub async fn check_unchecked(vm: &TrackedMutex<VolumeManager>) -> Checked {
             Some(h) => h.name().await,
             None => continue,
         };
-        let r = compute(vm, id).await;
+        let r = compute(vm, id, Pace::Background).await;
         if let Ok(r) = &r {
             run.add(r);
         }
@@ -503,6 +543,33 @@ mod tests {
         vm.lock().await.set_origin(r, crate::volume::metadata::Origin::Release);
         vm.lock().await.seal_volume(r, None).await.unwrap();
         assert_eq!(vm.lock().await.digests_waiting(), 0, "a release's volume is not digested from its own copy");
+    }
+
+    /// #776: a copy's readback (`Pace::Now`) hashes as the digester does,
+    /// and goes on while the API is busy: forge1's waited 30 s an extent.
+    #[tokio::test]
+    async fn a_readback_hashes_the_same_and_never_waits_on_a_busy_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vm, _dev) = manager(&dir).await;
+        let id = vm.lock().await.create_volume_any("copy", 12 * SLOT).await.unwrap();
+        let mut chunks = Vec::new();
+        for e in [0u64, 1, 2, 4, 5, 7, 9, 10, 11] {
+            let bytes = vec![(e as u8).wrapping_mul(37) | 1; SLOT as usize];
+            write(&vm, id, e * SLOT, &bytes).await;
+            chunks.push((e * SLOT, bytes));
+        }
+        let want = expected(&chunks);
+        // An API call that changes something, served throughout.
+        let busy = crate::volume::bgio::begin();
+        let t = std::time::Instant::now();
+        let now = compute(&vm, id, Pace::Now).await.unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "never waits on the API: {:?}", t.elapsed());
+        assert_eq!(now.sha256, want, "the scheme's digest, extents in order");
+        assert_eq!(now.bytes, 9 * SLOT);
+        assert!(now.yielded.is_zero());
+        drop(busy);
+        let bg = compute(&vm, id, Pace::Background).await.unwrap();
+        assert_eq!(bg.sha256, want, "the same as the background digester's");
     }
 
     /// #384: a copy that came with a digest is read against it: intact when
