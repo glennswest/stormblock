@@ -1469,31 +1469,34 @@ async fn a_sealed_volume_carries_its_sealers_provenance_set_once() {
         }
     };
     assert_eq!(put(NODE, json!({ "provenance": p })).await.0, 409);
-    // Sealed by the node token (the builder's path: create, write, seal).
-    let (s, b) = call_text(&n, M::POST, &format!("/volumes/{id}/seal"), Some(NODE), Some(json!({ "force": true }))).await;
+    // Sealed by a storage admin's bearer (the builder's path: create,
+    // write, seal; a seal is the admin's, #274: never the node token).
+    assert_eq!(call(&n, M::POST, &format!("/volumes/{id}/seal"), Some(NODE), Some(json!({ "force": true }))).await, 401);
+    let (s, b) = call_text(&n, M::POST, &format!("/volumes/{id}/seal"), Some("alice-k8s"), Some(json!({ "force": true }))).await;
     assert_eq!(s, 200, "{b}");
     let v = get(id.clone()).await;
-    assert_eq!(v["sealed_by"], "node-token", "{v}");
+    assert_eq!(v["sealed_by"], "kubernetes:alice", "{v}");
     assert!(v.get("provenance").is_none(), "none yet: {v}");
     // Only its sealer records it: not the admin, not a storage user.
     let (s, b) = put(ADMIN, json!({ "provenance": p })).await;
     assert_eq!(s, 403, "{b}");
-    assert!(b.contains("sealed by node-token"), "{b}");
+    assert!(b.contains("sealed by kubernetes:alice"), "{b}");
     assert_eq!(put("user-k8s", json!({ "provenance": p })).await.0, 403);
-    assert_eq!(put(NODE, json!({ "provenance": { "bad key": "x" } })).await.0, 400);
-    let (s, b) = put(NODE, json!({ "provenance": p })).await;
+    assert_eq!(put(NODE, json!({ "provenance": p })).await.0, 403);
+    assert_eq!(put("alice-k8s", json!({ "provenance": { "bad key": "x" } })).await.0, 400);
+    let (s, b) = put("alice-k8s", json!({ "provenance": p })).await;
     assert_eq!(s, 200, "{b}");
     let r: Value = serde_json::from_str(&b).unwrap();
-    assert_eq!((r["recorded_by"].as_str(), r["provenance"].clone()), (Some("node-token"), p.clone()), "{r}");
+    assert_eq!((r["recorded_by"].as_str(), r["provenance"].clone()), (Some("kubernetes:alice"), p.clone()), "{r}");
     // Served on the volume and the listing, beside its seal.
     let v = get(id.clone()).await;
     assert_eq!(v["provenance"], p, "{v}");
     let list: Value = c.get(format!("{}/volumes", n.base)).bearer_auth(NODE).send().await.unwrap().json().await.unwrap();
     let item = list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.as_str()).unwrap();
-    assert_eq!((item["provenance"].clone(), item["sealed_by"].clone()), (p.clone(), json!("node-token")), "{item}");
+    assert_eq!((item["provenance"].clone(), item["sealed_by"].clone()), (p.clone(), json!("kubernetes:alice")), "{item}");
     // Once: the same again is no change; another map is a conflict.
-    assert_eq!(put(NODE, json!({ "provenance": p })).await.0, 200);
-    let (s, b) = put(NODE, json!({ "provenance": { "commit": "fffffff" } })).await;
+    assert_eq!(put("alice-k8s", json!({ "provenance": p })).await.0, 200);
+    let (s, b) = put("alice-k8s", json!({ "provenance": { "commit": "fffffff" } })).await;
     assert_eq!(s, 409, "{b}");
     assert_eq!(get(id.clone()).await["provenance"], p, "unchanged");
     // The first MiB's sha256, against what the builder wrote.
