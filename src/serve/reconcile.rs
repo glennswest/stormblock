@@ -22,7 +22,7 @@
 //!   has disconnected or the grace period expires, and only then is an
 //!   ephemeral clone garbage-collected.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -411,17 +411,35 @@ pub async fn pass(ctx: &Arc<ServeContext>) -> anyhow::Result<()> {
         // an initiator that never lets go.
         let live = match row.protocol {
             WireProto::Nvmeof => {
-                let subs = ctx.subsystems.lock().await;
-                match subs.get(&row.export_id) {
+                let mut subs = ctx.subsystems.lock().await;
+                let shared = held_by_another(&subs, &row.export_id);
+                let live = match subs.get_mut(&row.export_id) {
+                    // Another export of the volume serves its subsystem now
+                    // (#818): this one lets go at once and the subsystem
+                    // stays open, admitting that export's hosts. Closing it
+                    // here refused the new export's first Connect.
+                    Some(s) if shared => {
+                        s.draining = true;
+                        Some(0)
+                    }
                     // The subsystem, not the listener others share (#188):
                     // it takes no new Connect, so 0 means finished.
                     Some(s) => {
+                        s.draining = true;
                         s.sub.stop_accepting();
                         Some(s.sub.live_connections())
                     }
                     // Nothing is attached to a target that no longer exists.
                     None => Some(0),
+                };
+                if shared {
+                    if let Some(me) = subs.get(&row.export_id) {
+                        if let Some(a) = live_access(&subs, &me.nqn) {
+                            me.sub.set_access(a);
+                        }
+                    }
                 }
+                live
             }
             // iSCSI keeps the old inference for now: its target has a session
             // registry of its own, and the same fix belongs there rather than
@@ -467,8 +485,16 @@ pub async fn pass(ctx: &Arc<ServeContext>) -> anyhow::Result<()> {
         drop(w);
         ctx.drain_deadlines.lock().await.remove(&row.export_id);
         // Stop advertising it. An address that outlives what it names is how
-        // a consumer attaches someone else's volume (#96, #98).
-        ctx.state.nvme_portals.write().await.remove(&row.volume_id);
+        // a consumer attaches someone else's volume (#96, #98). Unless another
+        // export of the volume serves the same subsystem (#818): the address
+        // is still true, and it is that export's.
+        let still_served = match row.nqn.as_deref() {
+            Some(nqn) => ctx.subsystems.lock().await.values().any(|s| s.nqn == nqn),
+            None => false,
+        };
+        if !still_served {
+            ctx.state.nvme_portals.write().await.remove(&row.volume_id);
+        }
         dirty = true;
         tracing::info!(
             "export {} withdrawn — {} released, port {} closed",
@@ -716,21 +742,55 @@ async fn start_subsystem(
         None if ctx.cfg.allow_any_host => crate::target::nvmeof::HostAccess::Any,
         None => crate::target::nvmeof::HostAccess::none(),
     };
-    let sub = target.ensure_subsystem(&nqn, access.clone());
-    sub.set_access(access);
+    // Every export of a volume is the one subsystem its NQN names (#818):
+    // it admits the hosts of each export that is not being withdrawn, and an
+    // earlier export's drain, which stopped it taking Connects, is over —
+    // this export serves it from the moment it is active.
+    let admitted = live_access(&subs, &nqn).map(|a| a.union(&access)).unwrap_or_else(|| access.clone());
+    let held = subs.values().any(|s| s.nqn == nqn);
+    let sub = target.ensure_subsystem(&nqn, admitted.clone());
+    sub.set_access(admitted);
+    sub.resume_accepting();
     // Namespace 1: the only namespace this subsystem will ever have.
     if !sub.add_namespace_at(1, dev.clone(), false).await && !sub.serves(dev.id().uuid).await {
-        target.remove_subsystem(&nqn);
+        if !held {
+            target.remove_subsystem(&nqn);
+        }
         anyhow::bail!("{nqn}: namespace 1 is another volume's");
     }
-    subs.insert(row.export_id, Subsystem { sub, port, nqn });
+    subs.insert(row.export_id, Subsystem { sub, port, nqn, access, draining: false });
     Ok(())
+}
+
+/// Whether an export other than `id` that is not being withdrawn holds the
+/// subsystem `id` holds (#818).
+fn held_by_another(subs: &HashMap<Uuid, Subsystem>, id: &Uuid) -> bool {
+    let Some(me) = subs.get(id) else { return false };
+    subs.iter().any(|(k, s)| k != id && s.nqn == me.nqn && !s.draining)
+}
+
+/// The hosts the exports holding `nqn` that are not being withdrawn admit,
+/// together; `None` when there is no such export.
+fn live_access(subs: &HashMap<Uuid, Subsystem>, nqn: &str) -> Option<crate::target::nvmeof::HostAccess> {
+    subs.values()
+        .filter(|s| s.nqn == nqn && !s.draining)
+        .map(|s| s.access.clone())
+        .reduce(|a, b| a.union(&b))
 }
 
 /// Withdraw an export's subsystem: its namespace first (a removal waits for
 /// what is in flight, #83), then the subsystem.
 async fn stop_subsystem(ctx: &Arc<ServeContext>, export_id: &Uuid) {
-    if let Some(s) = ctx.subsystems.lock().await.remove(export_id) {
+    let mut subs = ctx.subsystems.lock().await;
+    if let Some(s) = subs.remove(export_id) {
+        // Another export of the volume still holds it (#818): its namespace
+        // and its NQN are that export's now. Removing them here took a
+        // subsystem away a moment after a new export had been answered with
+        // it, and that export's host found "unknown subsystem".
+        if subs.values().any(|o| o.nqn == s.nqn) {
+            tracing::debug!("nvme subsystem {} kept: another export of the volume holds it", s.nqn);
+            return;
+        }
         s.sub.remove_namespace(1).await;
         if let Some(l) = ctx.nvme_listener.lock().await.as_ref() {
             l.target.remove_subsystem(&s.nqn);

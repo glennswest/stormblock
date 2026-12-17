@@ -1865,8 +1865,19 @@ without any option. See [docs/nvme-access.md](docs/nvme-access.md).
 curl -X POST http://node:9090/api/v1/exports \
   -H 'Content-Type: application/json' \
   -d '{"volume_id":"<uuid>","protocol":"nvmeof","host_nqn":"nqn.2014-08.org.nvmexpress:uuid:…","dhchap":true}'
-# → {"nqn":"nqn.…:host:1f2e…","port":4420,"nsid":1,"dhchap_secret":"DHHC-1:01:…:",…}
+# → {"nqn":"nqn.…:host:1f2e…","traddr":"10.0.0.5","port":4420,
+#    "portals":["10.0.0.5:4420"],"nsid":1,"dhchap_secret":"DHHC-1:01:…:",…}
 ```
+
+The subsystem is served before the answer goes, at `traddr:port` (#818): the
+target's advertised address (the storage network's when there is one), not
+the address the API was reached at. `portals` lists every storage NIC's
+address. `GET /api/v1/exports` and `…/{id}` carry the same. A Connect to a
+subsystem the target does not have, or to one being withdrawn, is refused with
+*Connect Invalid Parameters* (SCT 1, SC 0x82), naming SUBNQN in DW0
+(IATTR/IPO). Linux logs it as "Connect Invalid Data Parameter, subsysnqn"; it
+is never 0x180 ("Connect incompatible format"). A host it does not admit gets
+*Connect Invalid Host* (0x84, HOSTNQN).
 
 **Large PDUs, one write each (#808: BIG TCP).** Every data PDU goes to the
 socket as one vectored write: header, header digest, data and data digest.

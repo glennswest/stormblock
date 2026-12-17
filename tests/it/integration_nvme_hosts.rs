@@ -216,6 +216,54 @@ async fn a_host_sees_only_what_was_attached_to_it() {
     assert!(discover(n.nvme, H1).await.is_empty());
 }
 
+/// Connect Invalid Parameters: SCT 1, SC 0x82 (#818), never 0x180.
+const INVALID_PARAMETERS: u16 = 0x182;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_is_served_at_the_address_its_answer_names_the_moment_it_answers() {
+    // #818: `POST /api/v1/exports` answers with the subsystem live and the
+    // address to dial; an unknown subsystem is refused as Connect Invalid
+    // Parameters at SUBNQN, a host not admitted as Invalid Host at HOSTNQN.
+    let dir = TempDir::new().unwrap();
+    let n = node(&dir, false).await;
+    let r = reqwest::Client::new()
+        .post(format!("{}/api/v1/exports", n.api))
+        .json(&serde_json::json!({"volume_id": n.clone_a, "protocol": "nvmeof", "host_nqn": H1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let e: serde_json::Value = r.json().await.unwrap();
+    let nqn = e["nqn"].as_str().unwrap().to_string();
+    let traddr = e["traddr"].as_str().expect("the answer names the address to dial").to_string();
+    let port = e["port"].as_u64().unwrap() as u16;
+    assert_eq!(format!("{traddr}:{port}"), n.nvme.to_string(), "{e}");
+    assert_eq!(e["portals"], serde_json::json!([n.nvme.to_string()]), "{e}");
+
+    // No wait: the first Connect after the answer is taken.
+    let at: SocketAddr = format!("{traddr}:{port}").parse().unwrap();
+    let (_, status, _) = connect_as(at, &nqn, H1).await;
+    assert_eq!(status, 0, "the subsystem the answer names is served at the address it names");
+
+    // The record says the same, and so does the listing.
+    let id = e["id"].as_str().unwrap();
+    let g: serde_json::Value =
+        reqwest::get(format!("{}/api/v1/exports/{id}", n.api)).await.unwrap().json().await.unwrap();
+    assert_eq!((g["nqn"].as_str(), g["traddr"].as_str(), g["port"].as_u64()), (Some(nqn.as_str()), Some(traddr.as_str()), Some(port as u64)), "{g}");
+    let l: serde_json::Value = reqwest::get(format!("{}/api/v1/exports", n.api)).await.unwrap().json().await.unwrap();
+    assert_eq!(l["items"][0]["traddr"].as_str(), Some(traddr.as_str()), "{l}");
+
+    // A subsystem nobody made: Invalid Parameters, the field SUBNQN.
+    let (dw0, status, _) = connect_as(at, "nqn.2026-09.test:nothing", H1).await;
+    assert_eq!(status & !DNR, INVALID_PARAMETERS, "status {status:#x}");
+    assert_ne!(status & DNR, 0);
+    assert_eq!(dw0, (1 << 16) | 256, "IATTR: in the Connect data; IPO: SUBNQN's offset");
+    // A host it does not admit: Invalid Host, the field HOSTNQN.
+    let (dw0, status, _) = connect_as(at, &nqn, H2).await;
+    assert_eq!(status & !DNR, INVALID_HOST, "status {status:#x}");
+    assert_eq!(dw0, (1 << 16) | 512);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attach_that_names_no_host_is_refused_on_a_closed_node() {
     let dir = TempDir::new().unwrap();

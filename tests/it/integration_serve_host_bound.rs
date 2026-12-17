@@ -376,3 +376,91 @@ async fn a_claims_subsystem_is_served_on_the_one_serve_listener() {
     want.sort();
     assert_eq!(seen, want, "discovery shows H1 what it may connect to");
 }
+
+/// #818 (forge1, 2026-12-17): sbregistry withdrew a golden's export and made
+/// another of the same volume a moment later. The two share the volume's
+/// subsystem (`…:vol-<id>`), and the first one's drain shut it to new
+/// Connects, then its release took it off the listener: the new export,
+/// answered ACTIVE, was "unknown subsystem" 50 ms later. A new export of the
+/// volume now serves the subsystem from its answer on; the old one lets go
+/// without touching it, and only the new export's hosts get in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_export_of_a_volume_is_served_while_its_old_export_drains() {
+    let dir = TempDir::new().unwrap();
+    let s = serve(&dir, None, false).await;
+    let client = reqwest::Client::new();
+    let vol = s.vols[0];
+    let (st, a) = export(&s, serde_json::json!({"volume_id": vol, "protocol": "nvme-tcp", "host_nqn": H1})).await;
+    assert_eq!(st, 201, "{a}");
+    let port = a["attach"]["port"].as_u64().unwrap() as u16;
+    let nqn = a["attach"]["nqn"].as_str().unwrap().to_string();
+    let old: Uuid = a["export_id"].as_str().unwrap().parse().unwrap();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    // H1 holds a controller, so the old export drains rather than ending.
+    let mut held = NvmeofInitiator::connect(addr).await.unwrap();
+    held.ic_handshake().await.unwrap();
+    assert_eq!(held.fabric_connect_raw(&nqn, H1, 0).await.unwrap().1, 0);
+    let r = client.delete(format!("{}/serve/v1/exports/{old}", s.api)).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let state_of = |id: Uuid| {
+        let ctx = s.ctx.clone();
+        async move { ctx.wiring.lock().await.exports.iter().find(|r| r.export_id == id).map(|r| r.state) }
+    };
+    assert_eq!(state_of(old).await, Some(WireState::Draining));
+
+    // A new export of the same volume, for H2: the same subsystem, and the
+    // first Connect after the answer is taken.
+    let (st, b) = export(&s, serde_json::json!({"volume_id": vol, "protocol": "nvme-tcp", "host_nqn": H2})).await;
+    assert_eq!(st, 201, "{b}");
+    assert_eq!(b["attach"]["nqn"].as_str(), Some(nqn.as_str()), "one subsystem a volume: {b}");
+    let dev = NvmeofDevice::connect(&spec(port, &nqn, H2)).await.expect("the new export's host connects at once");
+    dev.write(0, &vec![7u8; 4096]).await.unwrap();
+
+    // The old export has let go, the subsystem stayed, and the address is
+    // still advertised for the volume.
+    for _ in 0..3 {
+        stormblock::serve::reconcile::pass(&s.ctx).await.unwrap();
+    }
+    assert!(
+        !matches!(state_of(old).await, Some(WireState::Draining | WireState::Active)),
+        "the old export is withdrawn"
+    );
+    let listener = s.ctx.nvme_listener.lock().await.as_ref().unwrap().target.clone();
+    assert!(listener.subsystem(&nqn).is_some(), "the subsystem stays for the new export");
+    assert!(s.ctx.state.nvme_portals.read().await.contains_key(&vol), "the volume is still advertised");
+    let again = NvmeofDevice::connect(&spec(port, &nqn, H2)).await.expect("still served after the old export's release");
+    let mut back = vec![0u8; 4096];
+    again.read(0, &mut back).await.unwrap();
+    assert_eq!(back, vec![7u8; 4096]);
+    // Only the new export's host gets in now.
+    let mut late = NvmeofInitiator::connect(addr).await.unwrap();
+    late.ic_handshake().await.unwrap();
+    let (dw0, st) = late.fabric_connect_raw(&nqn, H1, 0).await.unwrap();
+    assert_eq!(st & !0x4000, 0x184, "H1's export is gone: {st:#x}");
+    assert_eq!(dw0, (1 << 16) | 512);
+    drop(held);
+
+    // The last export of the volume withdrawn: the subsystem goes, and an
+    // unknown subsystem is Connect Invalid Parameters at SUBNQN.
+    let new = {
+        let w = s.ctx.wiring.lock().await;
+        w.exports.iter().find(|r| r.volume_id == vol && r.state == WireState::Active).unwrap().export_id
+    };
+    drop(dev);
+    drop(again);
+    client.delete(format!("{}/serve/v1/exports/{new}", s.api)).send().await.unwrap();
+    for _ in 0..50 {
+        stormblock::serve::reconcile::pass(&s.ctx).await.unwrap();
+        if listener.subsystem(&nqn).is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(listener.subsystem(&nqn).is_none(), "the last holder's release takes it away");
+    let mut gone = NvmeofInitiator::connect(addr).await.unwrap();
+    gone.ic_handshake().await.unwrap();
+    let (dw0, st) = gone.fabric_connect_raw(&nqn, H2, 0).await.unwrap();
+    assert_eq!(st & !0x4000, 0x182, "{st:#x}");
+    assert_eq!(dw0, (1 << 16) | 256);
+}

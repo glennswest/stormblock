@@ -4,6 +4,15 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-17
+- **fix:** #818, NVMe/TCP exports on forge1 (stormcentral#2238, #2239): "unknown subsystem", reported as Connect Incompatible Format.
+  - **A new `/serve/v1` export of a volume is served while its old export drains.** Exports of a volume share its subsystem (`…:vol-<id>`). When sbregistry withdrew a golden's export and made another, the old export's drain shut the subsystem to new Connects, and its release removed namespace 1, the subsystem and the volume's advertised portal. The new export, answered `ACTIVE`, was "unknown subsystem" 50 ms later (forge1 syslog 14:45:48–49, every metagolden adoption).
+  - Now a new export takes the subsystem over: Connects again, its hosts admitted (every live export's, together). The old export lets go without touching it, and the subsystem goes with its last holder (`serve::reconcile`, `ctx::Subsystem.{access, draining}`, `HostAccess::union`, `Subsystem::resume_accepting`).
+  - **`POST /api/v1/exports` names the address to dial**: `traddr` (the target's advertised address) and `portals` (every storage NIC's `address:port`) beside `nqn` and `port`; `GET /api/v1/exports` and `…/{id}` carry them too.
+  - The subsystem was already live before the answer. The stormcentral#2239 export was answered by the old forge (its `nqn.2026-09.lo.g16:stormcos` prefix; forge1-p2's is `nqn.2026-08.lo.storm:forge1-p2`, and forge1-p2 logged no `POST /api/v1/exports` until 15:06), and the host dialled forge1. `traddr` says which machine.
+  - **A refused Connect says what is wrong.** An unknown or withdrawn subsystem is Connect Invalid Parameters (SCT 1, SC 0x82, DNR), with DW0 IATTR/IPO naming SUBNQN; an unadmitted host is Connect Invalid Host (0x84), naming HOSTNQN. Until now it was 0x80, which Linux prints as "Connect incompatible format". This covers the engine target and `stormblock-nvmeof`'s server (`fabric::SC_CONNECT_INVALID_PARAMETERS`, `fabric::invalid_connect_data`).
+  - Tests: `integration_serve_host_bound::a_new_export_of_a_volume_is_served_while_its_old_export_drains`, `integration_nvme_hosts::an_export_is_served_at_the_address_its_answer_names_the_moment_it_answers`.
+
 ### 2026-12-16
 - **feat:** #816, provenance on a sealed volume (stormcentral#2232; owner: every image built on forge1 proves its own origin without stormcentral's database).
   - The seal keeps who sealed it (`sealed_by`: a named forge client by its name, a Kubernetes user, `admin-token` or an admin certificate; a seal is the admin's, #274; `mgmt::auth::Tier` names the tier an ordinary call, such as the provenance `PUT`, came in on).

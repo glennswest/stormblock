@@ -36,6 +36,16 @@ pub struct ExportResponse {
     pub nqn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// The address to dial (#818): the target's advertised address, the
+    /// storage network's when there is one. A client of a node with several
+    /// addresses, or of a forge with several nodes, dials this, not the
+    /// address it reached the API at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traddr: Option<String>,
+    /// Every `address:port` the target is reached at, one a storage NIC
+    /// (#90), the first being `traddr:port`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub portals: Vec<String>,
     /// The only host that may connect, when one was named (#210).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_nqn: Option<String>,
@@ -63,6 +73,8 @@ fn export_to_response(e: &ExportEntry) -> ExportResponse {
     ExportResponse {
         nqn: e.subsystem.clone(),
         port: None,
+        traddr: None,
+        portals: Vec::new(),
         host_nqn: e.host_nqn.clone(),
         dhchap_secret: None,
         id: e.id,
@@ -78,10 +90,45 @@ fn export_to_response(e: &ExportEntry) -> ExportResponse {
     }
 }
 
+/// Where an engine NVMe-oF export is dialled (#818): the subsystem, the
+/// port, the address and every portal of the target serving it. Nothing for
+/// iSCSI, for `/serve/v1`'s own exports (their answer names their portal) or
+/// when no target runs.
+fn with_portal(mut r: ExportResponse, e: &ExportEntry, target: Option<&crate::target::nvmeof::NvmeofTarget>) -> ExportResponse {
+    let Some(t) = target else { return r };
+    if e.protocol != ExportProtocol::Nvmeof || e.serve || e.nsid.is_none() {
+        return r;
+    }
+    if r.nqn.is_none() {
+        r.nqn = Some(t.default_subsystem().nqn().to_string());
+    }
+    let (traddr, port, portals) = portal_of(t);
+    r.port = Some(port);
+    r.traddr = traddr;
+    r.portals = portals;
+    r
+}
+
+/// The target's advertised address (none when it is a wildcard nobody can
+/// dial), its port, and every `address:port` it serves on.
+fn portal_of(t: &crate::target::nvmeof::NvmeofTarget) -> (Option<String>, u16, Vec<String>) {
+    let adv = t.advertised();
+    let traddr = (!adv.ip().is_unspecified()).then(|| adv.ip().to_string());
+    let portals = t
+        .advertised_all()
+        .into_iter()
+        .filter(|a| !a.ip().is_unspecified())
+        .map(|a| a.to_string())
+        .collect();
+    (traddr, adv.port(), portals)
+}
+
 async fn list_exports(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "exports", "method" => "list").increment(1);
+    let target = state.nvmeof_target.read().await.as_ref().cloned();
     let exports = state.exports.read().await;
-    let items: Vec<ExportResponse> = exports.iter().map(export_to_response).collect();
+    let items: Vec<ExportResponse> =
+        exports.iter().map(|e| with_portal(export_to_response(e), e, target.as_deref())).collect();
     let count = items.len();
     Json(ListResponse { items, count })
 }
@@ -96,9 +143,10 @@ async fn get_export(
         Err(_) => return ApiError::bad_request(format!("invalid UUID: {id}")),
     };
 
+    let target = state.nvmeof_target.read().await.as_ref().cloned();
     let exports = state.exports.read().await;
     match exports.iter().find(|e| e.id == uuid) {
-        Some(e) => Json(export_to_response(e)).into_response(),
+        Some(e) => Json(with_portal(export_to_response(e), e, target.as_deref())).into_response(),
         None => ApiError::not_found(format!("export {uuid} not found")),
     }
 }
@@ -409,7 +457,7 @@ async fn create_export(
                     match crate::mgmt::nvme_hosts::attach_for_host(&state, req.volume_id, host, sealed, req.dhchap, Some(&holder)).await {
                         Ok(a) => {
                             nsid = Some(a.nsid);
-                            nqn_port = Some((a.nqn.clone(), target.advertised().port()));
+                            nqn_port = Some((a.nqn.clone(), portal_of(&target)));
                             subsystem = Some(a.nqn);
                             host_nqn = Some(a.host_nqn);
                             secret = a.dhchap_secret;
@@ -438,7 +486,7 @@ async fn create_export(
                     // not share an NSID (#139).
                     let id = target.add_namespace_next(device).await;
                     nsid = Some(id);
-                    nqn_port = Some((target.default_subsystem().nqn().to_string(), target.advertised().port()));
+                    nqn_port = Some((target.default_subsystem().nqn().to_string(), portal_of(&target)));
                     status = ExportStatus::Active;
                 }
                 (None, _) => {
@@ -462,9 +510,14 @@ async fn create_export(
     };
 
     let mut resp = export_to_response(&entry);
-    if let Some((nqn, port)) = nqn_port {
+    // The subsystem is live on the target before this answer goes (#818):
+    // `attach_for_host` and `add_namespace_next` put it there synchronously,
+    // so the host may dial `traddr:port` the moment it reads this.
+    if let Some((nqn, (traddr, port, portals))) = nqn_port {
         resp.nqn = Some(nqn);
         resp.port = Some(port);
+        resp.traddr = traddr;
+        resp.portals = portals;
     }
     resp.dhchap_secret = secret;
 

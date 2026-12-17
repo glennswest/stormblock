@@ -12,6 +12,25 @@ pub const FCTYPE_PROPERTY_GET: u8 = 0x04;
 /// NVMe opcode for fabric commands.
 pub const NVME_FABRIC_OPC: u8 = 0x7F;
 
+/// Connect status, SCT 1: Connect Invalid Parameters (#818). 0x80 is
+/// Connect Incompatible Format, which Linux prints as "Connect incompatible
+/// format" and which sent the diagnosis of an unknown subsystem astray.
+pub const SC_CONNECT_INVALID_PARAMETERS: u8 = 0x82;
+/// Connect status, SCT 1: Connect Invalid Host.
+pub const SC_CONNECT_INVALID_HOST: u8 = 0x84;
+/// Where SUBNQN sits in the Connect data.
+pub const CONNECT_DATA_SUBNQN: u16 = 256;
+/// Where HOSTNQN sits in the Connect data.
+pub const CONNECT_DATA_HOSTNQN: u16 = 512;
+
+/// DW0 of a Connect refused with Connect Invalid Parameters or Invalid Host:
+/// IATTR (bit 16) says the parameter is in the Connect data, IPO (bits 15:0)
+/// its byte offset there. Linux reads it to name the field ("Connect Invalid
+/// Data Parameter, subsysnqn …").
+pub fn invalid_connect_data(offset: u16) -> u32 {
+    (1 << 16) | offset as u32
+}
+
 /// 1024-byte Connect command data.
 #[derive(Debug)]
 pub struct ConnectData {

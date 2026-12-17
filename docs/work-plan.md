@@ -165,6 +165,12 @@ The owner: "the composed, would you not put the parts first, then the top level 
 ## #813: a by-name pull counted a failure by the mirror (2026-12-16, P1)
 forge1: 12 `fstemplate-img-*-root-raw` failed "a different volume of this name is here" in one 161-min pass. On forge they are sealed blanks of 316 MiB with no seal digest. The pass's index of local volumes was read at its start, while the release-first pull still had them unsealed, and never again. Now a name match is read again when reached; a pull's copy in flight is left to the next pass; a size rounded to an extent is the same; a mismatch says why.
 
+## #818: exports on forge1 "unknown subsystem" (2026-12-17)
+stormcentral#2238/#2239. From forge1-p2's syslog, two different faults:
+1. **The stormcentral#2239 export was made on the old forge.** Its subsystem had the old forge's prefix (`nqn.2026-09.lo.g16:stormcos:host:…`; forge1-p2's is `nqn.2026-08.lo.storm:forge1-p2`), forge1-p2 logged no `POST /api/v1/exports` until 15:06, and the host dialled forge1 (.203). The engine already puts the subsystem on the target before answering. The fix on this side: the answer names `traddr` and `portals`, so the client dials the machine that made it. stormcentral has to send the export to forge1 (its 15:06+ `POST`s are 404, volumes it is asking forge1 for that are on forge).
+2. **The `/serve/v1` race (sbregistry, every few minutes).** A withdraw and a new export of the same volume share `…:vol-<id>`. The old export's drain closed the subsystem to Connects, and its release removed it, under the new export. Fixed in `serve::reconcile`: the subsystem is held by every export of the volume, the new one reopens it, the old one lets go without touching it, and the last holder removes it.
+3. Connect refusals: 0x182 at SUBNQN / 0x184 at HOSTNQN (IATTR/IPO in DW0), never 0x180.
+
 ## #816: provenance on a sealed volume (2026-12-16)
 stormcentral#2232: stormcentral seals component and stage images on forge1 through the volume path and could record no provenance there (only `POST /api/v1/goldens` filled one). Now the seal keeps its sealer, and the sealer records `{repo, commit, build_id, build_vm, template, template_sha256, stormcentral_version, crates_csv_sha256}` once (`PUT …/provenance` or in the seal), served on the volume and the listing; `digest?bytes=N` gives the first N bytes' sha256 for stormcentral#2231's verify. Kept in `<data_dir>/provenance.json` rather than the volume record: no metadata format change.
 

@@ -201,6 +201,24 @@ impl HostAccess {
     pub fn is_any(&self) -> bool {
         matches!(self, HostAccess::Any)
     }
+
+    /// Every host either admits (#818: exports of one volume share its
+    /// subsystem). A host in both keeps the key the first gives it, or the
+    /// second's when the first has none.
+    pub fn union(self, other: &HostAccess) -> HostAccess {
+        match (self, other) {
+            (HostAccess::Any, _) | (_, HostAccess::Any) => HostAccess::Any,
+            (HostAccess::Hosts(mut a), HostAccess::Hosts(b)) => {
+                for (h, k) in b {
+                    let e = a.entry(h.clone()).or_insert(None);
+                    if e.is_none() {
+                        *e = k.clone();
+                    }
+                }
+                HostAccess::Hosts(a)
+            }
+        }
+    }
 }
 
 /// One namespace of a subsystem.
@@ -300,6 +318,12 @@ impl Subsystem {
     /// Refuse new Connects; the ones in hand go on (#188). Idempotent.
     pub fn stop_accepting(&self) {
         self.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Take Connects again (#818): a new export of the volume whose earlier
+    /// export was draining this subsystem serves it from now.
+    pub fn resume_accepting(&self) {
+        self.accepting.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn is_accepting(&self) -> bool {
@@ -594,8 +618,15 @@ impl Session {
     }
 }
 
-/// Connect status: the host is not allowed on this subsystem (SCT 1, SC 0x84).
-const SC_CONNECT_INVALID_HOST: u8 = 0x84;
+/// A refused Connect (#818): SCT 1, DNR, `sc`, and DW0 naming the Connect
+/// data field at fault (IATTR/IPO), so the host's log names it: an unknown or
+/// withdrawn subsystem is Connect Invalid Parameters at SUBNQN (0x182), never
+/// Connect Incompatible Format (0x180).
+fn refuse_connect(cid: u16, sc: u8, at: u16) -> NvmeCqe {
+    let mut cqe = NvmeCqe::error_dnr(cid, 0, 0, 1, sc);
+    cqe.set_dw0(invalid_connect_data(at));
+    cqe
+}
 /// Command status: authentication required first (SCT 1, SC 0x91).
 const SC_AUTH_REQUIRED: u8 = 0x91;
 /// Connect response DW0: authentication required (ATR), as Linux reads it.
@@ -1246,7 +1277,7 @@ impl NvmeofTarget {
             // A subsystem this target has, or nothing.
             let Some(sub) = self.subsystem(&connect.subnqn) else {
                 tracing::warn!("NVMe-oF: {peer} ({}) asked for unknown subsystem '{}'", connect.hostnqn, connect.subnqn);
-                let cqe = NvmeCqe::error_dnr(sqe.cid(), 0, 0, 1, 0x80); // Connect Invalid Parameters
+                let cqe = refuse_connect(sqe.cid(), SC_CONNECT_INVALID_PARAMETERS, CONNECT_DATA_SUBNQN);
                 pdu::write_capsule_resp(writer, &cqe, hdgst).await?;
                 return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "unknown NQN"));
             };
@@ -1258,7 +1289,7 @@ impl NvmeofTarget {
                     "NVMe-oF: refused {peer}: host '{}' is not allowed on '{}'",
                     connect.hostnqn, connect.subnqn
                 );
-                let cqe = NvmeCqe::error_dnr(sqe.cid(), 0, 0, 1, SC_CONNECT_INVALID_HOST);
+                let cqe = refuse_connect(sqe.cid(), SC_CONNECT_INVALID_HOST, CONNECT_DATA_HOSTNQN);
                 pdu::write_capsule_resp(writer, &cqe, hdgst).await?;
                 return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "host not allowed"));
             };
@@ -1266,7 +1297,7 @@ impl NvmeofTarget {
             // attached finishes, nothing else arrives.
             if !sub.is_accepting() {
                 tracing::info!("NVMe-oF: refused {peer}: '{}' is being withdrawn", connect.subnqn);
-                let cqe = NvmeCqe::error_dnr(sqe.cid(), 0, 0, 1, 0x80); // Connect Invalid Parameters
+                let cqe = refuse_connect(sqe.cid(), SC_CONNECT_INVALID_PARAMETERS, CONNECT_DATA_SUBNQN);
                 pdu::write_capsule_resp(writer, &cqe, hdgst).await?;
                 return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "subsystem draining"));
             }

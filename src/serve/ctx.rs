@@ -45,6 +45,12 @@ pub struct Subsystem {
     pub sub: Arc<crate::target::nvmeof::Subsystem>,
     pub port: u16,
     pub nqn: String,
+    /// Who this export admits (#212): the subsystem admits every live
+    /// holder's hosts, since exports of one volume share its NQN (#818).
+    pub access: crate::target::nvmeof::HostAccess,
+    /// This export is being withdrawn: it holds the subsystem only until
+    /// its drain ends, and a holder that is not draining keeps it open.
+    pub draining: bool,
 }
 
 /// The one NVMe/TCP listener every serve export is a subsystem of (#188).

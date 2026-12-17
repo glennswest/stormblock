@@ -39,10 +39,6 @@ const IO_READ: u8 = 0x02;
 const IO_WRITE_ZEROES: u8 = 0x08;
 const IO_DATASET_MGMT: u8 = 0x09;
 
-/// Connect: the host is not allowed on that subsystem.
-const SC_CONNECT_INVALID_HOST: u8 = 0x84;
-/// Connect: invalid parameters (an unknown subsystem).
-const SC_CONNECT_INVALID_PARAMETERS: u8 = 0x80;
 
 /// The host NQN a boot host presents: stormbootx's and the engine's template
 /// (`nqn.2026-09.lo.storm:host-{name}`).
@@ -229,17 +225,22 @@ impl BootTarget {
         let host = if connect.subnqn == discovery::DISCOVERY_NQN {
             None
         } else {
-            let refuse = |sc: u8| NvmeCqe::error_dnr(sqe.cid(), 0, 0, 1, sc);
+            // The field at fault named in DW0 (#818), as Linux's own target does.
+            let refuse = |sc: u8, at: u16| {
+                let mut cqe = NvmeCqe::error_dnr(sqe.cid(), 0, 0, 1, sc);
+                cqe.set_dw0(crate::fabric::invalid_connect_data(at));
+                cqe
+            };
             match self.by_subsystem(&connect.subnqn) {
                 None => {
                     tracing::warn!("NVMe/TCP: {peer} ({}) asked for unknown subsystem {}", connect.hostnqn, connect.subnqn);
-                    pdu::write_capsule_resp(writer, &refuse(SC_CONNECT_INVALID_PARAMETERS), hdgst).await?;
+                    pdu::write_capsule_resp(writer, &refuse(crate::fabric::SC_CONNECT_INVALID_PARAMETERS, crate::fabric::CONNECT_DATA_SUBNQN), hdgst).await?;
                     writer.flush().await?;
                     return Err(io::Error::new(io::ErrorKind::NotFound, "unknown subsystem"));
                 }
                 Some((_, want)) if want != connect.hostnqn => {
                     tracing::warn!("NVMe/TCP: refused {peer}: host {} is not allowed on {}", connect.hostnqn, connect.subnqn);
-                    pdu::write_capsule_resp(writer, &refuse(SC_CONNECT_INVALID_HOST), hdgst).await?;
+                    pdu::write_capsule_resp(writer, &refuse(crate::fabric::SC_CONNECT_INVALID_HOST, crate::fabric::CONNECT_DATA_HOSTNQN), hdgst).await?;
                     writer.flush().await?;
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "host not allowed"));
                 }

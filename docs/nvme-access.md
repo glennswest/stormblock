@@ -26,8 +26,12 @@ One listener (`:4420`) carries several subsystems:
 | `<nqn>:host:<name>` | a boot host's NQNs: `nqn.2026-09.lo.storm:host-<name>` and the same for each alias and the tag it claimed as | that machine's boot clone |
 
 - **Connect** to a subsystem the host is not allowed on is refused with
-  *Connect Invalid Host* (status type 1, code 0x84, Do Not Retry); to a
-  subsystem the node does not have, *Connect Invalid Parameters*.
+  *Connect Invalid Host* (status type 1, code 0x84, Do Not Retry, DW0 naming
+  HOSTNQN); to a subsystem the node does not have or is withdrawing,
+  *Connect Invalid Parameters* (status type 1, code **0x82**, DW0 IATTR=1,
+  IPO=256: SUBNQN). Linux prints the latter as "Connect Invalid Data
+  Parameter, subsysnqn"; until #818 it was 0x80, which Linux prints as
+  "Connect incompatible format".
 - **Discovery** is open to every host, and lists only the subsystems the
   asking host may connect to — a host given nothing is told of nothing.
 - A host subsystem goes when its last namespace does (a boot host's stays, with
@@ -326,6 +330,16 @@ is a subsystem of its own on the serve listener (`[serve] portal_base`, one
 port for all of them since #188). It drains on its own: a withdrawn export's
 subsystem refuses new Connects, serves the connections it has, and goes when
 its own count reaches zero.
+- **Exports of one volume share its subsystem** (`<nqn_prefix>:vol-<volume>`,
+  #818). A new export of a volume whose old export is draining serves the
+  subsystem from its answer on: it takes Connects again and admits the new
+  export's hosts. The old export then lets go at once without closing it or
+  removing its namespace, and the volume stays advertised. The subsystem goes
+  with the last export that holds it. Until #818 the old export's drain refused
+  the new export's first Connect, and its release took the subsystem off the
+  listener, so a host answered `ACTIVE` found "unknown subsystem" 50 ms later
+  (sbregistry's golden reads on forge1). Two live exports of one volume admit
+  both exports' hosts.
 - `POST /serve/v1/exports {volume_id, protocol: "nvme-tcp", host_nqn}` (and a
   `/serve/v1/volumes` create with `export: true, host_nqn`) binds the export
   to that host. Its subsystem admits that NQN alone, and discovery on the
