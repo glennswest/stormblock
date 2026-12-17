@@ -34,12 +34,16 @@
 //! by sha"): the peer's answer carries the volume's seal digest (`seal`,
 //! `sb-seal-1`: the content's sha256 wherever its extents are); the copy is
 //! read back here and hashed before it is sealed, and only an equal sha
-//! counts (`verified`, `sha256`, `peer_sha256`). A different sha deletes the
-//! copy and fails the job, naming both. A peer that gives no digest (one
-//! before it, or whose digester has not reached the volume) leaves
-//! `verified: false` and says so. The copy keeps the digest it was read
-//! back with, `intact`, so the digester does not read it again; a volume
-//! here whose digest differs from the peer's is never "the same here".
+//! counts (`verified`, `sha256`, `peer_sha256`, `verified_against:
+//! "source"`). A different sha deletes the copy and fails the job, naming
+//! both. A peer that gives no digest (one before it, forge's 24.2.2, or
+//! whose digester has not reached the volume; #815): the bytes are hashed
+//! as read, the copy is read back and hashed, and only equal digests seal it
+//! (`verified_against: "stream"`); a difference deletes the copy, names
+//! both, and the copy is made again (3 tries). No copy is "not verified".
+//! A copy read back keeps that digest, `intact`, so the digester does not
+//! read it again; a volume here whose digest differs from the peer's is
+//! never "the same here".
 //!
 //! Jobs are kept in `<data_dir>/pull-jobs.json`. A copy a restart cut short
 //! has its half-made volume deleted and reads `failed`.
@@ -121,9 +125,14 @@ pub struct Job {
     pub sha256: Option<String>,
     /// The two are equal: only then is the copy the peer's (owner,
     /// 2026-11-18: "each has a sha, we can verify by sha"). A different sha
-    /// deletes the copy and fails the job.
+    /// deletes the copy and fails the job. A peer that gives no digest
+    /// (#815): the copy read back equals the bytes as read from it.
     #[serde(default)]
     pub verified: bool,
+    /// What the copy was verified against (#815): `source` (the peer's
+    /// digest) or `stream` (the bytes as read, the copy read back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_against: Option<String>,
     /// Where the copy's time went, in seconds by step (#776): `legs`,
     /// `create`, `attach`, `read`, `write`, `flush`, `readback`, `seal`,
     /// `release`.
@@ -448,6 +457,7 @@ async fn run(
                 j.allocated_bytes = Some(allocated);
                 j.sha256 = Some(done.sha.here.clone());
                 j.verified = done.sha.verified;
+                j.verified_against = done.sha.against.map(str::to_string);
                 j.times = Some(done.times.clone());
             });
             finish(state, id, Ok(()));
@@ -487,9 +497,9 @@ fn finish(state: &AppState, id: Uuid, r: Result<(), String>) {
                 j.extents_shared,
                 j.extents_zeroed,
                 j.sha256.as_deref().unwrap_or("-"),
-                match (&j.peer_sha256, j.verified) {
-                    (Some(_), true) => "verified: the peer's",
-                    _ => "not verified: the peer gave no digest",
+                match (j.verified, j.verified_against.as_deref()) {
+                    (true, Some(a)) => format!("verified against the {a}"),
+                    _ => "failed".to_string(),
                 },
             ),
             Err(e) => tracing::warn!("pull {id}: {}/{} from {}: {e} (#656)", j.namespace, j.name, j.from),

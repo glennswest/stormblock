@@ -1446,12 +1446,19 @@ sha"). A volume's answer carries `seal`, its seal digest (#384): the
 `sha256` of its content in the `sb-seal-1` scheme, which hashes the
 content wherever its extents are, so a copy and its source compare. The
 copy is read back here and hashed before it is sealed:
-- `peer_sha256` (the peer's `seal.sha256`), `sha256` (the copy's) and
-  `verified` (equal) are on the job, and the log line ends with them.
+- `peer_sha256` (the peer's `seal.sha256`), `sha256` (the copy's),
+  `verified` (equal) and `verified_against: "source"` are on the job, and
+  the log line ends with them ("verified against the source").
 - A different sha deletes the copy. The job reads `failed`, naming both.
 - A peer that gives no digest (an engine before `seal` in the volume's
-  answer, or one whose digester has not reached the volume yet) leaves
-  `verified: false`, and the log line says so.
+  answer, such as forge's 24.2.2, or one whose digester has not reached the
+  volume yet; #815) is still checked: the bytes are hashed as they are read
+  from it, the copy is read back and hashed, and it is sealed with that sha
+  only when the two are equal (`verified_against: "stream"`, "verified
+  against the stream"). A copy that writes its whole volume compares
+  `sb-seal-1` digests; a clone or a composition compares the ranges it
+  read. A difference deletes the copy, names both digests, and the copy is
+  made again, 3 tries in all. No copy is sealed "not verified".
 - The copy keeps the digest it was read back with, `intact`, with
   `checked_at`, so the digester does not read it again.
 

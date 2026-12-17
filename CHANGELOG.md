@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-16
+- **fix:** #815, a pull from a source that gives no digest is checked (owner: "Concerned on the lack of checksum"). forge1 pulls from forge's 24.2.2, which gives no seal sha, and every copy ended "not verified"; #810 had skipped the readback on a whole write too.
+  - The bytes are hashed as read from the source (the whole-volume `sb-seal-1` stream, and `digest::Ranges` over the ranges read), the copy is read back and hashed, and it is sealed with that sha only when the two are equal. A clone or a composition compares the ranges it read.
+  - A difference deletes the copy and names both digests; the copy is made again from the same attach, `VERIFY_TRIES` (3) in all.
+  - A source that gives a digest is compared as before. The job's `verified_against` and the log lines say `verified against the source` or `verified against the stream`, never "not verified".
+  - Tests: `integration_pull::a_pull_from_a_source_with_no_digest_is_checked_against_the_stream` (a matching copy seals with the stream's digest; a corrupted write is caught and copied again; corrupted every time, it fails naming both), `digest::tests::ranges_as_read_compare_with_the_same_read_back`, `replication::times_tests::a_copy_says_what_it_was_verified_against`.
 - **fix:** #813, a volume pulled here by name before the mirror reached it was counted a failure all the pass long (forge1: 12 `fstemplate-img-*-root-raw`, "a different volume of this name is here").
   - The pass's index of local volumes is read at its start, while the release-first pull was still copying them, unsealed. A name match is now read again as it is now: sealed, of the peer's size (or rounded up to a whole extent) and of the peer's sha256 when it gives one, it is held and counted done.
   - One a pull is copying now is left for the next pass, never a failure. A real mismatch says why: not sealed here, or both sizes; a different sha256 names both, as before.

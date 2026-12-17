@@ -395,3 +395,128 @@ async fn a_golden_of_many_ranges_arrives_in_order_with_reads_ahead() {
     ph.abort();
     hh.abort();
 }
+
+/// #815 (forge's 24.2.2 gives no seal digest): a pull from a peer that gives
+/// none is still checked. The bytes are hashed as read, the copy is read
+/// back and hashed, and it is sealed with that sha only when the two are
+/// equal: `verified_against: "stream"`, never "not verified". A clone (no
+/// whole-volume stream) is checked by the ranges it read. A copy whose
+/// write was corrupted is caught, deleted and made again; corrupted on
+/// every try, it fails naming both digests and nothing is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_from_a_source_with_no_digest_is_checked_against_the_stream() {
+    use stormblock::mgmt::replication::{self, Donors, Hooks, Pace};
+    let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (peer, here) = (engine(&da, true).await, engine(&db, false).await);
+    let x = DEFAULT_EXTENT_SIZE;
+    let golden = peer.volume_manager.lock().await.create_volume_any("golden-old-eeee", 4 * x).await.unwrap();
+    put(&peer, golden, 0, 0x71, 8192).await;
+    put(&peer, golden, 2 * x + 4096, 0x72, 4096).await;
+    peer.volume_manager.lock().await.seal_volume(golden, None).await.unwrap();
+    let clone = peer.volume_manager.lock().await.create_snapshot(golden, "golden-old-app-ffff").await.unwrap();
+    put(&peer, clone, 3 * x, 0x73, 4096).await;
+    peer.volume_manager.lock().await.seal_volume(clone, None).await.unwrap();
+    let other = peer.volume_manager.lock().await.create_volume_any("golden-old-gggg", 2 * x).await.unwrap();
+    put(&peer, other, x, 0x74, 4096).await;
+    peer.volume_manager.lock().await.seal_volume(other, None).await.unwrap();
+    // No digester on the peer: it gives no digest, as 24.2.2 does not.
+    assert!(peer.volume_manager.lock().await.seal_digest(&golden).is_none());
+
+    let (purl, ph) = serve(peer.clone()).await;
+    let (hurl, hh) = serve(here.clone()).await;
+    let c = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let pull = format!("{hurl}/api/v1/volumes/pull");
+
+    // A matching copy seals with the stream's digest, read back.
+    let r = c.post(&pull).json(&serde_json::json!({ "from": purl, "volume": golden.0 })).send().await.unwrap();
+    assert_eq!(r.status(), 202, "{}", r.text().await.unwrap());
+    let job: serde_json::Value = r.json().await.unwrap();
+    let job = wait_job(&c, &format!("{pull}/{}", job["id"].as_str().unwrap())).await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(job["peer_sha256"].is_null(), "the peer gave no digest: {job}");
+    assert_eq!((job["verified"].as_bool(), job["verified_against"].as_str()), (Some(true), Some("stream")), "{job}");
+    assert!(job["times"]["readback"].as_f64().is_some(), "read back: {job}");
+    let g = by_name(&here, "golden-old-eeee").await.unwrap();
+    assert!(all_of(&here, g).await == all_of(&peer, golden).await);
+    // The sha it was sealed with is the content's, as the peer's digester
+    // finds it later.
+    stormblock::volume::digest::digest_sealed(&peer.volume_manager).await;
+    let want = peer.volume_manager.lock().await.seal_digest(&golden).unwrap().hex();
+    {
+        let vm = here.volume_manager.lock().await;
+        let d = vm.seal_digest(&g).expect("sealed with the stream's digest");
+        assert_eq!((d.hex(), d.verdict.as_str()), (want.clone(), "intact"));
+        assert!(vm.is_sealed(&g));
+    }
+    assert_eq!(job["sha256"], want.as_str());
+    // The digests the peer has now are wiped again: the clone and the
+    // other come from a source with none.
+    {
+        let mut vm = peer.volume_manager.lock().await;
+        vm.set_seal_digest(clone, None);
+        vm.set_seal_digest(other, None);
+        vm.publish_catalog();
+    }
+
+    // A clone of the golden's copy: no whole-volume stream; its read range
+    // is hashed as read and read back.
+    let r = c.post(&pull).json(&serde_json::json!({ "from": purl, "volume": "golden-old-app-ffff" })).send().await.unwrap();
+    assert_eq!(r.status(), 202, "{}", r.text().await.unwrap());
+    let job: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(job["parent"], g.0.to_string(), "{job}");
+    let job = wait_job(&c, &format!("{pull}/{}", job["id"].as_str().unwrap())).await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!((job["verified"].as_bool(), job["verified_against"].as_str()), (Some(true), Some("stream")), "{job}");
+    let k = by_name(&here, "golden-old-app-ffff").await.unwrap();
+    assert!(all_of(&here, k).await == all_of(&peer, clone).await);
+
+    // A corrupted write, through copy_one: the step before the read-back
+    // writes over the copy's first bytes, as a bad write would.
+    let list: serde_json::Value = c.get(format!("{purl}/api/v1/volumes")).send().await.unwrap().json().await.unwrap();
+    let item = list["items"].as_array().unwrap().iter().find(|i| i["name"] == "golden-old-gggg").unwrap().clone();
+    let pv = replication::parse_listing(&serde_json::json!({ "items": [item] })).remove(0);
+    assert!(pv.seal_sha256.is_none(), "{pv:?}");
+    let corrupt = |times: u32| {
+        let (here, purl, pv) = (here.clone(), purl.clone(), pv.clone());
+        tokio::spawn(async move {
+            let made = std::sync::Mutex::new(None::<VolumeId>);
+            let left = std::sync::atomic::AtomicU32::new(times);
+            let readbacks = std::sync::atomic::AtomicU32::new(0);
+            let step = |s: &'static str| {
+                if s != "readback" {
+                    return;
+                }
+                readbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if left.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    return;
+                }
+                left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                let id = made.lock().unwrap().expect("made before its read-back");
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(put(&here, id, x, 0x99, 4096)));
+            };
+            let hooks = Hooks { planned: &|_, _, _, _| {}, made: &|id| *made.lock().unwrap() = Some(id), moved: &|_| {}, step: &step };
+            let c = replication::client(&here).unwrap();
+            let r = replication::copy_one(&here, &c, &purl, &pv, None, &std::sync::RwLock::new(Donors::default()), &Pace::new(0), &hooks).await;
+            (r, readbacks.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    };
+    // Corrupted once: caught, deleted, copied again and sealed.
+    let (r, tries) = corrupt(1).await.unwrap();
+    let done = r.expect("the second try matches");
+    assert_eq!(tries, 2, "read back twice");
+    assert!(done.sha.verified && done.sha.against == Some(replication::AGAINST_STREAM));
+    assert_eq!(done.sha.words(), "verified against the stream");
+    assert!(all_of(&here, done.id).await == all_of(&peer, other).await, "the second copy is the peer's");
+    here.volume_manager.lock().await.delete_volume(done.id).await.unwrap();
+    // Corrupted on every try: failed with both digests, nothing kept.
+    let (r, tries) = corrupt(u32::MAX).await.unwrap();
+    let e = r.expect_err("a corrupted copy is never sealed");
+    assert_eq!(tries, replication::VERIFY_TRIES);
+    assert!(e.contains(replication::STREAM_DIFFERS) && e.contains("as read") && e.contains("read back"), "{e}");
+    let shas = e.split(|ch: char| !ch.is_ascii_hexdigit()).filter(|w| w.len() == 64).count();
+    assert_eq!(shas, 2, "both digests named: {e}");
+    assert!(by_name(&here, "golden-old-gggg").await.is_none(), "never kept");
+    assert_eq!(served_here(&peer).await, 0);
+    ph.abort();
+    hh.abort();
+}

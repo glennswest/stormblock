@@ -165,6 +165,9 @@ The owner: "the composed, would you not put the parts first, then the top level 
 ## #813: a by-name pull counted a failure by the mirror (2026-12-16, P1)
 forge1: 12 `fstemplate-img-*-root-raw` failed "a different volume of this name is here" in one 161-min pass. On forge they are sealed blanks of 316 MiB with no seal digest. The pass's index of local volumes was read at its start, while the release-first pull still had them unsealed, and never again. Now a name match is read again when reached; a pull's copy in flight is left to the next pass; a size rounded to an extent is the same; a mismatch says why.
 
+## #815: a pull from a source with no digest is checked (2026-12-16, P0)
+Owner: "Concerned on the lack of checksum." forge's 24.2.2 gives no seal sha, so every forge1 pull ended "copied, not verified", and #810 skipped the readback on a whole write. Now: bytes hashed as read (the `sb-seal-1` stream for a whole volume, `digest::Ranges` over the ranges read otherwise), the copy read back and hashed, sealed only when equal (`verified_against: stream`); a difference deletes it, names both digests, and copies again (3 tries). A source with a digest is compared as before (`verified_against: source`). Test: `integration_pull::a_pull_from_a_source_with_no_digest_is_checked_against_the_stream` (a corrupted write caught through `copy_one`'s step hook).
+
 ## #768 — pvetest3 14.12: ext4 checksums invalid after an orderly shutdown (2026-12-03, P1)
 
 **Cause (from stormcentral's syslog; not the SIGTERM release).**

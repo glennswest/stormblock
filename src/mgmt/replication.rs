@@ -1259,13 +1259,43 @@ const WRITE_AHEAD: usize = 4;
 
 /// The copy's sha256 (`sb-seal-1`) read back here, beside the peer's (#656;
 /// owner, 2026-11-18: "each has a sha, we can verify by sha"). `verified`
-/// only when the peer gave its digest and the two are equal: a copy whose
-/// sha differs is deleted, never kept.
+/// when the copy was checked: against the source's digest when the peer
+/// gave one, or (#815) against the bytes as they were read from the source
+/// when it gave none (forge's 24.2.2), read back here and hashed. A copy
+/// that differs is deleted, never kept; there is no copy "not verified".
 #[derive(Debug, Clone, Default)]
 pub struct Sha {
     pub here: String,
     pub peer: Option<String>,
     pub verified: bool,
+    /// What it was verified against (#815): [`AGAINST_SOURCE`] or
+    /// [`AGAINST_STREAM`].
+    pub against: Option<&'static str>,
+}
+
+/// Verified against the peer's seal digest (#656).
+pub const AGAINST_SOURCE: &str = "source";
+/// Verified against the bytes as read from the source, the copy read back
+/// (#815): a source that gives no digest.
+pub const AGAINST_STREAM: &str = "stream";
+
+/// The words of a copy whose read-back bytes are not the ones read from the
+/// source (#815): it is deleted and copied again, [`VERIFY_TRIES`] times in
+/// all.
+pub const STREAM_DIFFERS: &str = "the copy read back is not what was read from the source";
+
+/// Tries of one copy whose read-back differs from the bytes read (#815).
+pub const VERIFY_TRIES: u32 = 3;
+
+impl Sha {
+    /// The words of the step's result (#815): `verified against the source`
+    /// or `verified against the stream`.
+    pub fn words(&self) -> String {
+        match (self.verified, self.against) {
+            (true, Some(a)) => format!("verified against the {a}"),
+            _ => "failed".into(),
+        }
+    }
 }
 
 /// The sha256 of volume `id` here when it is not the peer volume's: both
@@ -1328,7 +1358,19 @@ pub async fn copy_one(
     };
     times.attach = t.elapsed().as_secs_f64();
     let target = att.as_ref().map(|a| a.uri.clone()).unwrap_or_else(|| base.to_string());
-    let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &target, &mine, &copy, &zero, &lent, pace, hooks, &mut times).await;
+    // A copy whose read-back is not the bytes read is deleted and made
+    // again from the same attach (#815).
+    let mut tries = 0;
+    let r = loop {
+        tries += 1;
+        let r = copy_into(state, v, parent_here.as_ref().map(|p| p.0), src.as_deref(), &target, &mine, &copy, &zero, &lent, pace, hooks, &mut times).await;
+        match r {
+            Err(e) if e.contains(STREAM_DIFFERS) && tries < VERIFY_TRIES => {
+                tracing::warn!("copy of {}/{}: {e}; try {} of {VERIFY_TRIES} (#815)", v.namespace, v.name, tries + 1);
+            }
+            r => break r,
+        }
+    };
     drop(src);
     let t = std::time::Instant::now();
     (hooks.step)("release");
@@ -1476,6 +1518,11 @@ async fn copy_into(
     // Then nothing is read back before the seal: the digest is checked
     // against the peer's now and against the drives by the digester after.
     let mut stream = (parent_here.is_none() && lent.is_empty() && v.size % crate::volume::digest::CHUNK == 0).then(crate::volume::digest::Stream::new);
+    // A source that gives no digest (#815: forge's 24.2.2): the ranges read
+    // hashed as read, to be read back from the copy and compared, so a copy
+    // is never sealed unchecked. With the whole-volume stream above this is
+    // the check of a stream that could not be taken in order.
+    let mut as_read = v.seal_sha256.is_none().then(crate::volume::digest::Ranges::new);
     (hooks.step)("copy");
     let rs = ranges(copy, mine.extent_bytes, v.size, MAX_RANGE);
     if !rs.is_empty() && src.is_none() {
@@ -1526,6 +1573,9 @@ async fn copy_into(
             }
             if let Some(st) = stream.as_mut() {
                 st.take(a, &buf);
+            }
+            if let Some(h) = as_read.as_mut() {
+                h.take(a, &buf);
             }
             let dev = dev.clone();
             writes.push(async move {
@@ -1582,26 +1632,72 @@ async fn copy_into(
     // the peer's volume. Wherever the extents landed, `sb-seal-1` hashes the
     // content, so the two compare. Read now, never as background work that
     // waits on the API (#776: 74–98% of forge1's pass).
-    let here = match stream.and_then(crate::volume::digest::Stream::finish) {
-        // Of the bytes written (#810): `unchecked` until the digester has
-        // read them from the drives.
-        Some(sha) => crate::volume::metadata::SealDigest::new(sha),
-        None => {
+    let streamed = stream.and_then(crate::volume::digest::Stream::finish);
+    let source = v.seal_sha256.clone();
+    let (here, against) = match (streamed, source.as_deref()) {
+        // Of the bytes written (#810), checked against the source's now:
+        // `unchecked` until the digester has read them from the drives.
+        (Some(sha), Some(_)) => (crate::volume::metadata::SealDigest::new(sha), AGAINST_SOURCE),
+        (streamed, source) => {
             let t = std::time::Instant::now();
             (hooks.step)("readback");
             let read = match crate::volume::digest::compute(&state.volume_manager, id, crate::volume::digest::Pace::Now).await {
                 Ok(r) => r,
                 Err(e) => return fail(format!("reading the copy back for its sha256: {e}")).await,
             };
+            let mut against = AGAINST_SOURCE;
+            if source.is_none() {
+                // No digest at the source (#815): the copy read back is
+                // checked against the bytes as they were read from it,
+                // the whole volume's sha256 when the stream was taken,
+                // else the ranges read, read again from the copy.
+                against = AGAINST_STREAM;
+                let back = crate::volume::metadata::SealDigest::new(read.sha256).hex();
+                match streamed {
+                    Some(sha) => {
+                        let as_read = crate::volume::metadata::SealDigest::new(sha).hex();
+                        if as_read != back {
+                            times.readback = t.elapsed().as_secs_f64();
+                            return fail(format!("{STREAM_DIFFERS}: sha256 {as_read} as read, {back} read back; the copy was deleted")).await;
+                        }
+                    }
+                    None => {
+                        let want = as_read.take().map(crate::volume::digest::Ranges::finish).unwrap_or_default();
+                        let mut again = crate::volume::digest::Ranges::new();
+                        for (a, b) in ranges(copy, mine.extent_bytes, v.size, MAX_RANGE) {
+                            let mut buf = vec![0u8; (b - a) as usize];
+                            match dev.read(a, &mut buf).await {
+                                Ok(n) if n as u64 == b - a => again.take(a, &buf),
+                                Ok(n) => return fail(format!("reading the copy back at {a}: {n} of {} bytes came", b - a)).await,
+                                Err(e) => return fail(format!("reading the copy back at {a}: {e}")).await,
+                            }
+                        }
+                        let (want, got) = (crate::volume::metadata::SealDigest::new(want).hex(), crate::volume::metadata::SealDigest::new(again.finish()).hex());
+                        if want != got {
+                            times.readback = t.elapsed().as_secs_f64();
+                            return fail(format!(
+                                "{STREAM_DIFFERS}: sha256 {want} of the {} range(s) as read, {got} read back; the copy was deleted",
+                                ranges(copy, mine.extent_bytes, v.size, MAX_RANGE).len()
+                            ))
+                            .await;
+                        }
+                    }
+                }
+            }
             times.readback = t.elapsed().as_secs_f64();
-            crate::volume::metadata::SealDigest {
+            let d = crate::volume::metadata::SealDigest {
                 verdict: crate::volume::metadata::Verdict::Intact,
                 checked_at: now(),
                 ..crate::volume::metadata::SealDigest::new(read.sha256)
-            }
+            };
+            (d, against)
         }
     };
-    let sha = Sha { here: here.hex(), peer: v.seal_sha256.clone(), verified: v.seal_sha256.as_deref() == Some(here.hex().as_str()) };
+    let verified = match source.as_deref() {
+        Some(p) => p == here.hex(),
+        None => true,
+    };
+    let sha = Sha { here: here.hex(), peer: source, verified, against: verified.then_some(against) };
     if let Some(p) = sha.peer.as_deref() {
         if !sha.verified {
             return fail(format!(
@@ -1887,14 +1983,16 @@ async fn pass_item(cx: &Cx<'_>, v: &PeerVol) {
                     copy_writable(state, c, base, v, pace, &hooks).await
                 };
                 match copied {
-                    Ok(Copied { id, extents: mine, bytes, times, .. }) => {
-                        // Each copy's time by step (#776).
+                    Ok(Copied { id, extents: mine, bytes, times, sha, .. }) => {
+                        // Each copy's time by step (#776), and its check (#815).
                         let total = times.total().max(0.001);
                         tracing::info!(
-                            "replication {name}: {reference}: {} in {total:.1}s ({:.1} MB/s): {} (#776)",
+                            "replication {name}: {reference}: {} in {total:.1}s ({:.1} MB/s): {}; sha256 {} {} (#776, #815)",
                             crate::mgmt::config::human_size(bytes),
                             bytes as f64 / total / 1e6,
-                            times.line()
+                            times.line(),
+                            sha.here,
+                            sha.words()
                         );
                         for (step, t) in times.steps() {
                             metrics::histogram!("storm_replication_step_seconds", "replication" => name.to_string(), "step" => step).record(t);
@@ -2408,6 +2506,17 @@ mod times_tests {
 
     /// #813: a size here is the peer's when equal, or the peer's rounded up
     /// to a whole extent; anything else is not.
+    /// #815: a step's result names what the copy was verified against,
+    /// never "not verified".
+    #[test]
+    fn a_copy_says_what_it_was_verified_against() {
+        use super::{Sha, AGAINST_SOURCE, AGAINST_STREAM};
+        let s = |verified, against| Sha { verified, against, ..Default::default() }.words();
+        assert_eq!(s(true, Some(AGAINST_SOURCE)), "verified against the source");
+        assert_eq!(s(true, Some(AGAINST_STREAM)), "verified against the stream");
+        assert_eq!(s(false, None), "failed");
+    }
+
     #[test]
     fn a_size_rounded_up_to_an_extent_is_the_same() {
         let x = crate::volume::DEFAULT_EXTENT_SIZE;

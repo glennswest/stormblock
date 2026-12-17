@@ -199,6 +199,37 @@ impl Stream {
     }
 }
 
+/// The sha256 of some ranges of a volume, as they come (#815): what a copy
+/// read from a source that gives no digest, hashed as read, and the same
+/// ranges read back from the copy, hashed the same way. Not a seal digest:
+/// only two of these, over the same ranges in the same order, compare.
+pub struct Ranges {
+    hash: Sha256,
+}
+
+impl Default for Ranges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ranges {
+    pub fn new() -> Self {
+        Ranges { hash: Sha256::new() }
+    }
+
+    /// The bytes at `off`.
+    pub fn take(&mut self, off: u64, buf: &[u8]) {
+        self.hash.update(off.to_le_bytes());
+        self.hash.update((buf.len() as u64).to_le_bytes());
+        self.hash.update(buf);
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        self.hash.finalize().into()
+    }
+}
+
 /// How a content read paces itself against the node (#776).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pace {
@@ -617,6 +648,27 @@ mod tests {
         drop(busy);
         let bg = compute(&vm, id, Pace::Background).await.unwrap();
         assert_eq!(bg.sha256, want, "the same as the background digester's");
+    }
+
+    /// #815: the ranges as read hash the same read again, and differ by one
+    /// byte, by an offset, or by a range left out.
+    #[test]
+    fn ranges_as_read_compare_with_the_same_read_back() {
+        let of = |rs: &[(u64, &[u8])]| {
+            let mut h = Ranges::new();
+            for (a, b) in rs {
+                h.take(*a, b);
+            }
+            h.finish()
+        };
+        let (one, two) = (vec![1u8; 8192], vec![2u8; 4096]);
+        let want = of(&[(0, &one), (65536, &two)]);
+        assert_eq!(want, of(&[(0, &one), (65536, &two)]));
+        let mut bad = two.clone();
+        bad[17] ^= 1;
+        assert_ne!(want, of(&[(0, &one), (65536, &bad)]), "a byte");
+        assert_ne!(want, of(&[(0, &one), (69632, &two)]), "an offset");
+        assert_ne!(want, of(&[(0, &one)]), "a range");
     }
 
     /// #810: the digest of the bytes as written is the one read back; out
