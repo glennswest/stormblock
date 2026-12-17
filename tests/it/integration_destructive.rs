@@ -1435,3 +1435,86 @@ async fn the_namespace_list_fallback_is_the_rest_listing_only() {
     // The node token still lists the Kubernetes surface.
     assert_eq!(c.get(format!("{root}/apis/storage.storm.io/v1/volumes")).bearer_auth(NODE).send().await.unwrap().status().as_u16(), 200);
 }
+
+/// #816 (stormcentral#2232): a sealed volume carries its builder's
+/// provenance on the engine. The sealer is kept with the seal; the
+/// provenance is recorded once, by that identity (`PUT …/provenance`, or
+/// with the seal), served on the volume and the listing beside `seal`, and
+/// forgotten on unseal. `digest?bytes=N` is the plain sha256 of the first N
+/// bytes, what a builder wrote.
+#[tokio::test]
+async fn a_sealed_volume_carries_its_sealers_provenance_set_once() {
+    use reqwest::Method as M;
+    use sha2::{Digest, Sha256};
+    let n = node(false, Some(apiserver(Arc::new(Mutex::new(Vec::new()))).await)).await;
+    let c = reqwest::Client::new();
+    let id = volume(&n, "fstemplate-img-0123abc-root-raw", false).await;
+    let vid = stormblock::volume::VolumeId(id.parse().unwrap());
+    let dev = n.state.volume_manager.lock().await.get_volume(&vid).unwrap();
+    dev.write(0, &vec![0x5A; MIB as usize]).await.unwrap();
+    dev.flush().await.unwrap();
+    let p = json!({ "repo": "glennswest/stormos", "commit": "0123abc", "build_id": "b-42", "build_vm": "bvm-7",
+        "template": "fedora-45", "template_sha256": "ab".repeat(32), "stormcentral_version": "3.1.0", "crates_csv_sha256": "cd".repeat(32) });
+    let get = |key: String| {
+        let (c, base) = (c.clone(), n.base.clone());
+        async move { c.get(format!("{base}/volumes/{key}")).bearer_auth(NODE).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    // Unsealed: no provenance to record.
+    let put = |tok: &'static str, body: Value| {
+        let (c, base, id) = (c.clone(), n.base.clone(), id.clone());
+        async move {
+            let r = c.put(format!("{base}/volumes/{id}/provenance")).bearer_auth(tok).json(&body).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    assert_eq!(put(NODE, json!({ "provenance": p })).await.0, 409);
+    // Sealed by the node token (the builder's path: create, write, seal).
+    let (s, b) = call_text(&n, M::POST, &format!("/volumes/{id}/seal"), Some(NODE), Some(json!({ "force": true }))).await;
+    assert_eq!(s, 200, "{b}");
+    let v = get(id.clone()).await;
+    assert_eq!(v["sealed_by"], "node-token", "{v}");
+    assert!(v.get("provenance").is_none(), "none yet: {v}");
+    // Only its sealer records it: not the admin, not a storage user.
+    let (s, b) = put(ADMIN, json!({ "provenance": p })).await;
+    assert_eq!(s, 403, "{b}");
+    assert!(b.contains("sealed by node-token"), "{b}");
+    assert_eq!(put("user-k8s", json!({ "provenance": p })).await.0, 403);
+    assert_eq!(put(NODE, json!({ "provenance": { "bad key": "x" } })).await.0, 400);
+    let (s, b) = put(NODE, json!({ "provenance": p })).await;
+    assert_eq!(s, 200, "{b}");
+    let r: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!((r["recorded_by"].as_str(), r["provenance"].clone()), (Some("node-token"), p.clone()), "{r}");
+    // Served on the volume and the listing, beside its seal.
+    let v = get(id.clone()).await;
+    assert_eq!(v["provenance"], p, "{v}");
+    let list: Value = c.get(format!("{}/volumes", n.base)).bearer_auth(NODE).send().await.unwrap().json().await.unwrap();
+    let item = list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.as_str()).unwrap();
+    assert_eq!((item["provenance"].clone(), item["sealed_by"].clone()), (p.clone(), json!("node-token")), "{item}");
+    // Once: the same again is no change; another map is a conflict.
+    assert_eq!(put(NODE, json!({ "provenance": p })).await.0, 200);
+    let (s, b) = put(NODE, json!({ "provenance": { "commit": "fffffff" } })).await;
+    assert_eq!(s, 409, "{b}");
+    assert_eq!(get(id.clone()).await["provenance"], p, "unchanged");
+    // The first MiB's sha256, against what the builder wrote.
+    let d: Value = c.get(format!("{}/volumes/{id}/digest?bytes={MIB}", n.base)).bearer_auth(NODE).send().await.unwrap().json().await.unwrap();
+    assert_eq!((d["sha256"].as_str(), d["bytes"].as_u64()), (Some(hex::encode(Sha256::digest(vec![0x5A; MIB as usize])).as_str()), Some(MIB)), "{d}");
+    assert_eq!(call(&n, M::GET, &format!("/volumes/{id}/digest?bytes=0"), Some(NODE), None).await, 400);
+    assert_eq!(call(&n, M::GET, &format!("/volumes/{id}/digest?bytes={}", 64 * MIB), Some(NODE), None).await, 400, "past its end");
+    // Unsealed: its bytes may change, what was said of them goes.
+    assert_eq!(call(&n, M::DELETE, &format!("/volumes/{id}/seal"), Some(ADMIN), None).await, 200);
+    let v = get(id.clone()).await;
+    assert!(v.get("provenance").is_none() && v.get("sealed_by").is_none(), "{v}");
+
+    // With the seal itself, by the admin.
+    let other = volume(&n, "golden-y", false).await;
+    let (s, b) = call_text(&n, M::POST, &format!("/volumes/{other}/seal"), Some(ADMIN), Some(json!({ "force": true, "provenance": p }))).await;
+    assert_eq!(s, 200, "{b}");
+    let r: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!((r["sealed_by"].as_str(), r["provenance"].clone()), (Some("admin-token"), p.clone()), "{r}");
+    let v = get(other.clone()).await;
+    assert_eq!((v["sealed_by"].as_str(), v["provenance"].clone()), (Some("admin-token"), p.clone()));
+    // Kept with the engine's records, read again at a start.
+    let kept = stormblock::mgmt::provenance::Store::load(Some(n.dir.path()));
+    assert_eq!(kept.get(&other.parse().unwrap()).unwrap().provenance.get("commit").map(String::as_str), Some("0123abc"));
+}

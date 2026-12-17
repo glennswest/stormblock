@@ -120,6 +120,15 @@ pub struct VolumeResponse {
     /// until the digester has taken it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<serde_json::Value>,
+    /// Who sealed it (#816): a named forge client by name, a Kubernetes
+    /// user, `admin-token`, … Absent for a volume sealed before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_by: Option<String>,
+    /// What its builder recorded of where its bytes came from (#816): repo,
+    /// commit, build id, build VM, template and its sha256, … Set once, by
+    /// the sealer (`provenance` on the seal, or `PUT …/{id}/provenance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<std::collections::BTreeMap<String, String>>,
     /// Where the volume lives — slabs, drives, RAID partners and the state of
     /// each (#136). Always on the single-volume GET; on the listing only with
     /// `?placement=true`, since it walks the volume's extent map.
@@ -588,6 +597,7 @@ async fn list_from(
             continue; // counted, not described (#776)
         }
         let d = describe(vm, id).await;
+        let kept = provenance_of(state, &id.0);
         items.push(VolumeResponse {
             placement: None,
             usage,
@@ -619,6 +629,8 @@ async fn list_from(
             namespace: d.namespace.clone(),
             rollback: d.rollback.clone(),
             seal: d.seal.map(|s| s.json()),
+            sealed_by: kept.0,
+            provenance: kept.1,
         });
         if q.placement {
             let p = super::placement::of_volume(state, vm, *id).await;
@@ -634,6 +646,20 @@ async fn list_from(
         Json(VolumeList { items, count, generation }),
     )
         .into_response()
+}
+
+/// A sealed volume's sealer and provenance as kept (#816).
+fn provenance_of(state: &AppState, id: &Uuid) -> (Option<String>, Option<std::collections::BTreeMap<String, String>>) {
+    let st = state.provenance.lock().unwrap_or_else(|e| e.into_inner());
+    match st.get(id) {
+        Some(r) => (r.sealed_by.clone(), (!r.provenance.is_empty()).then(|| r.provenance.clone())),
+        None => (None, None),
+    }
+}
+
+/// Who asks, as a provenance record names them (#816).
+fn asker(caller: &Option<axum::Extension<crate::mgmt::auth::Caller>>, tier: &Option<axum::Extension<crate::mgmt::auth::Tier>>) -> String {
+    crate::mgmt::provenance::identity(caller.as_ref().map(|c| c.0 .0.as_str()), tier.as_ref().map(|t| t.0 .0.as_str()))
 }
 
 /// The array a volume is on, when all of it is on one.
@@ -691,6 +717,7 @@ async fn delete_volume_forgetting(
         if let Some(v) = key {
             crate::mgmt::creators::forget(&state, &crate::mgmt::creators::volume(&v.0));
             crate::mgmt::volume_move::forget(&state, v);
+            state.provenance.lock().unwrap_or_else(|e| e.into_inner()).forget(&v.0);
         }
     }
     resp
@@ -739,6 +766,7 @@ async fn get_from(
             let d = describe(vm, &vol_id).await;
             let placement = super::placement::of_volume(state, vm, vol_id).await;
             let usage = ctx.usage(vm, &vol_id);
+            let kept = provenance_of(state, &uuid);
             let resp = VolumeResponse {
                 array_id: placement.as_ref().and_then(one_array),
                 placement,
@@ -770,6 +798,8 @@ async fn get_from(
             namespace: d.namespace.clone(),
             rollback: d.rollback.clone(),
             seal: d.seal.map(|s| s.json()),
+            sealed_by: kept.0,
+            provenance: kept.1,
             };
             Json(resp).into_response()
         }
@@ -961,6 +991,8 @@ async fn compose_volume(
         namespace: vm.namespace(&id).to_string(),
         rollback: vm.rollback(&id).cloned(),
         seal: vm.seal_digest(&id).map(|s| s.json()),
+        sealed_by: None,
+        provenance: None,
         access: crate::volume::Access::ReadWrite.to_string(),
         writable: true,
         role: vm
@@ -1144,6 +1176,8 @@ async fn create_volume(
             namespace: d.namespace.clone(),
             rollback: d.rollback.clone(),
             seal: d.seal.map(|s| s.json()),
+            sealed_by: None,
+            provenance: None,
         };
         metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
         return (axum::http::StatusCode::CREATED, Json(resp)).into_response();
@@ -1297,6 +1331,8 @@ async fn create_volume(
                 namespace: vm.namespace(&vol_id).to_string(),
                 rollback: vm.rollback(&vol_id).cloned(),
                 seal: vm.seal_digest(&vol_id).map(|s| s.json()),
+                sealed_by: None,
+                provenance: None,
                 access: crate::volume::Access::ReadWrite.to_string(),
                 writable: true,
                 // What it was actually placed in, which is not always what
@@ -1540,6 +1576,10 @@ pub struct SealRequest {
     /// Seal even if no filesystem can be read off it.
     #[serde(default)]
     pub force: bool,
+    /// Where its bytes came from (#816), recorded with the seal: see
+    /// `mgmt::provenance`.
+    #[serde(default)]
+    pub provenance: std::collections::BTreeMap<String, String>,
 }
 
 /// `POST /api/v1/volumes/{id}/seal` — a volume becomes what clones are taken
@@ -1548,6 +1588,8 @@ pub struct SealRequest {
 async fn seal_volume(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    caller: Option<axum::Extension<crate::mgmt::auth::Caller>>,
+    tier: Option<axum::Extension<crate::mgmt::auth::Tier>>,
     body: Option<Json<SealRequest>>,
 ) -> Response {
     // A UUID, or a name (#112).
@@ -1556,7 +1598,14 @@ async fn seal_volume(
         Err(r) => return r,
     };
     let req = body.map(|b| b.0).unwrap_or_default();
+    if !req.provenance.is_empty() {
+        if let Err(e) = crate::mgmt::provenance::check(&req.provenance) {
+            return ApiError::bad_request(e);
+        }
+    }
+    let who = asker(&caller, &tier);
     let vol_id = VolumeId(uuid);
+    let was_sealed = state.volume_manager.lock().await.is_sealed(&vol_id);
     let dev = match state.volume_manager.lock().await.get_volume(&vol_id) {
         Some(d) => d,
         None => return ApiError::not_found(format!("volume {uuid} not found")),
@@ -1599,9 +1648,83 @@ async fn seal_volume(
     match vm.seal_volume_checked(vol_id, fs).await {
         Ok(()) => {
             let d = describe(&vm, &vol_id).await;
-            Json(serde_json::json!({ "id": uuid, "sealed": true, "fs": d.fs })).into_response()
+            drop(vm);
+            // Its sealer, and the builder's provenance with it (#816). A
+            // seal of a volume sealed already keeps who sealed it first;
+            // provenance on it is the once-only record.
+            let kept = {
+                let mut st = state.provenance.lock().unwrap_or_else(|e| e.into_inner());
+                if !was_sealed {
+                    st.sealed(uuid, &who, req.provenance.clone()).map_err(|e| (500, e))
+                } else if !req.provenance.is_empty() {
+                    st.record(uuid, &who, crate::mgmt::provenance::is_admin(&who), req.provenance.clone()).map_err(|r| (r.0, r.1))
+                } else {
+                    Ok(st.get(&uuid).cloned().unwrap_or_default())
+                }
+            };
+            match kept {
+                Ok(r) => Json(serde_json::json!({
+                    "id": uuid,
+                    "sealed": true,
+                    "fs": d.fs,
+                    "sealed_by": r.sealed_by,
+                    "provenance": (!r.provenance.is_empty()).then_some(&r.provenance),
+                }))
+                .into_response(),
+                Err((code, e)) => {
+                    tracing::warn!("seal of {uuid}: its provenance not recorded (#816): {e}");
+                    ApiError::with_status(code, e)
+                }
+            }
         }
         Err(e) => ApiError::internal(e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProvenanceRequest {
+    pub provenance: std::collections::BTreeMap<String, String>,
+}
+
+/// `PUT /api/v1/volumes/{id}/provenance {provenance}` (#816): where a sealed
+/// volume's bytes came from, recorded once by the identity that sealed it.
+/// The same map again is 200; another one 409; another identity 403; an
+/// unsealed volume 409.
+async fn put_provenance(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    caller: Option<axum::Extension<crate::mgmt::auth::Caller>>,
+    tier: Option<axum::Extension<crate::mgmt::auth::Tier>>,
+    Json(req): Json<ProvenanceRequest>,
+) -> Response {
+    let vol_id = match volume_key(&state, &id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !state.volume_manager.lock().await.is_sealed(&vol_id) {
+        return ApiError::conflict(format!("volume {} is not sealed: provenance is a sealed volume's", vol_id.0));
+    }
+    let who = asker(&caller, &tier);
+    let r = state.provenance.lock().unwrap_or_else(|e| e.into_inner()).record(
+        vol_id.0,
+        &who,
+        crate::mgmt::provenance::is_admin(&who),
+        req.provenance,
+    );
+    match r {
+        Ok(r) => {
+            tracing::info!("volume {}: provenance recorded by {who} (#816)", vol_id.0);
+            Json(serde_json::json!({
+                "id": vol_id.0,
+                "sealed_by": r.sealed_by,
+                "sealed_at": r.sealed_at,
+                "provenance": r.provenance,
+                "recorded_by": r.recorded_by,
+                "recorded_at": r.recorded_at,
+            }))
+            .into_response()
+        }
+        Err(crate::mgmt::provenance::Refused(code, e)) => ApiError::with_status(code, e),
     }
 }
 
@@ -1671,6 +1794,22 @@ async fn volume_digest(
     }
     let refresh = q.get("refresh").is_some_and(|v| v == "true" || v == "1");
     let name = h.name().await;
+    // The plain sha256 of its first `bytes` (#816): what a builder wrote
+    // and recorded, checked here rather than read back over NVMe/TCP. Not
+    // kept: each asks its own length.
+    if let Some(b) = q.get("bytes") {
+        let cap = dev.capacity_bytes();
+        let n = match b.parse::<u64>() {
+            Ok(n) if n > 0 && n <= cap => n,
+            _ => return ApiError::bad_request(format!("bytes={b}: 1 to the volume's {cap}")),
+        };
+        return match tokio::spawn(crate::mgmt::goldens::digest_first(dev, n)).await {
+            Ok(Ok(sha)) => Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "bytes": n, "size_bytes": cap }))
+                .into_response(),
+            Ok(Err(e)) => ApiError::internal(format!("reading volume {}: {e}", vol_id.0)),
+            Err(e) => ApiError::internal(format!("digest task: {e}")),
+        };
+    }
     // The digest it was sealed with and what reading this copy found (#384):
     // `sha256` is every byte of its capacity (#271), `seal` its content as
     // the seal digest's scheme hashes it.
@@ -1982,7 +2121,11 @@ async fn unseal_volume(State(state): State<Arc<AppState>>, Path(id): Path<String
     };
     let mut vm = state.volume_manager.lock().await;
     match vm.unseal_volume(VolumeId(uuid)).await {
-        Ok(()) => Json(serde_json::json!({ "id": uuid, "sealed": false })).into_response(),
+        Ok(()) => {
+            // Its bytes may change now: what was said of them goes (#816).
+            state.provenance.lock().unwrap_or_else(|e| e.into_inner()).forget(&uuid);
+            Json(serde_json::json!({ "id": uuid, "sealed": false })).into_response()
+        }
         Err(crate::volume::VolumeError::VolumeNotFound(_)) => ApiError::not_found(format!("volume {uuid} not found")),
         Err(e) => ApiError::internal(e.to_string()),
     }
@@ -2132,6 +2275,8 @@ async fn clone_volume(
             namespace: d.namespace.clone(),
             rollback: d.rollback.clone(),
             seal: d.seal.map(|s| s.json()),
+            sealed_by: None,
+            provenance: None,
             };
             (axum::http::StatusCode::CREATED, Json(resp)).into_response()
         }
@@ -3146,6 +3291,8 @@ async fn create_snapshot(
             namespace: d.namespace.clone(),
             rollback: d.rollback.clone(),
             seal: d.seal.map(|s| s.json()),
+            sealed_by: None,
+            provenance: None,
             };
             metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
             (axum::http::StatusCode::CREATED, Json(resp)).into_response()
@@ -3235,6 +3382,8 @@ async fn resize_volume(
             namespace: d.namespace.clone(),
             rollback: d.rollback.clone(),
             seal: d.seal.map(|s| s.json()),
+            sealed_by: None,
+            provenance: None,
             };
             Json(resp).into_response()
         }
@@ -3813,6 +3962,8 @@ async fn volume_response(vm: &crate::volume::VolumeManager, id: VolumeId) -> Opt
             namespace: d.namespace.clone(),
             rollback: d.rollback.clone(),
             seal: d.seal.map(|s| s.json()),
+            sealed_by: None,
+            provenance: None,
     })
 }
 
@@ -4083,6 +4234,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/{id}/seal", axum::routing::post(seal_volume).delete(unseal_volume))
         .route("/{id}/pallet-signature", get(pallet_signature).post(sign_pallet_volume))
         .route("/{id}/digest", get(volume_digest))
+        .route("/{id}/provenance", axum::routing::put(put_provenance))
         .route("/{id}/scrub", get(super::scrub::volume_scrub).post(super::scrub::start_volume_scrub))
         .route("/{id}/scrub/repair", axum::routing::post(super::scrub::repair))
         .route("/{id}/scrub/repair-parity", axum::routing::post(super::scrub::start_volume_scrub_repairing_parity))

@@ -1246,6 +1246,13 @@ impl ApiError {
         (StatusCode::FORBIDDEN, Json(body)).into_response()
     }
 
+    /// Any status, by number (an unknown one is a 500).
+    pub fn with_status(code: u16, msg: impl Into<String>) -> Response {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = ApiError { error: msg.into(), code: status.as_u16() };
+        (status, Json(body)).into_response()
+    }
+
     pub fn internal(msg: impl Into<String>) -> Response {
         let body = ApiError {
             error: msg.into(),

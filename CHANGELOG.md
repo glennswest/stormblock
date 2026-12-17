@@ -5,6 +5,12 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-16
+- **feat:** #816, provenance on a sealed volume (stormcentral#2232; owner: every image built on forge1 proves its own origin without stormcentral's database).
+  - The seal keeps who sealed it (`sealed_by`: a named forge client by its name, a Kubernetes user, `admin-token`, `node-token`; `mgmt::auth::Tier` names the tier an ordinary call came in on).
+  - `PUT /api/v1/volumes/{id}/provenance {provenance}`, or `provenance` in the seal's body: the builder's map (`repo`, `commit`, `build_id`, `build_vm`, `template`, `template_sha256`, `stormcentral_version`, `crates_csv_sha256`, …), recorded once by the sealer. The same map again is 200, another 409, another identity 403; a volume sealed before this, the admin only. In a forge client's `seal` scope.
+  - `GET /api/v1/volumes/{id}` and the listing carry `sealed_by` and `provenance` beside `seal`. An unseal or a delete forgets them. Kept in `<data_dir>/provenance.json` (`mgmt::provenance`).
+  - `GET /api/v1/volumes/{id}/digest?bytes=N`: the plain sha256 of a sealed volume's first N bytes, to compare with what the builder wrote without reading it back over NVMe/TCP; `digest` is in a forge client's `read` scope.
+  - Tests: `integration_destructive::a_sealed_volume_carries_its_sealers_provenance_set_once`, `provenance::tests::provenance_is_recorded_once_by_its_sealer`, `provenance::tests::an_identity_outlives_its_certificate`, `forge_clients::tests::each_call_is_in_one_scope_and_the_rest_in_none`.
 - **fix:** #815, a pull from a source that gives no digest is checked (owner: "Concerned on the lack of checksum"). forge1 pulls from forge's 24.2.2, which gives no seal sha, and every copy ended "not verified"; #810 had skipped the readback on a whole write too.
   - The bytes are hashed as read from the source (the whole-volume `sb-seal-1` stream, and `digest::Ranges` over the ranges read), the copy is read back and hashed, and it is sealed with that sha only when the two are equal. A clone or a composition compares the ranges it read.
   - A difference deletes the copy and names both digests; the copy is made again from the same attach, `VERIFY_TRIES` (3) in all.

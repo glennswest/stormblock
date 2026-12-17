@@ -734,9 +734,9 @@ installer) a client certificate from the node CA, its key kept by the tool
 
   | scope | reaches |
   |---|---|
-  | `read` | `GET`/`HEAD` `/api/v1/volumes`, `/api/v1/volumes/{id}` and its `health`, `lineage`, `legs`, `attach`; `/api/v1/exports`, `/api/v1/exports/{id}` |
+  | `read` | `GET`/`HEAD` `/api/v1/volumes`, `/api/v1/volumes/{id}` and its `health`, `lineage`, `legs`, `attach`, `digest` (#816); `/api/v1/exports`, `/api/v1/exports/{id}` |
   | `map` | `POST /api/v1/volumes` (create), `POST …/{id}/clone`, `POST`/`DELETE …/{id}/attach`, `POST /api/v1/exports`, `DELETE /api/v1/exports/{id}` |
-  | `seal` | `POST /api/v1/volumes/{id}/seal` |
+  | `seal` | `POST /api/v1/volumes/{id}/seal`, `PUT /api/v1/volumes/{id}/provenance` (#816) |
 
   Anything else (any other route, `/v1`, `/serve/v1`, the kube surface, a
   volume's delete or unseal, `/api/v1/forge-clients` itself) is **403**,

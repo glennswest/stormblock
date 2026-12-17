@@ -149,8 +149,15 @@ pub fn golden_name(name: &str, sha256: &str) -> String {
 /// sha256 of every byte of `dev`, read in 4 MiB steps; the hashing runs on
 /// the blocking pool, never on a runtime worker.
 pub async fn digest(dev: Arc<dyn BlockDevice>) -> Result<String, String> {
-    const STEP: u64 = 4 * 1024 * 1024;
     let size = dev.capacity_bytes();
+    digest_first(dev, size).await
+}
+
+/// sha256 of the first `size` bytes of `dev` (#816: what a builder wrote,
+/// compared without reading it back over NVMe/TCP).
+pub async fn digest_first(dev: Arc<dyn BlockDevice>, size: u64) -> Result<String, String> {
+    const STEP: u64 = 4 * 1024 * 1024;
+    let size = size.min(dev.capacity_bytes());
     let bs = (dev.block_size().max(1)) as u64;
     let step = STEP.div_ceil(bs) * bs;
     let mut h = Sha256::new();

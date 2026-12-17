@@ -405,6 +405,13 @@ fn admin_note(r: &Resolved) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct FullView;
 
+/// The admin's or the node's tier an ordinary call was let through on
+/// (#816): `admin-token`, `client-cert-admin:<name>`, `node-token` or
+/// `client-cert:<fingerprint>`. A destructive call has its [`Caller`]
+/// instead; a provenance record compares the sealer by one or the other.
+#[derive(Debug, Clone)]
+pub struct Tier(pub String);
+
 /// Who a destructive call was allowed for, as the audit log names them
 /// (`admin-token`, `kubernetes:<user>`, …), for a handler that records it
 /// (#143: a golden's `made_by`).
@@ -626,6 +633,14 @@ pub async fn require_token(
 
     if !destructive {
         if is_admin || is_node {
+            let tier = match (&cert_admin, &cert, presented.as_deref() == Some(api_token)) {
+                (Some(name), _, _) if is_admin => format!("client-cert-admin:{name}"),
+                (_, _, _) if is_admin => "admin-token".to_string(),
+                (_, _, true) => "node-token".to_string(),
+                (_, Some(c), false) => format!("client-cert:{}", c.fingerprint),
+                (_, None, false) => "node".to_string(),
+            };
+            req.extensions_mut().insert(Tier(tier));
             return next.run(req).await;
         }
         // A Kubernetes bearer for an ordinary verb (#382, owner's (A) on

@@ -13,9 +13,9 @@
 //!
 //! | scope | what it reaches |
 //! |---|---|
-//! | `read` | `GET` `/api/v1/volumes`, `/api/v1/volumes/{id}`, its `health`, `lineage`, `legs`, `attach`; `/api/v1/exports`, `/api/v1/exports/{id}` |
+//! | `read` | `GET` `/api/v1/volumes`, `/api/v1/volumes/{id}`, its `health`, `lineage`, `legs`, `attach`, `digest` (#816); `/api/v1/exports`, `/api/v1/exports/{id}` |
 //! | `map` | `POST /api/v1/volumes` (create), `POST …/{id}/clone`, `POST`/`DELETE …/{id}/attach`; `POST /api/v1/exports`, `DELETE /api/v1/exports/{id}` |
-//! | `seal` | `POST /api/v1/volumes/{id}/seal` |
+//! | `seal` | `POST /api/v1/volumes/{id}/seal`, `PUT /api/v1/volumes/{id}/provenance` (#816) |
 //!
 //! Anything else (any other route, any other surface) is in no scope: 403,
 //! before any review. No apiserver named (`[management.kubernetes]`): 403.
@@ -81,12 +81,14 @@ pub fn scope(method: &Method, path: &str) -> Option<(&'static str, String)> {
             ("read", "/api/v1/volumes/{id}".to_string())
         }
         ["", "api", "v1", "volumes", id, sub] if !id.is_empty() && !not_a_volume(id) => match (*sub, read) {
-            ("health" | "lineage" | "legs" | "attach", true) => ("read", format!("/api/v1/volumes/{{id}}/{sub}")),
+            ("health" | "lineage" | "legs" | "attach" | "digest", true) => ("read", format!("/api/v1/volumes/{{id}}/{sub}")),
             ("clone", false) if *method == Method::POST => ("map", "/api/v1/volumes/{id}/clone".to_string()),
             ("attach", false) if *method == Method::POST || *method == Method::DELETE => {
                 ("map", "/api/v1/volumes/{id}/attach".to_string())
             }
             ("seal", false) if *method == Method::POST => ("seal", "/api/v1/volumes/{id}/seal".to_string()),
+            // The sealer's record of where the bytes came from (#816).
+            ("provenance", false) if *method == Method::PUT => ("seal", "/api/v1/volumes/{id}/provenance".to_string()),
             _ => return None,
         },
         ["", "api", "v1", "exports"] if read => ("read", "/api/v1/exports".to_string()),
@@ -405,6 +407,8 @@ mod tests {
             ("POST", "/api/v1/exports", "map", "POST /api/v1/exports"),
             ("DELETE", "/api/v1/exports/e1", "map", "DELETE /api/v1/exports/{id}"),
             ("POST", "/api/v1/volumes/v1/seal", "seal", "POST /api/v1/volumes/{id}/seal"),
+            ("PUT", "/api/v1/volumes/v1/provenance", "seal", "PUT /api/v1/volumes/{id}/provenance"),
+            ("GET", "/api/v1/volumes/v1/digest", "read", "GET /api/v1/volumes/{id}/digest"),
         ];
         for (method, path, s, route) in yes {
             assert_eq!(scope(&m(method), path), Some((s, route.to_string())), "{method} {path}");
@@ -436,6 +440,8 @@ mod tests {
             ("GET", "/metrics"),
             ("GET", "/debug/tasks"),
             ("POST", "/api/v1/volumes/v1/seal/extra"),
+            ("POST", "/api/v1/volumes/v1/provenance"),
+            ("DELETE", "/api/v1/volumes/v1/provenance"),
         ];
         for (method, path) in no {
             assert_eq!(scope(&m(method), path), None, "{method} {path}");

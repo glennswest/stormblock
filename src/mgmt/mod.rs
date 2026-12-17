@@ -50,6 +50,7 @@ pub mod live_mirror;
 pub mod volume_move;
 pub mod backup_creds;
 pub mod forge_clients;
+pub mod provenance;
 pub mod revoked_clients;
 pub mod creators;
 pub mod namespaces;
@@ -402,6 +403,8 @@ pub struct AppState {
     /// Named forge client certificates seen, and when each was last used
     /// (#772).
     pub forge_clients: std::sync::Mutex<forge_clients::ForgeClients>,
+    /// Each sealed volume's sealer and builder's provenance (#816).
+    pub provenance: std::sync::Mutex<provenance::Store>,
     /// Node-CA client certificates revoked by the live list (#773).
     pub revoked_clients: revoked_clients::RevokedClients,
     /// Peers' volumes attached here as ublk devices (#328).
@@ -715,6 +718,9 @@ impl AppState {
                 config.management.data_dir.as_deref().map(std::path::Path::new),
             )),
             forge_clients: std::sync::Mutex::new(forge_clients::ForgeClients::load(
+                config.management.data_dir.as_deref().map(std::path::Path::new),
+            )),
+            provenance: std::sync::Mutex::new(provenance::Store::load(
                 config.management.data_dir.as_deref().map(std::path::Path::new),
             )),
             revoked_clients: Default::default(),
