@@ -6,7 +6,7 @@
 
 ### 2026-12-16
 - **feat:** #816, provenance on a sealed volume (stormcentral#2232; owner: every image built on forge1 proves its own origin without stormcentral's database).
-  - The seal keeps who sealed it (`sealed_by`: a named forge client by its name, a Kubernetes user, `admin-token`, `node-token`; `mgmt::auth::Tier` names the tier an ordinary call came in on).
+  - The seal keeps who sealed it (`sealed_by`: a named forge client by its name, a Kubernetes user, `admin-token` or an admin certificate; a seal is the admin's, #274; `mgmt::auth::Tier` names the tier an ordinary call, such as the provenance `PUT`, came in on).
   - `PUT /api/v1/volumes/{id}/provenance {provenance}`, or `provenance` in the seal's body: the builder's map (`repo`, `commit`, `build_id`, `build_vm`, `template`, `template_sha256`, `stormcentral_version`, `crates_csv_sha256`, …), recorded once by the sealer. The same map again is 200, another 409, another identity 403; a volume sealed before this, the admin only. In a forge client's `seal` scope.
   - `GET /api/v1/volumes/{id}` and the listing carry `sealed_by` and `provenance` beside `seal`. An unseal or a delete forgets them. Kept in `<data_dir>/provenance.json` (`mgmt::provenance`).
   - `GET /api/v1/volumes/{id}/digest?bytes=N`: the plain sha256 of a sealed volume's first N bytes, to compare with what the builder wrote without reading it back over NVMe/TCP; `digest` is in a forge client's `read` scope.
