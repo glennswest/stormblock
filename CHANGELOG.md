@@ -4,6 +4,9 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-18
+- **feat:** #819, `golden --tar` accepts `--uuid UUID` and `--time UNIX_SECONDS` to fix the ext4 identity, directory hash seed, format time and tar import mutation time before writing metadata. Omitted options keep the random UUID and current-time defaults. Two independent writable, journaled builds with fixed inputs are checked for equal SHA-256 and clean ext4 metadata.
+
 ### 2026-12-17
 - **fix:** #818, NVMe/TCP exports on forge1 (stormcentral#2238, #2239): "unknown subsystem", reported as Connect Incompatible Format.
   - **A new `/serve/v1` export of a volume is served while its old export drains.** Exports of a volume share its subsystem (`…:vol-<id>`). When sbregistry withdrew a golden's export and made another, the old export's drain shut the subsystem to new Connects, and its release removed namespace 1, the subsystem and the volume's advertised portal. The new export, answered `ACTIVE`, was "unknown subsystem" 50 ms later (forge1 syslog 14:45:48–49, every metagolden adoption).

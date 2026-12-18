@@ -86,9 +86,28 @@ pub async fn unpack<R>(
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
+    unpack_with_time(dev, src, into, compression, whiteouts, None).await
+}
+
+/// Unpack with a fixed mutation clock for reproducible image builds.
+/// Archive member modification times still come from the archive itself.
+pub async fn unpack_with_time<R>(
+    dev: &Arc<dyn BlockDevice>,
+    src: R,
+    into: &str,
+    compression: Compression,
+    whiteouts: bool,
+    time: Option<u32>,
+) -> anyhow::Result<UnpackReport>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
     let mut vol = Volume::open(VolumeDevice::opaque(dev.clone()))
         .await
         .map_err(|e| anyhow::anyhow!("opening filesystem: {e}"))?;
+    if let Some(secs) = time {
+        vol.set_time(secs);
+    }
 
     let options = UnpackOptions {
         into: into.to_string(),

@@ -431,6 +431,12 @@ enum SubCommand {
         /// Filesystem label. Defaults to the output file's stem.
         #[arg(long)]
         label: Option<String>,
+        /// Filesystem UUID for a tar build. Defaults to a random UUID.
+        #[arg(long)]
+        uuid: Option<uuid::Uuid>,
+        /// Fixed Unix time in seconds for formatting and tar import.
+        #[arg(long)]
+        time: Option<u32>,
         /// Archive to unpack, or `-` for standard input. Repeatable, applied
         /// in order — which is how a container image's layers go on.
         #[arg(long = "tar")]
@@ -1590,10 +1596,13 @@ pub async fn run() -> anyhow::Result<()> {
                     slab, meta.as_deref(), out, volumes, *no_contents, *max_file_mb,
                 ).await;
             }
-            SubCommand::Golden { out, size, from_volume, slab, meta, seal, label, tars, whiteouts, fsck, read_only } => {
+            SubCommand::Golden { out, size, from_volume, slab, meta, seal, label, uuid, time, tars, whiteouts, fsck, read_only } => {
                 if let Some(volume) = from_volume {
                     if !tars.is_empty() {
                         anyhow::bail!("--from-volume writes a volume out; it takes no --tar");
+                    }
+                    if uuid.is_some() || time.is_some() {
+                        anyhow::bail!("--uuid and --time apply only when building a golden from tars");
                     }
                     if slab.is_empty() {
                         anyhow::bail!("--from-volume needs the --slab it is in");
@@ -1603,7 +1612,7 @@ pub async fn run() -> anyhow::Result<()> {
                 let Some(size) = size else {
                     anyhow::bail!("--size is needed to build a golden from tars (or give --from-volume)");
                 };
-                return handle_golden(out, size, label.as_deref(), tars, *whiteouts, *fsck, *read_only).await;
+                return handle_golden(out, size, label.as_deref(), *uuid, *time, tars, *whiteouts, *fsck, *read_only).await;
             }
             SubCommand::Clone { slab, meta, golden, name, size } => {
                 return handle_clone(slab, meta.as_deref(), golden, name, size.as_deref()).await;
@@ -5828,6 +5837,8 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         out: &str,
         size: &str,
         label: Option<&str>,
+        uuid: Option<uuid::Uuid>,
+        time: Option<u32>,
         tars: &[String],
         whiteouts: bool,
         fsck: bool,
@@ -5891,7 +5902,9 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         let params = Ext4Params {
             profile: FsProfile::Ext4,
             label: name.clone(),
-            uuid: uuid::Uuid::new_v4(),
+            uuid: uuid.unwrap_or_else(uuid::Uuid::new_v4),
+            hash_seed: uuid,
+            mkfs_time: time.map(u64::from),
             // Nothing will write to this, so it carries neither the machinery for
             // surviving a write nor the space set aside for recovering from a full
             // filesystem. Both would be inherited by every clone on every node.
@@ -5917,7 +5930,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
             let comp = crate::serve::tarfs::parse_compression(None)
                 .map_err(|e| anyhow::anyhow!("{t}: {e}"))?;
             let r =
-                crate::serve::tarfs::unpack(&dev, src, "/", comp, whiteouts).await?;
+                crate::serve::tarfs::unpack_with_time(&dev, src, "/", comp, whiteouts, time).await?;
             let n = r.files + r.directories + r.symlinks + r.hard_links + r.devices;
             println!(
                 "  {name}: {} file(s), {} dir(s), {} link(s) from {t}",
@@ -12721,6 +12734,42 @@ async fn handle_migrate_boot(
 #[cfg(test)]
 mod tests {
     use super::note_no_intent;
+
+    /// #819: UUID, directory hash seed, format time and import mutation time
+    /// all contribute bytes to a writable golden's image.
+    #[tokio::test]
+    async fn a_journaled_tar_golden_with_fixed_identity_and_time_is_byte_identical() {
+        use fio_ext4::tar::{Header, Writer};
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tar = dir.path().join("contents.tar");
+        let mut writer = Writer::new(Vec::new());
+        writer.append(&Header::directory("etc"), b"").await.unwrap();
+        writer.append(&Header::file("etc/config", 7), b"golden\n").await.unwrap();
+        writer.finish().await.unwrap();
+        std::fs::write(&tar, writer.into_inner()).unwrap();
+
+        let id = uuid::Uuid::parse_str("12345678-1234-4567-890a-123456789abc").unwrap();
+        let input = vec![tar.display().to_string()];
+        let mut digests = Vec::new();
+        for index in 0..2 {
+            let image = dir.path().join(format!("golden-{index}.img"));
+            let path = image.display().to_string();
+            super::handle_golden(&path, "64M", Some("fixed-golden"), Some(id), Some(1_700_000_000), &input, true, true, false)
+                .await
+                .unwrap();
+            let dev: std::sync::Arc<dyn crate::drive::BlockDevice> =
+                std::sync::Arc::new(crate::drive::filedev::FileDevice::open(&path).await.unwrap());
+            let layout = crate::fs::ext4::read_layout(&dev).await.unwrap();
+            assert_eq!(layout.uuid, id);
+            assert!(layout.has_journal, "the writable golden carries a journal");
+            assert!(crate::fs::ext4::check(&dev).await.unwrap().is_clean());
+            drop(dev);
+            digests.push(Sha256::digest(std::fs::read(image).unwrap()));
+        }
+        assert_eq!(digests[0], digests[1], "independent builds have equal SHA-256");
+    }
 
     /// #753: an install over a kept data half with a bulk slab (server8's
     /// 512 GB P210) moves the appliance's data slab into the data slab and

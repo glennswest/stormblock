@@ -2,6 +2,12 @@
 
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 
+## #819 — deterministic journaled golden tar images (2026-12-18)
+
+**Plan.** Add tar-only `golden --uuid` and `--time` options. Feed the UUID and Unix timestamp into mkfs before metadata is written, and fix the tar writer's mutation clock for every archive. Keep random UUID and wall-clock defaults when omitted. Verify two independent writable, journaled builds from one tar have equal SHA-256 and pass filesystem checks; run the batch build and one test round after all source and documentation changes are pushed.
+
+**Code written.** `Ext4Params` carries the fixed format time and directory hash seed; `golden` passes a supplied UUID into both identity fields and a supplied time into format and every tar import. The CLI rejects these options with `--from-volume`. A unit test builds two independent 64 MiB journaled images from one tar, checks each filesystem and compares SHA-256. Build and test round follow the pushed code.
+
 ## Batch 2026-12-12: #764, #599, #751
 
 - **#764:** closed. The owner chose option 3 (no bound now); the cancellation-safe write path, then the bound, is #807. Verified by check.sh at 4fd03559 and the short suite on pvetest1/pvetest3.

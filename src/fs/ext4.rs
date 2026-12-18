@@ -211,6 +211,10 @@ pub struct Ext4Params {
     /// Filesystem UUID. Templates get one here; clones get a fresh one at
     /// clone time via [`stamp_uuid`].
     pub uuid: Uuid,
+    /// Directory hash seed. `None` lets the formatter choose a random seed.
+    pub hash_seed: Option<Uuid>,
+    /// Fixed creation time in Unix seconds. `None` uses the current time.
+    pub mkfs_time: Option<u64>,
     /// Lay down a journal. `None` follows the profile — ext4 and ext3 have
     /// one, ext2 does not.
     ///
@@ -242,6 +246,8 @@ impl Default for Ext4Params {
             profile: FsProfile::Ext4,
             label: String::new(),
             uuid: Uuid::new_v4(),
+            hash_seed: None,
+            mkfs_time: None,
             journal: None,
             features: None,
             bytes_per_inode: None,
@@ -266,6 +272,12 @@ impl Ext4Params {
         }
         if let Some(bs) = self.block_size {
             p = p.block_size(bs);
+        }
+        if let Some(secs) = self.mkfs_time {
+            p = p.mkfs_time(secs);
+        }
+        if let Some(seed) = self.hash_seed {
+            p.hash_seed = Some(*seed.as_bytes());
         }
         if self.journal == Some(false) {
             p = p.no_journal();
