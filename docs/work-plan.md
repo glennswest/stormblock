@@ -6,7 +6,7 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 **Plan.** Add tar-only `golden --uuid` and `--time` options. Feed the UUID and Unix timestamp into mkfs before metadata is written, and fix the tar writer's mutation clock for every archive. Keep random UUID and wall-clock defaults when omitted. Verify two independent writable, journaled builds from one tar have equal SHA-256 and pass filesystem checks; run the batch build and one test round after all source and documentation changes are pushed.
 
-**Code written.** `Ext4Params` carries the fixed format time and directory hash seed; `golden` passes a supplied UUID into both identity fields and a supplied time into format and every tar import. The CLI rejects these options with `--from-volume`. A unit test builds two independent 64 MiB journaled images from one tar, checks each filesystem and compares SHA-256. Build and test round follow the pushed code.
+**Verified.** Commit 31a5bc8c: `sc-build --wait 'sh check.sh'` (ef76d68526) passed the release compile, clippy, initramfs tests, all 1,848 nextest tests (including the two-image SHA-256/fsck regression), and available runtime tests. The short test round at that commit passed on pvetest1 (5519b1639f: 5 passed, 0 failed, 1 skipped for the node token); pvetest3's run (9399aa53a1) remained in apiserver readiness at hand-off. Requested the stormblock image once (a841d59cd5e8).
 
 ## Batch 2026-12-12: #764, #599, #751
 
