@@ -2,6 +2,12 @@
 
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 
+## #822 — authenticated and encrypted NVMe/TCP attach (2026-12-18)
+
+**Read.** Per-host DH-HMAC-CHAP is optional today. Discovery filters exports by the presented host NQN, but a discovery connection does not authenticate that claim. NVMe/TCP connections carry plain PDUs. Firmware boot hosts have a distinct NQN-only exception.
+
+**Decision needed before implementation.** The issue asks for TP 8011 TLS 1.3 PSK and the jurisdiction profiles referenced by sqlair#120. NVMe/TCP's TLS PSK exchange and the SQLair post-quantum default, FIPS module requirement, and China SM/TLCP profile need an explicit compatibility rule. Ask the owner which profiles this issue must make operational for NVMe/TCP and what a host does when its configured profile has no conforming transport. Then implement enrollment, authenticated discovery, required host authentication and TLS as one change; commit and push before one build and one test round.
+
 ## #819 — deterministic journaled golden tar images (2026-12-18)
 
 **Plan.** Add tar-only `golden --uuid` and `--time` options. Feed the UUID and Unix timestamp into mkfs before metadata is written, and fix the tar writer's mutation clock for every archive. Keep random UUID and wall-clock defaults when omitted. Verify two independent writable, journaled builds from one tar have equal SHA-256 and pass filesystem checks; run the batch build and one test round after all source and documentation changes are pushed.
