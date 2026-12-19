@@ -2470,7 +2470,8 @@ same table. Placement and health aggregation copy one volume's map under the
 extent map lock, then count legs after releasing it. The publisher similarly
 computes exclusive, shared and physical bytes from one copy per volume. Health
 checks the set of slab IDs under a short registry read, then scores the copied
-map without that lock. File, content and pallet
+map without that lock. Flush and parity resync select slabs or stripes from a
+copied map before doing their work. File, content and pallet
 signature reads resolve a handle from the published catalog before reading
 the volume's bytes.
 

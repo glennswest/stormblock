@@ -3230,9 +3230,12 @@ impl ThinVolumeHandle {
     async fn resync_parity(&self, policy: &RedundancyPolicy, width: usize, parity: u8, opts: &ResyncOptions, report: &mut ResyncReport) {
         use futures_util::stream::StreamExt;
         let attached = self.attached_slabs().await;
-        let stripes: Vec<u64> = {
+        let map = {
             let gem = self.gem.read().await;
-            let Some(map) = gem.get_volume_map(&self.id) else { return };
+            gem.get_volume_map(&self.id).cloned()
+        };
+        let stripes: Vec<u64> = {
+            let Some(map) = map.as_ref() else { return };
             let bad = |l: &Leg| !attached.contains(&l.slab_id) || self.is_failed(l.slab_id);
             let mut s: HashSet<u64> = HashSet::new();
             let mut all: HashSet<u64> = HashSet::new();
@@ -3916,9 +3919,12 @@ impl BlockDevice for ThinVolumeHandle {
             return Ok(());
         }
         // Collect unique slab IDs for this volume, then flush their devices
-        let slab_ids: Vec<SlabId> = {
+        let map = {
             let gem = self.gem.read().await;
-            gem.get_volume_map(&self.id)
+            gem.get_volume_map(&self.id).cloned()
+        };
+        let slab_ids: Vec<SlabId> = {
+            map.as_ref()
                 .map(|m| m.all_legs().map(|l| l.slab_id).collect::<HashSet<_>>().into_iter().collect())
                 .unwrap_or_default()
         };
