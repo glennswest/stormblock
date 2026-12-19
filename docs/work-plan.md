@@ -2,6 +2,10 @@
 
 ## #820 — durable erase-word capture (2026-12-19)
 
+- The durable pending record retains superseded ids across replacements and
+  cancellation. A retry of an old id returns 409 without restoring the
+  destructive word; an identical retry of the current pending id still
+  returns its original acknowledgement. An API regression checks both cases.
 - Boot recovery now distinguishes absent erase-word state from unreadable
   pending, outcome and appliance records. It refuses the destructive word on
   a read or parse error, and a refusal does not overwrite a damaged outcome

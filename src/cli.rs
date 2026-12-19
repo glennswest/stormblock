@@ -19171,6 +19171,7 @@ mod release_erase_tests {
                 state: "pending".into(),
                 asked_at: 1,
                 asked_by: "admin".into(),
+                retired_ids: Vec::new(),
             };
             keep(&engine_dir, &store, &p).await.unwrap();
             mgr.persist().await;

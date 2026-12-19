@@ -89,6 +89,10 @@ pub struct Pending {
     pub state: String,
     pub asked_at: u64,
     pub asked_by: String,
+    /// IDs replaced or cancelled by later requests. A timed-out retry of an
+    /// older request must never replace the newer durable word.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_ids: Vec<String>,
 }
 
 impl Pending {

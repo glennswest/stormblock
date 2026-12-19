@@ -1391,6 +1391,40 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
     assert_eq!(get().await["record"]["c2nr0q2-1711-3"]["state"], "done");
 }
 
+/// #820: a retry after replacement or cancellation must not revive an old
+/// destructive request whose first acknowledgement may have timed out.
+#[tokio::test]
+async fn an_old_erase_word_id_cannot_replace_a_newer_or_cancelled_word() {
+    let n = node(false, None).await;
+    let state_dir = TempDir::new().unwrap();
+    let _ = n.state.state_store.set(Arc::new(stormblock::state::StateStore::in_dir(state_dir.path())));
+    let client = reqwest::Client::new();
+    let put = |id: &'static str| {
+        let client = client.clone();
+        let base = n.base.clone();
+        async move {
+            client.put(format!("{base}/erase-word")).bearer_auth(ADMIN)
+                .json(&json!({"volume": "stormcert-data", "id": id}))
+                .send().await.unwrap()
+        }
+    };
+    assert_eq!(put("first").await.status().as_u16(), 202);
+    assert_eq!(put("second").await.status().as_u16(), 202);
+    let stale = put("first").await;
+    assert_eq!(stale.status().as_u16(), 409);
+    let current: Value = serde_json::from_slice(&std::fs::read(state_dir.path().join("erase-word.json")).unwrap()).unwrap();
+    assert_eq!(current["id"], "second");
+    assert_eq!(current["state"], "pending");
+
+    assert_eq!(client.delete(format!("{}/erase-word", n.base)).bearer_auth(ADMIN)
+        .send().await.unwrap().status().as_u16(), 200);
+    assert_eq!(put("second").await.status().as_u16(), 409);
+    assert_eq!(put("first").await.status().as_u16(), 409);
+    let current: Value = serde_json::from_slice(&std::fs::read(state_dir.path().join("erase-word.json")).unwrap()).unwrap();
+    assert_eq!(current["id"], "second");
+    assert_eq!(current["state"], "cancelled");
+}
+
 /// #821: a recovery may leave Kubernetes unavailable, so the last outcome
 /// is open without exposing the word, while the write still needs admin.
 #[tokio::test]

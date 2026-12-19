@@ -86,16 +86,25 @@ enum PersistWordError {
     Conflict(String),
 }
 
-async fn persist_or_repeat(state: &AppState, p: Pending) -> Result<(Pending, Option<String>), PersistWordError> {
+async fn persist_or_repeat(state: &AppState, mut p: Pending) -> Result<(Pending, Option<String>), PersistWordError> {
     let _gate = write_gate().lock().await;
     let existing = durable_pending(state).await.map_err(PersistWordError::Io)?;
-    if let Some(saved) = existing.as_ref().filter(|saved| saved.pending() && saved.id == p.id) {
-        if saved.volume == p.volume && saved.appliance == p.appliance {
-            return Ok((saved.clone(), None));
+    if let Some(saved) = &existing {
+        if saved.id == p.id {
+            if saved.pending() && saved.volume == p.volume && saved.appliance == p.appliance {
+                return Ok((saved.clone(), None));
+            }
+            return Err(PersistWordError::Conflict(format!(
+                "erase word id {} is already recorded as {}; use a new id", p.id, saved.state
+            )));
         }
-        return Err(PersistWordError::Conflict(format!(
-            "erase word id {} is already pending with different fields; use a new id to replace it", p.id
-        )));
+        if saved.retired_ids.contains(&p.id) {
+            return Err(PersistWordError::Conflict(format!(
+                "erase word id {} was replaced by a later request; use a new id", p.id
+            )));
+        }
+        p.retired_ids = saved.retired_ids.clone();
+        p.retired_ids.push(saved.id.clone());
     }
     let replaced = existing.filter(|saved| saved.pending() && saved.id != p.id).map(|saved| saved.id);
     write_pending_unlocked(state, &p).await.map_err(PersistWordError::Io)?;
@@ -205,6 +214,7 @@ async fn ask(
         state: "pending".into(),
         asked_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         asked_by: caller.map(|Extension(c)| c.0).unwrap_or_else(|| "admin".into()),
+        retired_ids: Vec::new(),
     };
     let started = std::time::Instant::now();
     let saving = state.clone();

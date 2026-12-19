@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #820, durable erase words now remember superseded ids. A timed-out retry cannot replace a newer pending word or revive a cancelled word; an integration regression checks both refusals and the unchanged durable record.
 - **fix:** #828, placement migration, flow-over zero-unmap and validation rollback now fence shared extent-map rewrites against concurrent seals. Legacy migration already holding map guards fails promptly when sealing owns the fence; a regression checks it leaves the source mapping intact.
 - **fix:** #828, resync now removes surplus legs while holding the extent lock and slot fence used to select them, closing a writer/reuse race before the global map rewrite.
 - **fix:** #828, shared-leg resync publication and surplus-leg removal now wait for seals of other volumes whose maps they can rewrite. Dropped slots remain owed until all updated volume records are durable; a cross-volume seal and policy-drop regression checks the fence and deferred release.
