@@ -2074,10 +2074,11 @@ async fn put_provenance(
 /// manifest records for a golden. A verifier compares it without exporting
 /// the volume or reading it through a device of its own.
 ///
-/// Read once per seal and kept on the volume (a sealed volume takes no
-/// writes); `?refresh=true` reads it again. On a task of its own, so a
-/// caller that gives up does not waste the read. An unsealed volume is 409:
-/// its bytes may change under the answer.
+/// Read current bytes through the uncached path for every request, including
+/// when a prior seal digest was recorded; `?refresh=true` is accepted for
+/// existing callers. On a task of its own, so a caller that gives up does
+/// not waste the read. An unsealed volume is 409: its bytes may change under
+/// the answer.
 /// `GET /api/v1/volumes/{id}/content` (#383): a sealed volume's bytes, by
 /// Range, for a node pulling a golden from forge (its kernel's `gpu`, with
 /// its enrolled certificate, `serve::api::forge_node_read`). Sealed only: a
