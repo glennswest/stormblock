@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #827, the legs GET reads the handle's failed-slab set directly; recomputing volume health still entered the global extent map after the detail-map publication. The lock-held regression now consumes and checks the response body.
 - **fix:** #826 and #827, publish requested per-volume extent maps and slab descriptions from the background volume reader. Snapshot changes and paged volume legs use the last complete detail generation without acquiring the volume manager or global extent-map lock. A regression holds both global locks during both GETs and checks subsequent writes and leg moves.
 - **fix:** #793, synonym target summaries, release availability and template-orphan listings read published volume rows instead of waiting for the volume manager; the export presence guard uses the current presence set. Release-erase planning copies metadata and handles before awaiting volume names. Manager-held GET regressions cover the ancillary paths. Separate detailed snapshot-diff and volume-leg lock findings are tracked as #826 and #827.
 - **fix:** #820, reject a pending erase-word retry that reuses an id with different fields, preserving the original durable word and reporting `id_conflict`.

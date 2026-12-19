@@ -1,5 +1,12 @@
 # stormblock — work plan
 
+## Follow-up 2026-12-19: #827, #751, #820, #270
+
+- **#827:** The final request-time GEM read through `handle.health()` was removed in `5ba043d4`; the handler now reads only the handle's failed-slab set and its published map/slab view. The lock-held regression asserts the full response body. Source proof is on the issue. Fresh-VM builds stopped before compilation at the buildbox2 template provenance check (stormcentral#2230), and the short run was rejected because no test machine has a passed release (stormcentral#2299); neither #826 nor #827 is runtime verified or closed.
+- **#751:** Routed behind stormupdate#91. The owner established that a stormd swap cannot replace the boot-unit engine safely; stormupdate's handover swap is the needed interface.
+- **#820:** Durable erase-word PUT/retry/GET/DELETE source remains complete on main through `5274d5fe`, with source proof on the issue. Live verification is subject to the same build VM and test-machine faults.
+- **#270:** The later shelf-test descriptions conflict with the earlier drive-level stormraid answer. The narrowed A/B question and recommendation B are on the issue, marked `needs-owner`; `wait-owner` could not move it because no queued item exists.
+
 ## Batch 2026-12-19: #826, #827
 
 - **#826 and #827:** The detailed volume publisher now captures requested maps together and copies the slab descriptions used by the leg response. Snapshot changes resolve names from published aliases and rows, then compare maps from one generation; paged legs use that same generation. Neither GET acquires the manager or extent-map lock. The integration regression holds both global guards during the GETs and checks later writes and leg moves. Source and docs are ready for the single batch build and test round.
