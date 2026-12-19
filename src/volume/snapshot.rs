@@ -17,6 +17,7 @@ use crate::volume::thin::{ThinVolume, VolumeError};
 /// Clones the volume's extent map in the GEM and increments ref_count on
 /// all shared slab slots. Returns a new `ThinVolume` that is an independent
 /// clone at the point-in-time of the snapshot.
+#[cfg(test)]
 pub async fn create_snapshot(
     source_id: VolumeId,
     name: &str,
@@ -31,6 +32,7 @@ pub async fn create_snapshot(
 /// [`create_snapshot`] with each slab's entries read before the locks were
 /// taken (#438): the ref counts are raised without reading the device under
 /// them while those entries are current.
+#[cfg(test)]
 pub async fn create_snapshot_with(
     source_id: VolumeId,
     name: &str,
@@ -237,6 +239,7 @@ pub struct ResetStats {
 /// The source is re-shared, not copied, so the clone is immediately COW again.
 /// Resetting to a source that has itself moved on yields the source's current
 /// contents, which is the intended "start from the golden image" semantic.
+#[cfg(test)]
 pub async fn reset_to_source(
     clone_id: VolumeId,
     source_id: VolumeId,
@@ -249,7 +252,9 @@ pub async fn reset_to_source(
 }
 
 /// Reset from preread entries. `None` result asks the caller to refresh a
-/// stale table epoch after releasing the extent-map and registry guards.
+/// stale table epoch after releasing the extent-map and registry guards. A
+/// production caller must supply preread entries: the legacy unprepared
+/// path is used by unit tests only and can perform table I/O under guards.
 pub async fn reset_to_source_with(
     clone_id: VolumeId,
     source_id: VolumeId,
@@ -257,6 +262,10 @@ pub async fn reset_to_source_with(
     registry: &mut SlabRegistry,
     pre: Option<&HashMap<SlabId, crate::drive::slottable::Preread>>,
 ) -> Result<Option<(Vec<crate::drive::slab::FreeFinisher>, ResetStats)>, VolumeError> {
+    #[cfg(not(test))]
+    let pre = Some(pre.ok_or_else(|| VolumeError::Drive(crate::drive::DriveError::Other(
+        anyhow::anyhow!("reset requires prepared slot entries before global write guards")
+    )))?);
     let mut prepared = HashMap::new();
     if let Some(pre) = pre {
         let mut indices: HashMap<SlabId, Vec<u64>> = HashMap::new();

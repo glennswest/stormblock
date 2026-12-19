@@ -105,7 +105,9 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
   refcount. Clone creation and reset prepare slot entries outside the global
   map and slab-registry write guards; a changed table generation is reread
   before retry, and reset finishes table writes and discards after those
-  guards are released. A **sealed** volume takes no writes and is what clones come from.
+  guards are released. The old direct clone/reset helpers that could perform
+  table I/O under caller-held guards are available only to unit tests. A
+  **sealed** volume takes no writes and is what clones come from.
   Sealed volumes also refuse size changes and clone resets. Sealing waits for
   writes, mirrored copies and discards already in flight,
   then flushes their data before it records the seal. A digest read fails on

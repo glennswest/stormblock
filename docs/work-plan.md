@@ -129,9 +129,13 @@
   the slab. Source regressions cover a
   failed unseal write and a stale cache in that lower device. The initramfs
   and buildbox2 suspect volumes remain preserved; an independent byte read
-  is required to identify which historical mismatch came from media.
+  is required to identify which historical mismatch came from media. This
+  session's unauthenticated forge1 content read returned 401; the forensic
+  read remains with the credentialed master.
 - **#829:** Prepared clone and reset slot updates are on main at `aff45224`;
-  the global write guards do no slot-table I/O in those paths.
+  the global write guards do no slot-table I/O in those paths. The legacy
+  direct helpers are now test-only, and a production reset rejects absent
+  preread entries before it can reach the table under global guards.
 - **#793:** The published volume GET table and clone lock-boundary changes
   are in source. Field latency acceptance still needs a current image on a
   test machine: list p99 under 10 ms, no stormpump `STALLED`, and lockwatch

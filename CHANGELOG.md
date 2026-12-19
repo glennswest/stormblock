@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #829 removes legacy direct clone/reset helpers from production and requires prepared slot entries for reset, so no production clone/reset path can fall back to slot-table I/O under global write guards. #828 and #793 still await independent media and live latency verification.
 - **fix:** #830 and #831 reject short erase writes and uncached verification reads, and short thin-volume padded read/write or mapped-range zeroing transfers; fault-injection regressions cover both paths.
 - **fix:** #828, one-off golden minting now requires a complete write, and pallet partition reads bypass content caches and reject short reads. Pallet partition writes reject short device writes, including read-modify-write edges; regression checks fresh bytes and partial transfers.
 - **fix:** #828, golden import and image creation now reject short destination writes before sealing, pallet composition rejects short header/member writes, and StormFS chunk copies reject short uncached source reads or destination writes. Software zeroing checks each device write too.
