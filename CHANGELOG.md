@@ -5,6 +5,10 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-18
+- **fix:** #824, publish a complete per-node slab durability report in the background. Durability and health GETs read the report without taking the volume manager; the current durability fault is read independently. A new node reports temporary unavailability for the protected durability GET until its first report is ready.
+- **fix:** #825, restore repairs stage golden slot corrections and sync them after releasing global locks. Migration publication uses preread slot entries with epoch retries, carries destination shares in memory, and frees rejected destinations after releasing the extent map. Slow table-write and manager-held read regressions cover the lock boundaries.
+
+### 2026-12-18
 - **fix:** #793, remove remaining volume-manager inventory scans from the UI, serving API, background counters, clone cleanup and writer decisions. Serving volume inventory and ancillary volume reads use the published table or a short handle snapshot; tests hold each global lock while volume list, placement and show answer, and run clone, attach and slab-sync updates to a 10,000-row published table during p99 reads.
 - **fix:** #793, scratch cleanup reads slot entries before taking the extent map and registry, then finishes slab table writes and discards after releasing both; volume deletion rereads a changed table off-lock instead of falling back to I/O under the locks.
 - **fix:** #793, Kubernetes bearer review of volume lists and show resolves namespaces from the published table, so authorization cannot reintroduce a volume-manager wait ahead of an otherwise lock-free GET.

@@ -1,5 +1,11 @@
 # stormblock — work plan
 
+## Batch 2026-12-18: #824, #825
+
+- **#824:** Source at `d1277edb` publishes the slab durability report from a detached refresh (at most once per five seconds). The protected durability GET and open health read its last complete report without a volume-manager lock; the fault stays live. A lock regression holds the manager while the durability response completes. The first protected GET returns `503` until the first report is ready.
+- **#825:** Source at `d1277edb` stages golden repair entries in memory and syncs after releasing global locks. Migration publication prereads source entries and checks table epochs under short guards, retries changed epochs, carries shares in memory and frees rejected destinations after map publication. A slow slot-table write regression checks that an unrelated extent-map reader answers during restore repair.
+- **Verification:** `SC_BUILD_ISSUE=824 sc-build --wait 'sh check.sh'` was rejected before compilation at build job `d21f84e9e4`: build VM template 3899 lacks complete buildbox2 provenance. Its detached retry is `20261219-051311-d1277edb`. No image boot or test-machine run is claimed on this commit.
+
 ## Batch 2026-12-18: #793, #751, #820
 
 - **#793:** Source includes a published volume read table for list, placement, show and related reads. This batch removes further manager-held inventory scans from the legacy UI, serving API, arrays, namespace usage, counters, clone cleanup and writer decisions; Kubernetes bearer review gets volume namespaces from that table too. Release and golden content, synonym target lists and stormdist forge inventory use catalog or published rows. StormFS extent-map reporting copies its map before formatting. Scratch cleanup and volume deletion keep table reads, slab writes and discards outside the global extent-map lock. The lock regressions hold the extent map and manager separately while list, placement, show and namespace usage answer, including bearer-authenticated reads. Source committed on main; fresh-VM build and field timing are external verification.

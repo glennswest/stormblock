@@ -835,7 +835,10 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
     own region is full while the data directory's `metadata.v2` holds the
     record; not counted against `ok`) and `short` (slabs whose region cannot
     hold it). Read without waiting on the volume manager; while it is busy,
-    the last reading.
+    the last complete report. A background refresh runs at most once every
+    five seconds; the protected durability GET answers `503` until the first
+    report is ready. The durability fault itself is read live, outside the
+    manager lock (#824).
   And `"ublk_stuck"` (#337): every request a ublk device was handed and has
   not answered for 30 s or more, oldest first, with `device`
   (`volume:<id>`), `ublk` (`/dev/ublkbN`), `queue`, `tag`, `op` (`flush`,
@@ -969,6 +972,11 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   write moved the epoch in between, it lets both locks go, reads them again,
   and tries again, up to `PREREAD_TRIES` (3). Only after that does it read
   what is left under the locks, with a WARN.
+- Golden slot repair reads table entries before changing in-memory ownership,
+  then syncs the corrected entries after releasing the extent map and slab
+  registry. Migration reads source shares before its publish guard, retries a
+  changed table epoch, and frees rejected destination slots after releasing
+  the extent map (#825).
 - Every API request ends with one line (#365): `api: <method> <path>
   [?<keys>] <status> <ms>ms lock-wait <ms>ms caller <admin|node|client-cert|bearer|
   anonymous|open> peer <addr> agent <User-Agent> req <id>`, INFO (WARN at 5xx or from 1 s, so
