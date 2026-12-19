@@ -17,6 +17,11 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- A writable clone can share physical legs with a sealed parent. Mirror and
+  parity rebuilds use uncached source bytes regardless of the clone's seal
+  state. Dirty parity repair and resync verification give a shared parity
+  group private corrected legs instead of rewriting the sealed parent's leg;
+  failed dirty repairs keep their log. Regressions exercise both paths.
 - The lower-device audit found read-ahead, replication and RAID replacement
   wrappers returning ordinary cached bytes for an uncached request. They now
   forward the request; RAID 1/10/5/6 carries it to member and degraded

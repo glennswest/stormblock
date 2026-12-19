@@ -2518,6 +2518,10 @@ Synonym target summaries, release availability and template-orphan listings
 also use published volume rows; their GET paths do not wait for a writer's
 volume-manager lock.
 
+Rebuilds read current device bytes when they copy a leg shared by a writable
+clone and a sealed parent. Dirty-stripe and resync parity repair give the
+clone private parity legs; they leave the sealed parent's shared legs alone.
+
 Formatting a filesystem is the expensive part of provisioning a volume: a
 256 MiB ext4 laid down over the network takes ~20 s, while cloning a sealed
 template is effectively instant and starts at near-zero allocation. So format

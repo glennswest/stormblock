@@ -6328,6 +6328,48 @@ mod redundancy_tests {
     }
 
     #[tokio::test]
+    async fn clone_rebuild_copies_current_bytes_for_its_sealed_parent() {
+        let d = dir();
+        let slot = 4096;
+        let mut mgr = VolumeManager::with_data_dir(slot, d.join("meta")).unwrap();
+        let path = d.join("shared-source.bin");
+        let inner: Arc<dyn BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(path.to_str().unwrap(), 8 * 1024 * 1024).await.unwrap(),
+        );
+        let cached = Arc::new(CachedLeg {
+            inner: inner.clone(),
+            stale_at: std::sync::atomic::AtomicU64::new(u64::MAX),
+        });
+        mgr.add_slab(Slab::format(cached.clone(), slot, StorageTier::Hot).await.unwrap()).await;
+        let parent = mgr.create_volume_any("sealed-parent", slot).await.unwrap();
+        mgr.get_volume(&parent).unwrap().write(0, &[1; 4096]).await.unwrap();
+        mgr.seal_volume(parent, None).await.unwrap();
+        let clone = mgr.create_snapshot(parent, "writable-clone").await.unwrap();
+        let source = mgr.gem().read().await.lookup(parent, 0).unwrap().primary();
+        let at = mgr.registry().read().await.get(&source.slab_id).unwrap()
+            .slot_device_and_offset(source.slot_idx, 0).unwrap().1;
+        inner.write(at, &[2; 4096]).await.unwrap();
+        inner.flush().await.unwrap();
+        cached.stale_at.store(at, std::sync::atomic::Ordering::SeqCst);
+
+        let (target, _) = file_slab(&d, "shared-target", slot).await;
+        mgr.add_slab(target).await;
+        mgr.set_redundancy(clone, RedundancyPolicy::mirror(2)).await.unwrap();
+        let report = mgr.resync_volume(clone, false).await.unwrap();
+        assert_eq!(report.legs_added, 1, "{report:?}");
+        let parent_legs = mgr.gem().read().await.lookup(parent, 0).unwrap();
+        let clone_legs = mgr.gem().read().await.lookup(clone, 0).unwrap();
+        let new = clone_legs.legs().find(|leg| *leg != source).unwrap();
+        assert!(parent_legs.legs().any(|leg| leg == new), "shared rebuild reaches sealed parent");
+        let reg = mgr.registry().read().await;
+        let mut copied = [0u8; 4096];
+        reg.get(&new.slab_id).unwrap().read_slot(new.slot_idx, 0, &mut copied).await.unwrap();
+        assert_eq!(copied, [2; 4096], "sealed parent's replacement must use current bytes");
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
     async fn sealed_parity_rebuild_hashes_current_member_bytes() {
         let d = dir();
         let slot = 4096;
@@ -6379,6 +6421,49 @@ mod redundancy_tests {
         let mut parity = [0u8; 4096];
         reg.get(&rebuilt.slab_id).unwrap().read_slot(rebuilt.slot_idx, 0, &mut parity).await.unwrap();
         assert_eq!(parity, [4 ^ 2; 4096], "parity must use the current source bytes");
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn clone_dirty_parity_repair_does_not_rewrite_sealed_parents_leg() {
+        let d = dir();
+        let slot = 4096;
+        let mut mgr = VolumeManager::with_data_dir(slot, d.join("meta")).unwrap();
+        for name in ["parity-a", "parity-b", "parity-c", "parity-d"] {
+            let (slab, _) = file_slab(&d, name, slot).await;
+            mgr.add_slab(slab).await;
+        }
+        let parent = mgr.create_volume_with(
+            "sealed-parity-parent", slot * 2,
+            CreateOptions::redundant(RedundancyPolicy::parity(2, 1)),
+        ).await.unwrap();
+        let parent_dev = mgr.get_volume(&parent).unwrap();
+        parent_dev.write(0, &[1; 4096]).await.unwrap();
+        parent_dev.write(slot, &[2; 4096]).await.unwrap();
+        parent_dev.flush().await.unwrap();
+        mgr.seal_volume(parent, None).await.unwrap();
+        let clone = mgr.create_snapshot(parent, "parity-clone").await.unwrap();
+        let old = mgr.gem().read().await.lookup_parity(parent, 0).unwrap().legs[0];
+        let source = mgr.gem().read().await.lookup(parent, 0).unwrap().primary();
+        let (device, at) = mgr.registry().read().await.get(&source.slab_id).unwrap()
+            .slot_device_and_offset(source.slot_idx, 0).unwrap();
+        device.write(at, &[4; 4096]).await.unwrap();
+        device.flush().await.unwrap();
+
+        let report = mgr.get_volume_handle(&clone).unwrap().verify_stripes(&[0]).await;
+        assert_eq!(report.parity_verified, 1, "{report:?}");
+        let parent_leg = mgr.gem().read().await.lookup_parity(parent, 0).unwrap().legs[0];
+        let clone_leg = mgr.gem().read().await.lookup_parity(clone, 0).unwrap().legs[0];
+        assert_eq!(parent_leg, old);
+        assert_ne!(clone_leg, old);
+        let reg = mgr.registry().read().await;
+        let mut parent_parity = [0u8; 4096];
+        let mut clone_parity = [0u8; 4096];
+        reg.get(&old.slab_id).unwrap().read_slot(old.slot_idx, 0, &mut parent_parity).await.unwrap();
+        reg.get(&clone_leg.slab_id).unwrap().read_slot(clone_leg.slot_idx, 0, &mut clone_parity).await.unwrap();
+        assert_eq!(parent_parity, [1 ^ 2; 4096]);
+        assert_eq!(clone_parity, [4 ^ 2; 4096]);
         drop(reg);
         let _ = std::fs::remove_dir_all(&d);
     }

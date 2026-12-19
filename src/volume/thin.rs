@@ -1077,7 +1077,7 @@ impl ThinVolumeHandle {
         for &stripe in stripes {
             let _s = self.shard(stripe).lock().await;
             let _f = self.fenced_stripe(stripe, width).await;
-            let members = match self.assemble_stripe(stripe, width).await {
+            let members = match self.assemble_stripe_with_cache(stripe, width, false).await {
                 Ok(m) => m,
                 Err(e) => {
                     report.unrecoverable += 1;
@@ -1088,10 +1088,14 @@ impl ThinVolumeHandle {
             let group = { let gem = self.gem.read().await; gem.lookup_parity(self.id, stripe).cloned() };
             let Some(g) = group else { continue };
             if g.ref_count > 1 {
-                // Shared with a clone: the stripe's parity belongs to both
-                // and a recompute from *this* volume's members is only right
-                // if they are the same — which they are, or the group would
-                // have been copied on write. Recompute in place.
+                // A dirty shared parity leg may also belong to a sealed
+                // golden. Give this writable volume its own corrected group
+                // instead of changing bytes the golden still names.
+                match self.cow_parity_group(stripe, width, parity, &policy, Some(&g), &members).await {
+                    Ok(()) => report.parity_verified += g.legs.len(),
+                    Err(e) => report.errors.push(format!("stripe {stripe} shared parity: {e}")),
+                }
+                continue;
             }
             let refs: Vec<Option<&[u8]>> = members.iter().map(|m| Some(m.as_slice())).collect();
             let want = stripe::compute_parity(&refs, self.slot_size as usize, parity);
@@ -1105,7 +1109,9 @@ impl ThinVolumeHandle {
                 }
             }
         }
-        let _ = self.stripe_log.read().unwrap().clear();
+        if report.errors.is_empty() && report.unrecoverable == 0 {
+            let _ = self.stripe_log.read().unwrap().clear();
+        }
         report
     }
 
@@ -3116,9 +3122,10 @@ impl ThinVolumeHandle {
         let mut data = vec![0u8; self.slot_size as usize];
         let mut got = false;
         for leg in &healthy {
-            // A sealed volume's replacement leg must contain the current
-            // device bytes, even when a lower layer has a stale read cache.
-            if self.read_leg_with_cache(*leg, 0, &mut data, !self.is_sealed()).await.is_ok() {
+            // A replacement can be published in every map sharing this leg,
+            // including a sealed golden even when this handle is a writable
+            // clone. Rebuild only from the device's current bytes.
+            if self.read_leg_with_cache(*leg, 0, &mut data, false).await.is_ok() {
                 got = true;
                 break;
             }
@@ -3366,7 +3373,9 @@ impl ThinVolumeHandle {
         let _seal = self.snap_gate.read().await;
         let _s = self.shard(stripe).lock().await;
         let _f = self.fenced_stripe(stripe, width).await;
-        let members = match self.assemble_stripe_with_cache(stripe, width, !self.is_sealed()).await {
+        // A clone may share these members with a sealed volume; a rebuilt
+        // member or parity leg must reflect current device bytes in both.
+        let members = match self.assemble_stripe_with_cache(stripe, width, false).await {
             Ok(m) => m,
             Err(e) => {
                 out.unrecoverable += 1;
@@ -3438,6 +3447,16 @@ impl ThinVolumeHandle {
                 }
             }
             Some(g) => {
+                if opts.verify && !self.is_sealed() && g.ref_count > 1 {
+                    // Verification is a repair. A shared parity leg can
+                    // belong to a sealed volume, so repair this volume's
+                    // private copy and leave the shared physical leg alone.
+                    match self.cow_parity_group(stripe, width, parity, policy, Some(&g), &members).await {
+                        Ok(()) => out.verified += g.legs.len(),
+                        Err(e) => out.errors.push(format!("stripe {stripe} shared parity: {e}")),
+                    }
+                    return out;
+                }
                 // A shared group's new parity legs are its owner's (#760).
                 let owner_vol: Option<VolumeId> = if g.ref_count > 1 {
                     let present: Vec<Leg> = {
