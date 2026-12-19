@@ -101,16 +101,17 @@ impl Pending {
 }
 
 /// The API's word kept (#791): written into the engine's data directory,
-/// then the directory captured to `stormblock-state` at once, so the next
+/// then that one record written to `stormblock-state`, so the next
 /// boot finds it whatever happens to the running engine after the answer.
 pub async fn keep(dir: &std::path::Path, store: &crate::state::StateStore, p: &Pending) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".{PENDING}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join(PENDING)).map_err(|e| e.to_string())?;
     store
-        .capture_from(dir)
+        .put(PENDING, bytes)
         .await
-        .map_err(|e| format!("capturing it to {}: {e}", crate::release_erase::STATE_VOLUME))?;
+        .map_err(|e| format!("keeping it on {}: {e}", crate::release_erase::STATE_VOLUME))?;
     Ok(())
 }
 

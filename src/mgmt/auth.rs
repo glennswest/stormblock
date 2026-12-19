@@ -836,7 +836,18 @@ pub async fn require_token(
         }
         if own {
         } else {
-        match kube.review_in(bearer, &resource, &verb, target.as_deref(), review_ns.as_deref()).await {
+        let review_started = std::time::Instant::now();
+        let review = if path == "/api/v1/erase-word" {
+            tokio::time::timeout(std::time::Duration::from_secs(8),
+                kube.review_in(bearer, &resource, &verb, target.as_deref(), review_ns.as_deref()))
+                .await.unwrap_or_else(|_| Review::Unavailable("authorization review exceeded 8 s".into()))
+        } else {
+            kube.review_in(bearer, &resource, &verb, target.as_deref(), review_ns.as_deref()).await
+        };
+        if path == "/api/v1/erase-word" {
+            tracing::info!(elapsed_ms = review_started.elapsed().as_millis(), "erase word bearer review finished (#820)");
+        }
+        match review {
             Review::Allowed(u) => {
                 rec.who = format!("kubernetes:{}", u.username);
                 rec.decision = "allowed".into();
@@ -1175,4 +1186,3 @@ mod tests {
         std::env::remove_var("STORMBLOCK_TOKEN_FILE");
     }
 }
-

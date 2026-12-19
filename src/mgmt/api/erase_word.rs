@@ -5,7 +5,7 @@
 //! A node rebooted onto its own disk stages no forge claim, and its own
 //! install-config sits on a filesystem the node has mounted, which the engine
 //! does not write under it. So the word asked here is kept in the engine's
-//! state, captured to `stormblock-state` before the answer, as a release
+//! state, written to `stormblock-state` before the answer, as a release
 //! ticket is (#291). `boot-local` reads it at the next boot from the node's
 //! own disk, after the staged install-configs and before the node's own
 //! install-config, and runs it on the same path and the same terms.
@@ -22,7 +22,7 @@
 //!   the source, why, every place it looked).
 //! - `DELETE` (destructive): the waiting word cancelled.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
@@ -58,10 +58,42 @@ fn read_json<T: serde::de::DeserializeOwned>(state: &AppState, name: &str) -> Op
     serde_json::from_slice(&std::fs::read(std::path::Path::new(dir).join(name)).ok()?).ok()
 }
 
-async fn write_pending(state: &AppState, p: &Pending) -> Result<(), String> {
+fn write_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn write_pending_unlocked(state: &AppState, p: &Pending) -> Result<(), String> {
     let dir = state.config.management.data_dir.as_deref().ok_or("no data directory")?;
     let store = state.state_store.get().ok_or("no state volume")?;
     ew::keep(std::path::Path::new(dir), store, p).await
+}
+
+async fn write_pending(state: &AppState, p: &Pending) -> Result<(), String> {
+    let _gate = write_gate().lock().await;
+    write_pending_unlocked(state, p).await
+}
+
+async fn persist_or_repeat(state: &AppState, p: Pending) -> Result<Pending, String> {
+    let _gate = write_gate().lock().await;
+    if let Some(existing) = read_json::<Pending>(state, ew::PENDING)
+        .filter(|saved| saved.pending() && saved.id == p.id && saved.volume == p.volume && saved.appliance == p.appliance)
+    {
+        let store = state.state_store.get().ok_or("no state volume")?;
+        let durable = store.get(ew::PENDING).await
+            .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok());
+        if durable.as_ref() == Some(&existing) {
+            return Ok(existing);
+        }
+    }
+    write_pending_unlocked(state, &p).await?;
+    Ok(p)
+}
+
+fn accepted(p: Pending, replaced: Option<String>) -> Response {
+    (StatusCode::ACCEPTED,
+        Json(json!({"word": p, "replaced": replaced, "runs": "at the next boot from this node's disk"})))
+        .into_response()
 }
 
 async fn appliance(state: &AppState) -> bool {
@@ -123,16 +155,16 @@ async fn ask(
         asked_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         asked_by: caller.map(|Extension(c)| c.0).unwrap_or_else(|| "admin".into()),
     };
-    if let Err(e) = write_pending(&state, &p).await {
-        return answer(StatusCode::INTERNAL_SERVER_ERROR, "word", e);
-    }
-    println!("ERASE: word {id} ({}) kept by {}: runs at the next boot from this node's disk (#791)", p.volume, p.asked_by);
+    let started = std::time::Instant::now();
+    let saving = state.clone();
+    let saved = tokio::spawn(async move { persist_or_repeat(&saving, p).await }).await;
+    tracing::info!(id = %id, elapsed_ms = started.elapsed().as_millis(), "erase word durable write finished (#820)");
+    let p = match saved.unwrap_or_else(|e| Err(format!("erase word save task: {e}"))) {
+        Ok(p) => p,
+        Err(e) => return answer(StatusCode::INTERNAL_SERVER_ERROR, "word", e),
+    };
     tracing::warn!("erase word {id} ({}) asked by {}: runs at the next boot (#791)", p.volume, p.asked_by);
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({"word": p, "replaced": replaced, "runs": "at the next boot from this node's disk"})),
-    )
-        .into_response()
+    accepted(p, replaced)
 }
 
 async fn cancel(State(state): State<Arc<AppState>>) -> Response {

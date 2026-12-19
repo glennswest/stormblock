@@ -1271,6 +1271,8 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
     assert_eq!((code, body["code"].as_str()), (409, Some("not_a_node")), "{body}");
     let state_dir = TempDir::new().unwrap();
     let _ = n.state.state_store.set(Arc::new(stormblock::state::StateStore::in_dir(state_dir.path())));
+    let data_dir = n.state.config.management.data_dir.clone().unwrap();
+    std::fs::write(std::path::Path::new(&data_dir).join("unrelated-state.bin"), vec![0u8; 16 << 20]).unwrap();
 
     // What the boot would refuse is refused here.
     for bad in [
@@ -1302,6 +1304,12 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
     assert_eq!(code, 202, "{body}");
     assert_eq!(body["word"]["state"], "pending");
     assert_eq!(body["word"]["id"], "c2nr0q2-1711-3");
+    assert!(n.state.state_store.get().unwrap().get("unrelated-state.bin").await.is_none(),
+        "the erase-word PUT must not capture unrelated state files");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let (code, retried) = put(ADMIN, word.clone()).await;
+    assert_eq!(code, 202, "{retried}");
+    assert_eq!(retried["word"], body["word"], "a retry reports the durable original word");
     let kept: Value = serde_json::from_slice(&std::fs::read(state_dir.path().join("erase-word.json")).unwrap()).unwrap();
     assert_eq!((kept["id"].as_str(), kept["state"].as_str()), (Some("c2nr0q2-1711-3"), Some("pending")));
     let g = get().await;
@@ -1318,7 +1326,6 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
     assert_eq!(call(&n, M::DELETE, "/erase-word", Some(ADMIN), None).await, 404);
 
     // An id a boot recorded done is not asked again.
-    let data_dir = n.state.config.management.data_dir.clone().unwrap();
     std::fs::write(
         std::path::Path::new(&data_dir).join("erase-words.json"),
         serde_json::to_vec(&json!({"c2nr0q2-1711-3": {"volume": "stormcert-data", "state": "done", "source": "x", "at": 1}})).unwrap(),
