@@ -3046,6 +3046,9 @@ impl ThinVolumeHandle {
         }
 
         if !drops.is_empty() {
+            // A seal record must not capture one of these legs between map
+            // removal and slot release, then reboot into a freed slot.
+            let _seal = self.snap_gate.read().await;
             {
                 let mut gem = self.gem.write().await;
                 for leg in &drops {

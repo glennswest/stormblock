@@ -9,7 +9,7 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
-- Mirror rebuild and deferred shared-leg publication now hold the seal gate
+- Mirror rebuild, shared-leg publication and surplus-leg removal hold the seal gate
   while changing placement. A regression verifies rebuild cannot publish its
   new leg before a pending seal releases the gate.
 - Sealed mirror and parity resync now read source legs uncached before
