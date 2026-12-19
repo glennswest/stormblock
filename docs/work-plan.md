@@ -1,5 +1,12 @@
 # stormblock — work plan
 
+## Batch 2026-12-18: #793, #751, #820
+
+- **#793:** Source includes a published volume read table for list, placement, show and related reads. This batch removes further manager-held inventory scans from the legacy UI, serving API, counters, clone cleanup and writer decisions. The lock regression holds the extent map and manager separately while list, placement and show answer. Source committed on main; fresh-VM build and field timing are external verification.
+- **#751:** Owner routed the golden swap failure to stormupdate#91. The stormblock issue is queued after that issue; its boot-unit golden does not receive stormd configuration.
+- **#820:** PUT writes only the word to the state volume, keeps a timed-out client's save running, and serializes retries with it. A repeat of the same id returns the original durable record. Bearer review has an 8 s bound; a slow review returns 503 without recording a word. The integration test puts an unrelated 16 MiB file in working state and verifies it is not copied, then retries the id.
+
+
 ## #793 — volume API read table (2026-12-18, P0)
 
 The owner observed `GET /api/v1/volumes` waiting 21 s on the extent map on

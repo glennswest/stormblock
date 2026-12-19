@@ -5,6 +5,11 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-18
+- **fix:** #793, remove remaining volume-manager inventory scans from the UI, serving API, background counters, clone cleanup and writer decisions. Serving volume inventory and ancillary volume reads use the published table or a short handle snapshot; tests hold each global lock while volume list, placement and show answer.
+- **fix:** #820, persist only the erase-word record instead of copying the entire working state, bound Kubernetes bearer review to 8 seconds, and make retries return the original durable word after any in-flight save finishes.
+- **chore:** #751 follows stormupdate#91 per the owner's swap routing; stormblock's boot-unit golden remains outside the stormd swap.
+
+### 2026-12-18
 - **fix:** #793, publish an in-memory volume API table asynchronously, with a bounded publish request after successful API writes. Volume list (including placement and unowned clones) and show use the published rows instead of waiting for the volume manager or extent map; health, access, secret status, lineage and digest metadata read the same table. File, content and pallet-signature routes resolve handles from the catalog. Placement, health, space-use, flush and parity resync aggregation release the extent map before walking a volume's legs; publication startup cannot miss a wakeup. Lockwatch reports holds from 50 ms.
 
 ### 2026-12-18
