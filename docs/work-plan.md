@@ -3,9 +3,10 @@
 ## Batch 2026-12-19: #828, #829, #793 — seal persistence and acceptance
 
 - **#828:** Unseal now holds both per-volume write gates while writing its
-  record directly, even when ordinary persists are deferred. A failed write
-  leaves the runtime sealed. Plain and parity integrity reads propagate the
-  uncached request to the device below the slab. Source regressions cover a
+  record directly, without its old digest, even when ordinary persists are
+  deferred. A failed write restores the runtime seal and digest. Plain and
+  parity integrity reads propagate the uncached request to the device below
+  the slab. Source regressions cover a
   failed unseal write and a stale cache in that lower device. The initramfs
   and buildbox2 suspect volumes remain preserved; an independent byte read
   is required to identify which historical mismatch came from media.

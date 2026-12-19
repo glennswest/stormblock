@@ -948,18 +948,24 @@ impl VolumeManager {
         // Keep writes out until the unsealed record is durable. Otherwise a
         // failed persist leaves changed bytes behind a sealed disk record.
         let _writes = handle.hold_seal_writes().await;
+        let prior_digest = self.digests.remove(&id);
+        let queued_digest = self.to_digest.remove(&id);
         handle.set_sealed(false);
         // The ordinary checked persist may be deferred by a caller. Opening
         // the write gate requires the record itself to have reached storage.
         if let Err(e) = self.write_records_now().await {
             handle.set_sealed(true);
+            if let Some(digest) = prior_digest {
+                self.digests.insert(id, digest);
+            }
+            if queued_digest {
+                self.to_digest.insert(id);
+                self.digest_wake.notify_one();
+            }
             return Err(VolumeError::Drive(DriveError::Io(std::io::Error::other(
                 format!("volume {}: unseal record was not written ({e}); volume remains sealed", id.0),
             ))));
         }
-        // What it held may change now: its digest says nothing any more.
-        self.digests.remove(&id);
-        self.to_digest.remove(&id);
         Ok(())
     }
 
@@ -6221,6 +6227,9 @@ mod redundancy_tests {
         let handle = mgr.get_volume_handle(&id).unwrap();
         handle.write(0, &[1; 4096]).await.unwrap();
         mgr.seal_volume(id, None).await.unwrap();
+        let digest = crate::volume::metadata::SealDigest::new([7; 32]);
+        mgr.set_seal_digest(id, Some(digest));
+        mgr.write_records_now().await.unwrap();
 
         // A failed metadata write must not open an in-memory write window:
         // on restart the last good record can still say this is sealed.
@@ -6229,11 +6238,16 @@ mod redundancy_tests {
         std::fs::write(&metadata, b"blocked").unwrap();
         assert!(mgr.unseal_volume(id).await.is_err());
         assert!(handle.is_sealed());
+        assert_eq!(mgr.seal_digest(&id), Some(digest));
         assert!(handle.write(0, &[2; 4096]).await.is_err());
 
         std::fs::remove_file(&metadata).unwrap();
         std::fs::rename(&saved, &metadata).unwrap();
         mgr.unseal_volume(id).await.unwrap();
+        let record = VolumeManager::load_data_dir(&metadata).await.unwrap().unwrap();
+        let unsealed = record.volumes.iter().find(|v| v.id == id).unwrap();
+        assert!(!unsealed.sealed);
+        assert!(unsealed.digest.is_none());
         handle.write(0, &[2; 4096]).await.unwrap();
         let _ = std::fs::remove_dir_all(d);
     }
