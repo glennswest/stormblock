@@ -1254,7 +1254,7 @@ impl RaidArray {
 
     /// Read `[moff, moff+len)` from a member of `set` that holds it, failing
     /// and moving past any that cannot be read.
-    async fn mirror_read_at(&self, set: &[usize], moff: u64, buf: &mut [u8]) -> DriveResult<()> {
+    async fn mirror_read_at(&self, set: &[usize], moff: u64, buf: &mut [u8], uncached: bool) -> DriveResult<()> {
         let mut tried = Vec::new();
         loop {
             let holders = self.holders(moff + buf.len() as u64);
@@ -1263,8 +1263,21 @@ impl RaidArray {
                 return Err(RaidError::TooManyFailures { failed: self.failed_count(), max_tolerated: self.geometry().tolerated() }.into());
             }
             let pick = cands[(self.read_counter.fetch_add(1, Ordering::Relaxed) as usize) % cands.len()];
-            match holders[pick].as_ref().unwrap().read(DATA_OFFSET + moff, buf).await {
-                Ok(_) => return Ok(()),
+            let dev = holders[pick].as_ref().unwrap();
+            let read = if uncached {
+                dev.read_uncached(DATA_OFFSET + moff, buf).await
+            } else {
+                dev.read(DATA_OFFSET + moff, buf).await
+            };
+            match read {
+                Ok(n) if n == buf.len() => return Ok(()),
+                Ok(n) => {
+                    tried.push(pick);
+                    let e = DriveError::Other(anyhow::anyhow!("short RAID member read at {moff}: {n} of {}", buf.len()));
+                    if !self.fail_member(pick, &e.to_string()) && cands.len() == 1 {
+                        return Err(e);
+                    }
+                }
                 Err(e) => {
                     tried.push(pick);
                     if !self.fail_member(pick, &format!("read error at {moff}: {e}")) && cands.len() == 1 {
@@ -1292,8 +1305,8 @@ impl RaidArray {
         res
     }
 
-    async fn raid1_read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<()> {
-        let res = self.mirror_read_at(&self.all_slots(), offset, buf).await;
+    async fn raid1_read(&self, offset: u64, buf: &mut [u8], uncached: bool) -> DriveResult<()> {
+        let res = self.mirror_read_at(&self.all_slots(), offset, buf, uncached).await;
         self.persist_if_dirty().await;
         res
     }
@@ -1320,13 +1333,13 @@ impl RaidArray {
         res
     }
 
-    async fn raid10_read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<()> {
+    async fn raid10_read(&self, offset: u64, buf: &mut [u8], uncached: bool) -> DriveResult<()> {
         let geo = self.geometry();
         let mut res = Ok(());
         for s in geo.segments(offset, buf.len() as u64) {
             let moff = s.stripe * self.stripe_size + s.offset_in_unit;
             let out = &mut buf[s.buf_offset..s.buf_offset + s.len as usize];
-            if let Err(e) = self.mirror_read_at(&geo.pair_members(s.index), moff, out).await {
+            if let Err(e) = self.mirror_read_at(&geo.pair_members(s.index), moff, out, uncached).await {
                 res = Err(e);
                 break;
             }
@@ -1339,7 +1352,7 @@ impl RaidArray {
 
     /// Read bytes `[lo, lo+len)` of every strip of a stripe from the members
     /// that hold it; a member whose read fails is failed and left out.
-    async fn read_column(&self, geo: &Geometry, stripe: u64, lo: u64, len: usize) -> StripeStrips {
+    async fn read_column(&self, geo: &Geometry, stripe: u64, lo: u64, len: usize, uncached: bool) -> StripeStrips {
         let end = (stripe + 1) * self.stripe_size;
         let holders = self.holders(end);
         let at = DATA_OFFSET + stripe * self.stripe_size + lo;
@@ -1347,8 +1360,12 @@ impl RaidArray {
             match d {
                 Some(d) => {
                     let mut b = vec![0u8; len];
-                    match d.read(at, &mut b).await {
-                        Ok(_) => (i, Ok(Some(b))),
+                    let read = if uncached { d.read_uncached(at, &mut b).await } else { d.read(at, &mut b).await };
+                    match read {
+                        Ok(n) if n == len => (i, Ok(Some(b))),
+                        Ok(n) => (i, Err(DriveError::Other(anyhow::anyhow!(
+                            "short RAID member read: {n} of {len}"
+                        )))),
                         Err(e) => (i, Err(e)),
                     }
                 }
@@ -1382,7 +1399,7 @@ impl RaidArray {
         RaidError::TooManyFailures { failed: self.failed_count(), max_tolerated: self.geometry().tolerated() }.into()
     }
 
-    async fn parity_read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<()> {
+    async fn parity_read(&self, offset: u64, buf: &mut [u8], uncached: bool) -> DriveResult<()> {
         let geo = self.geometry();
         let segs = geo.segments(offset, buf.len() as u64);
         // Every piece from its own member, at once.
@@ -1399,8 +1416,11 @@ impl RaidArray {
             let at = DATA_OFFSET + s.stripe * self.stripe_size + s.offset_in_unit;
             async move {
                 match &holders[m] {
-                    Some(d) => match d.read(at, out).await {
-                        Ok(_) => None,
+                    Some(d) => match if uncached { d.read_uncached(at, out).await } else { d.read(at, out).await } {
+                        Ok(n) if n == out.len() => None,
+                        Ok(n) => Some((m, Some(DriveError::Other(anyhow::anyhow!(
+                            "short RAID member read: {n} of {}", out.len()
+                        ))))),
                         Err(e) => Some((m, Some(e))),
                     },
                     None => Some((m, None)),
@@ -1416,7 +1436,7 @@ impl RaidArray {
             }
             // Degraded: rebuild the piece from the rest of its stripe.
             let _g = self.locks.lock(s.stripe).await;
-            let mut strips = self.read_column(&geo, s.stripe, s.offset_in_unit, s.len as usize).await;
+            let mut strips = self.read_column(&geo, s.stripe, s.offset_in_unit, s.len as usize, uncached).await;
             match strips.recover(s.len as usize) {
                 Ok(()) => out.copy_from_slice(strips.data[s.index].as_ref().unwrap()),
                 Err(_) => {
@@ -1559,7 +1579,7 @@ impl RaidArray {
                 let lo = segs.iter().map(|s| s.offset_in_unit).min().unwrap();
                 let hi = segs.iter().map(|s| s.offset_in_unit + s.len).max().unwrap();
                 let len = (hi - lo) as usize;
-                let mut strips = self.read_column(geo, stripe, lo, len).await;
+                let mut strips = self.read_column(geo, stripe, lo, len, false).await;
                 if strips.recover(len).is_err() {
                     return Err(self.too_many());
                 }
@@ -1669,7 +1689,7 @@ impl RaidArray {
         match self.level {
             RaidLevel::Raid5 | RaidLevel::Raid6 => {
                 let stripe = key;
-                let strips = self.read_column(&geo, stripe, 0, len).await;
+                let strips = self.read_column(&geo, stripe, 0, len, false).await;
                 if strips.data.iter().any(|d| d.is_none()) {
                     // A data strip is missing: what parity should say cannot
                     // be told from what it does say.
@@ -2370,7 +2390,7 @@ impl RaidArray {
         let mut writes: Vec<(usize, Arc<dyn BlockDevice>, Vec<u8>)> = Vec::new();
         match self.level {
             RaidLevel::Raid5 | RaidLevel::Raid6 => {
-                let mut strips = self.read_column(&geo, key, 0, len).await;
+                let mut strips = self.read_column(&geo, key, 0, len, false).await;
                 strips.recover(len).map_err(|_| RaidError::TooManyFailures {
                     failed: self.failed_count(),
                     max_tolerated: geo.tolerated(),
@@ -2387,7 +2407,7 @@ impl RaidArray {
             RaidLevel::Raid1 => {
                 let mut b = vec![0u8; len];
                 let sources: Vec<usize> = self.all_slots().into_iter().filter(|i| !targets.contains(i)).collect();
-                self.mirror_read_at(&sources, moff, &mut b).await.map_err(RaidError::Drive)?;
+                self.mirror_read_at(&sources, moff, &mut b, false).await.map_err(RaidError::Drive)?;
                 for (t, d) in live_targets {
                     writes.push((t, d, b.clone()));
                 }
@@ -2395,7 +2415,7 @@ impl RaidArray {
             RaidLevel::Raid10 => {
                 for (t, d) in live_targets {
                     let mut b = vec![0u8; len];
-                    self.mirror_read_at(&[t ^ 1], moff, &mut b).await.map_err(RaidError::Drive)?;
+                    self.mirror_read_at(&[t ^ 1], moff, &mut b, false).await.map_err(RaidError::Drive)?;
                     writes.push((t, d, b));
                 }
                 let _ = geo;
@@ -2842,9 +2862,23 @@ impl BlockDevice for RaidArray {
             return Err(DriveError::OutOfRange { offset, len, capacity: cap });
         }
         match self.level {
-            RaidLevel::Raid1 => self.raid1_read(offset, buf).await?,
-            RaidLevel::Raid10 => self.raid10_read(offset, buf).await?,
-            RaidLevel::Raid5 | RaidLevel::Raid6 => self.parity_read(offset, buf).await?,
+            RaidLevel::Raid1 => self.raid1_read(offset, buf, false).await?,
+            RaidLevel::Raid10 => self.raid10_read(offset, buf, false).await?,
+            RaidLevel::Raid5 | RaidLevel::Raid6 => self.parity_read(offset, buf, false).await?,
+        }
+        Ok(buf.len())
+    }
+
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        let len = buf.len() as u64;
+        let cap = self.capacity_bytes();
+        if offset + len > cap {
+            return Err(DriveError::OutOfRange { offset, len, capacity: cap });
+        }
+        match self.level {
+            RaidLevel::Raid1 => self.raid1_read(offset, buf, true).await?,
+            RaidLevel::Raid10 => self.raid10_read(offset, buf, true).await?,
+            RaidLevel::Raid5 | RaidLevel::Raid6 => self.parity_read(offset, buf, true).await?,
         }
         Ok(buf.len())
     }
@@ -2950,6 +2984,9 @@ impl BlockDevice for TeeDevice {
     }
     async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
         self.old.read(offset, buf).await
+    }
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.old.read_uncached(offset, buf).await
     }
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
         let n = self.old.write(offset, buf).await?;

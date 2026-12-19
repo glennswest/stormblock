@@ -15,6 +15,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 struct MemDev {
     id: DeviceId,
     data: Mutex<Vec<u8>>,
+    stale_read: Mutex<Option<(u64, Vec<u8>)>>,
     fail_reads: AtomicBool,
     fail_writes: AtomicBool,
     reads: AtomicU64,
@@ -37,6 +38,7 @@ impl MemDev {
                 wwn: String::new(),
             },
             data: Mutex::new(vec![0u8; size as usize]),
+            stale_read: Mutex::new(None),
             fail_reads: AtomicBool::new(false),
             fail_writes: AtomicBool::new(false),
             reads: AtomicU64::new(0),
@@ -58,6 +60,10 @@ impl MemDev {
 
     fn poke(&self, at: u64, bytes: &[u8]) {
         self.data.lock().unwrap()[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn stale_at(&self, at: u64, bytes: Vec<u8>) {
+        *self.stale_read.lock().unwrap() = Some((at, bytes));
     }
 
     /// The drive made larger, as a leg resized on its own engine.
@@ -92,6 +98,24 @@ impl BlockDevice for MemDev {
             return Err(DriveError::Other(anyhow::anyhow!("injected read error")));
         }
         self.reads.fetch_add(1, Ordering::Relaxed);
+        let d = self.data.lock().unwrap();
+        let end = offset as usize + buf.len();
+        if end > d.len() {
+            return Err(DriveError::OutOfRange { offset, len: buf.len() as u64, capacity: d.len() as u64 });
+        }
+        if let Some((at, bytes)) = self.stale_read.lock().unwrap().as_ref() {
+            if offset == *at && buf.len() == bytes.len() {
+                buf.copy_from_slice(bytes);
+                return Ok(buf.len());
+            }
+        }
+        buf.copy_from_slice(&d[offset as usize..end]);
+        Ok(buf.len())
+    }
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(DriveError::Other(anyhow::anyhow!("injected read error")));
+        }
         let d = self.data.lock().unwrap();
         let end = offset as usize + buf.len();
         if end > d.len() {
@@ -164,6 +188,28 @@ async fn make_sized(level: RaidLevel, n: usize, size: u64) -> (Arc<RaidArray>, V
     let (mems, dyns) = devs_sized(n, size);
     let a = RaidArray::create(level, dyns, Some(UNIT)).await.unwrap();
     (Arc::new(a), mems)
+}
+
+#[tokio::test]
+async fn integrity_reads_reach_current_member_bytes_through_every_raid_level() {
+    for (level, n) in [
+        (RaidLevel::Raid1, 2),
+        (RaidLevel::Raid10, 4),
+        (RaidLevel::Raid5, 3),
+        (RaidLevel::Raid6, 4),
+    ] {
+        let (array, members) = make(level, n).await;
+        array.write(0, &[0xAA; 4096]).await.unwrap();
+        for member in &members {
+            member.stale_at(DATA_OFFSET, vec![0x55; 4096]);
+        }
+        let mut cached = [0u8; 4096];
+        let mut current = [0u8; 4096];
+        array.read(0, &mut cached).await.unwrap();
+        array.read_uncached(0, &mut current).await.unwrap();
+        assert_eq!(cached, [0x55; 4096], "{level}");
+        assert_eq!(current, [0xAA; 4096], "{level}");
+    }
 }
 
 /// Writes of odd sizes at odd offsets, mirrored into a model of the array.

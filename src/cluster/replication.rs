@@ -317,6 +317,10 @@ impl BlockDevice for ReplicatedVolume {
         self.inner.read(offset, buf).await
     }
 
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.inner.read_uncached(offset, buf).await
+    }
+
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
         // Write locally first
         let result = self.inner.write(offset, buf).await?;

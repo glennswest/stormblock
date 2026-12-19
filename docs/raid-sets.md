@@ -72,6 +72,10 @@ recovered: two data strips, data with P, data with Q, or P with Q.
   got; above that it is treated as missing (#175). A write to a mirror range
   that straddles that point goes to the rebuilding member for the part below
   it, and the rebuild copies the rest after.
+- **Integrity reads reach the member's current bytes.** An uncached read of a
+  RAID set passes the uncached request through mirror, data and parity
+  reconstruction reads to each member. A short member read is treated as a
+  failed read, rather than padding a digest with unwritten buffer bytes.
 - **A member whose read, write or flush fails is failed.** The I/O carries on
   degraded, and the superblocks say so before the I/O is acknowledged.
   Otherwise a restart would trust the stale member again. The one exception:
@@ -260,4 +264,3 @@ kind this engine has not run yet shows the kept one. A kept run that still
 said `running` shows `running: false` and `error: "cut short by an engine
 restart"`. `GET …/scrub` answers with the kept scrub too. A released array's
 runs are forgotten.
-

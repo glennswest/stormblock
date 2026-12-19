@@ -17,6 +17,11 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- The lower-device audit found read-ahead, replication and RAID replacement
+  wrappers returning ordinary cached bytes for an uncached request. They now
+  forward the request; RAID 1/10/5/6 carries it to member and degraded
+  reconstruction reads and refuses short member reads. Regressions compare
+  cached and current backing bytes across all four RAID levels.
 - Placement's single-leg and window migrations, zero-unmap and flow-over
   rollback can rewrite maps belonging to other sealed volumes. Publication
   now holds the shared-map seal fence. Legacy moves that enter with map

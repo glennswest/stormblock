@@ -210,6 +210,10 @@ impl BlockDevice for ReadAhead {
         Ok(done)
     }
 
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.inner.read_uncached(offset, buf).await
+    }
+
     async fn write(&self, _offset: u64, _buf: &[u8]) -> DriveResult<usize> {
         Err(DriveError::ReadOnly("a check's read-ahead view takes no writes (#677)".into()))
     }
@@ -275,6 +279,22 @@ mod tests {
         let mut b = vec![0u8; 4096];
         ra.read(3 * CHUNK, &mut b).await.unwrap();
         assert!(ra.cache.lock().unwrap().bytes <= 2 * CHUNK);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn integrity_read_skips_prefetched_bytes() {
+        let (dev, path) = file(CHUNK);
+        dev.write(0, &[0x11; 4096]).await.unwrap();
+        let ra = ReadAhead::new(dev.clone());
+        ra.prefetch([0]).await.unwrap();
+        dev.write(0, &[0x22; 4096]).await.unwrap();
+        let mut cached = [0u8; 4096];
+        let mut current = [0u8; 4096];
+        ra.read(0, &mut cached).await.unwrap();
+        ra.read_uncached(0, &mut current).await.unwrap();
+        assert_eq!(cached, [0x11; 4096]);
+        assert_eq!(current, [0x22; 4096]);
         let _ = std::fs::remove_file(path);
     }
 }
