@@ -2560,20 +2560,54 @@ impl VolumeManager {
     }
 
     async fn discard_scratch_in(
-        gem: &crate::lockwatch::TrackedRwLock<GlobalExtentMap>,
-        registry: &crate::lockwatch::TrackedRwLock<SlabRegistry>,
+        gem: &Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
+        registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
         scratch_id: VolumeId,
     ) {
-        let mut gem = gem.write().await;
-        let mut reg = registry.write().await;
-        let _ = snapshot::delete_snapshot(scratch_id, &mut gem, &mut reg).await;
+        let mut pre = match Self::preread_with(gem, registry, scratch_id).await {
+            Ok(pre) => pre,
+            Err(e) => {
+                tracing::warn!(volume = %scratch_id, "scratch cleanup could not preread slot entries: {e}");
+                return;
+            }
+        };
+        let mut tries = 0usize;
+        let finish = loop {
+            let mut map = gem.write().await;
+            let mut slabs = registry.write().await;
+            if Self::stale_prereads(&map, &slabs, scratch_id, &pre).is_empty() {
+                let result = snapshot::delete_snapshot_with(scratch_id, &mut map, &mut slabs, &pre).await;
+                drop(slabs);
+                drop(map);
+                break result;
+            }
+            drop(slabs);
+            drop(map);
+            tries = tries.saturating_add(1);
+            if tries % 3 == 0 {
+                tracing::warn!(volume = %scratch_id, tries, "scratch cleanup rereading changed slot entries without holding the extent map");
+            }
+            pre = match Self::preread_with(gem, registry, scratch_id).await {
+                Ok(pre) => pre,
+                Err(e) => {
+                    tracing::warn!(volume = %scratch_id, "scratch cleanup could not reread slot entries: {e}");
+                    return;
+                }
+            };
+        };
+        match finish {
+            Ok(finish) => for f in finish {
+                if let Err(e) = f.finish().await {
+                    tracing::warn!(volume = %scratch_id, "scratch cleanup failed to finish freed slots: {e}");
+                }
+            },
+            Err(e) => tracing::warn!(volume = %scratch_id, "scratch cleanup failed: {e}"),
+        }
     }
 
     #[allow(dead_code)]
     async fn discard_scratch(&self, scratch_id: VolumeId) {
-        let mut gem = self.gem.write().await;
-        let mut reg = self.registry.write().await;
-        let _ = snapshot::delete_snapshot(scratch_id, &mut gem, &mut reg).await;
+        Self::discard_scratch_in(&self.gem, &self.registry, scratch_id).await;
     }
 
     /// Whether a volume's data is all there and all protected.
@@ -2741,7 +2775,7 @@ impl VolumeManager {
         // pages were read above, with no lock held). A table written since
         // that read is read again with both locks let go, never under them
         // (#805): a read under them waits on the drive with every volume's
-        // I/O behind it. After [`PREREAD_TRIES`] the rest is read under them.
+        // I/O behind it. Keep retrying off-lock when a table epoch changes.
         let mut pre = pre;
         let mut tries = 0;
         let (mut gem, mut reg) = loop {
@@ -2751,13 +2785,12 @@ impl VolumeManager {
             if stale.is_empty() {
                 break (gem, reg);
             }
-            if tries >= PREREAD_TRIES {
-                tracing::warn!(volume = %id.0, slabs = stale.len(), "deleting volume: its slot entries changed under {tries} reads; the rest read with the extent map and registry held (#805)");
-                break (gem, reg);
-            }
             drop(gem);
             drop(reg);
             tries += 1;
+            if tries % PREREAD_TRIES == 0 {
+                tracing::warn!(volume = %id.0, slabs = stale.len(), tries, "deleting volume: slot entries changed; rereading without holding the extent map (#793)");
+            }
             pre = self.preread_volume(id).await?;
         };
         let level = erase.unwrap_or(reg.erase_default()).max(reg.erase_default());
