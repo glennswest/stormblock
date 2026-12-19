@@ -793,8 +793,8 @@ async fn list_volumes(
 ) -> Response {
     q.only = only.map(|o| o.0 .0);
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "volumes", "method" => "list").increment(1);
-    let Some(table) = state.volume_read_table.wait_ready().await else {
-        return ApiError::internal("volume read table has not been published");
+    let Some(table) = state.volume_read_table.latest() else {
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "volume read table is initializing").into_response();
     };
     serve_read_table(&table, &q, &headers)
 }

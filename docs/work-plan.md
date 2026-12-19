@@ -7,8 +7,8 @@
   volume map at a time, slab planning fields and published volume policies,
   then chooses moves on the detached view; each move still rechecks live
   placement. Published list source and its scale regression remain on main.
-  Runtime latency acceptance
-  remains on the issue.
+  The list also returns immediately with 503 if its first table is still
+  initializing. Runtime latency acceptance remains on the issue.
 - **#828:** Unseal persistence and recursive uncached reads are on main at
   `f5355f50`. The preserved suspect volumes still need independent reads to
   classify their historical digest mismatch; no suspect mark is cleared.
