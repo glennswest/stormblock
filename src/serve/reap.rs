@@ -33,15 +33,18 @@
 //!    `sealed_volume_id`. This is what protects every live template, including
 //!    the one live copy among 64 identically-named dead ones — the match is by
 //!    id, never by name.
-//! 3. **Never delete an exported volume.** Same rule ordered teardown exists
+//! 3. **Never delete a pulled volume.** A mirror target has sealed image
+//!    goldens whose `fstemplate-` names belong to the source, not this node's
+//!    template store (#814).
+//! 4. **Never delete an exported volume.** Same rule ordered teardown exists
 //!    for: a disk must not vanish under a consumer.
-//! 4. **Never delete a young orphan.** `create` makes the raw volume *before*
+//! 5. **Never delete a young orphan.** `create` makes the raw volume *before*
 //!    it writes the store entry, so for a moment a perfectly healthy
 //!    in-progress template looks exactly like debris. A volume must have been
 //!    continuously orphaned across two passes and for `min_age` before it is
 //!    touched. This is the rule that makes an automatic sweep safe; without it
 //!    the sweep would race template creation and delete a filesystem mid-format.
-//! 5. **Bounded per pass.** A cap means a mistake costs a bounded number of
+//! 6. **Bounded per pass.** A cap means a mistake costs a bounded number of
 //!    volumes and shows up in the log before it costs the rest.
 //!
 //! Deleting a sealed volume that still has clones is safe by construction: the
@@ -79,6 +82,8 @@ pub struct Scan {
     pub orphans: Vec<Candidate>,
     /// Template volumes a store entry still names.
     pub kept_referenced: u64,
+    /// Volumes created by a pull, retained regardless of their template name.
+    pub kept_pulled: u64,
     /// Template volumes with an export — never touched at any force level.
     pub kept_exported: u64,
     /// Everything that is not a template volume at all.
@@ -95,10 +100,12 @@ impl Scan {
 ///
 /// `volumes` is the volume manager's own `(id, name, virtual, allocated)`
 /// listing; `referenced` is every `raw_volume_id` and `sealed_volume_id` in
-/// the template store; `exported` is every volume with a wiring row.
+/// the template store; `pulled` is every volume recorded by a pull job;
+/// `exported` is every volume with a wiring row.
 pub fn scan(
     volumes: &[(Uuid, String, u64, u64)],
     referenced: &HashSet<Uuid>,
+    pulled: &HashSet<Uuid>,
     exported: &HashSet<Uuid>,
 ) -> Scan {
     let mut out = Scan::default();
@@ -112,6 +119,10 @@ pub fn scan(
         // only one of them is the one the store means.
         if referenced.contains(id) {
             out.kept_referenced += 1;
+            continue;
+        }
+        if pulled.contains(id) {
+            out.kept_pulled += 1;
             continue;
         }
         // Rule 3 — never pull a disk out from under a consumer.
@@ -190,6 +201,7 @@ pub async fn sweep(
             })
             .collect()
     };
+    let pulled: HashSet<Uuid> = crate::mgmt::pull::list(&ctx.state).into_iter().filter_map(|j| j.volume).collect();
     let volumes: Vec<(Uuid, String, u64, u64)> = crate::mgmt::api::volumes::published_rows(&ctx.state).await
         .map(|table| table.rows.iter().filter_map(|row| Some((
             row["id"].as_str()?.parse().ok()?,
@@ -199,7 +211,7 @@ pub async fn sweep(
         ))).collect())
         .unwrap_or_default();
 
-    let found = scan(&volumes, &referenced, &exported);
+    let found = scan(&volumes, &referenced, &pulled, &exported);
     let mut report = SweepReport { applied: false, ..Default::default() };
 
     // Rule 4 — the age gate. A volume must have been *continuously* orphaned
@@ -231,6 +243,12 @@ pub async fn sweep(
     report.applied = true;
 
     for c in report.eligible.iter().take(max) {
+        // A pull can have started after the scan. Its new volume may reuse
+        // a template-looking name; the job's id is the final delete fence.
+        if crate::mgmt::pull::list(&ctx.state).iter().any(|j| j.volume == Some(c.id)) {
+            report.scan.kept_pulled += 1;
+            continue;
+        }
         let outcome = {
             let mut vm = ctx.state.volume_manager.lock().await;
             vm.delete_volume(VolumeId(c.id)).await.map(|_| ())
@@ -422,7 +440,7 @@ mod tests {
         // times and exactly one of them was live.
         let referenced = HashSet::from([id(1), id(2)]);
         let exported = HashSet::from([id(6)]);
-        let s = scan(&vols(), &referenced, &exported);
+        let s = scan(&vols(), &referenced, &HashSet::new(), &exported);
 
         let got: Vec<Uuid> = s.orphans.iter().map(|c| c.id).collect();
         assert_eq!(got, vec![id(3), id(4)]);
@@ -439,6 +457,7 @@ mod tests {
             &[(id(9), "pvc-writetest-2".into(), 100, 21)],
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
         );
         assert!(s.orphans.is_empty());
         assert_eq!(s.kept_consumer, 1);
@@ -448,6 +467,7 @@ mod tests {
     fn an_exported_template_volume_is_never_a_candidate() {
         let s = scan(
             &[(id(6), "fstemplate-ext4-old".into(), 1000, 300)],
+            &HashSet::new(),
             &HashSet::new(),
             &HashSet::from([id(6)]),
         );
@@ -465,6 +485,7 @@ mod tests {
             &[(id(7), "fstemplate-brand-new-raw".into(), 1000, 4)],
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
         );
         assert_eq!(s.orphans.len(), 1, "the age gate is not optional");
     }
@@ -474,8 +495,17 @@ mod tests {
         // Still orphans by the rules — but the caller sweeps at most `max` per
         // pass and logs each one, so a store that failed to load costs a
         // bounded, visible number rather than everything at once.
-        let s = scan(&vols(), &HashSet::new(), &HashSet::new());
+        let s = scan(&vols(), &HashSet::new(), &HashSet::new(), &HashSet::new());
         assert_eq!(s.orphans.len(), 5);
         assert_eq!(s.kept_consumer, 1);
+    }
+
+    #[test]
+    fn a_pulled_image_golden_is_never_template_debris() {
+        let id = id(10);
+        let volumes = [(id, "fstemplate-img-7beede062248-root-raw".into(), 1024, 1024)];
+        let s = scan(&volumes, &HashSet::new(), &HashSet::from([id]), &HashSet::new());
+        assert!(s.orphans.is_empty());
+        assert_eq!(s.kept_pulled, 1);
     }
 }

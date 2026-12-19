@@ -650,11 +650,19 @@ async fn delete_template(
     }
 }
 
+/// A pulled golden with a local-template-looking name is the mirror's copy,
+/// not debris from this node's template store (#814).
+async fn protected_from_reap(state: &AppState) -> std::collections::HashSet<uuid::Uuid> {
+    let mut protected = super::volumes_in_use(state).await;
+    protected.extend(crate::mgmt::pull::list(state).into_iter().filter_map(|j| j.volume));
+    protected
+}
+
 async fn list_orphans(State(state): State<Arc<AppState>>) -> Response {
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "fstemplates", "method" => "orphans")
         .increment(1);
     // Never offer to reclaim something this node is serving (#48).
-    let in_use = super::volumes_in_use(&state).await;
+    let in_use = protected_from_reap(&state).await;
     let found = template::orphans(&state.volume_manager, &state.fstemplates, &in_use).await;
     let bytes: u64 = found.iter().map(|o| o.allocated_bytes).sum();
     Json(json!({ "orphans": found, "count": found.len(), "allocated_bytes": bytes }))
@@ -664,7 +672,7 @@ async fn list_orphans(State(state): State<Arc<AppState>>) -> Response {
 async fn reclaim_orphans(State(state): State<Arc<AppState>>) -> Response {
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "fstemplates", "method" => "reclaim_orphans")
         .increment(1);
-    let in_use = super::volumes_in_use(&state).await;
+    let in_use = protected_from_reap(&state).await;
     let gone = template::reclaim_orphans(&state.volume_manager, &state.fstemplates, &in_use).await;
     let bytes: u64 = gone.iter().map(|o| o.allocated_bytes).sum();
     tracing::info!("reclaimed {} orphaned template volume(s), {bytes} bytes", gone.len());

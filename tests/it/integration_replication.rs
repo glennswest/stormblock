@@ -293,8 +293,6 @@ async fn a_volume_pulled_by_name_is_held_by_the_mirror() {
     let b = peer.volume_manager.lock().await.create_volume_any("fstemplate-b-root-raw", 2 * x).await.unwrap();
     put(&peer, b, 0, 0x5B, 4096).await;
     peer.volume_manager.lock().await.seal_volume(b, None).await.unwrap();
-    // Here: `b`'s name on a volume of its own, never sealed.
-    here.volume_manager.lock().await.create_volume_any("fstemplate-b-root-raw", 2 * x).await.unwrap();
 
     let (purl, ph) = serve(peer.clone()).await;
     let (hurl, hh) = serve(here.clone()).await;
@@ -313,6 +311,19 @@ async fn a_volume_pulled_by_name_is_held_by_the_mirror() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let pulled = pulled.expect("pulled and sealed");
+
+    // #814: a pulled image golden is not this node's template debris. The
+    // explicit orphan list and reclaim API must both leave it alone.
+    let orphans: serde_json::Value = c.get(format!("{hurl}/api/v1/fstemplates/orphans"))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(orphans["count"], 0, "pulled golden offered for reaping: {orphans}");
+    let reclaimed: serde_json::Value = c.delete(format!("{hurl}/api/v1/fstemplates/orphans"))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(reclaimed["count"], 0, "pulled golden deleted: {reclaimed}");
+    assert_eq!(by_name(&here, "fstemplate-a-root-raw").await, Some(pulled));
+
+    // Here: `b`'s name on a volume of its own, never sealed.
+    here.volume_manager.lock().await.create_volume_any("fstemplate-b-root-raw", 2 * x).await.unwrap();
 
     let made = c
         .post(format!("{hurl}/apis/storage.storm.io/v1/replications"))
