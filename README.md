@@ -974,9 +974,11 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   what is left under the locks, with a WARN.
 - Golden slot repair reads table entries before changing in-memory ownership,
   then syncs the corrected entries after releasing the extent map and slab
-  registry. Migration reads source shares before its publish guard, retries a
-  changed table epoch, and frees rejected destination slots after releasing
-  the extent map (#825).
+  registry, retrying a changed table epoch. Migration reads source owners and
+  shares before its write guards, retries a changed table epoch before changing
+  the map, and discards rejected destinations while their reservations keep
+  them unavailable. It finishes their slot state and any erase entry without
+  device I/O under the extent map or slab registry guard (#825).
 - Every API request ends with one line (#365): `api: <method> <path>
   [?<keys>] <status> <ms>ms lock-wait <ms>ms caller <admin|node|client-cert|bearer|
   anonymous|open> peer <addr> agent <User-Agent> req <id>`, INFO (WARN at 5xx or from 1 s, so
