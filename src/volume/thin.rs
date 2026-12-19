@@ -875,6 +875,17 @@ impl ThinVolumeHandle {
         self.snap_gate.clone().write_owned().await
     }
 
+    /// Drain both ordinary and mirrored writes before a seal. Writers take
+    /// the mirror gate before the snapshot gate; a mirror copy can continue
+    /// after the inner write has released the snapshot gate.
+    pub async fn hold_seal_writes(
+        &self,
+    ) -> (tokio::sync::OwnedRwLockWriteGuard<()>, tokio::sync::OwnedRwLockWriteGuard<()>) {
+        let mirror = self.mirror_gate.clone().write_owned().await;
+        let snapshot = self.snap_gate.clone().write_owned().await;
+        (mirror, snapshot)
+    }
+
     /// Refuse this volume from now on (#159): its scheme is one this engine
     /// does not read, so nothing it does with it could be right.
     pub fn refuse(&self, why: String) {

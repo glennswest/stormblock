@@ -883,10 +883,10 @@ impl VolumeManager {
     /// (#418).
     pub async fn seal_volume_checked(&mut self, id: VolumeId, fs: Option<FsInfo>) -> Result<(), VolumeError> {
         let handle = self.volumes.get(&id).ok_or(VolumeError::VolumeNotFound(id))?.clone();
-        // A write that passed its first seal check can still be waiting for
-        // the snapshot gate or writing a slot. Drain it before publishing the
-        // seal, then keep the gate until the sealed record is durable.
-        let _writes = handle.hold_writes().await;
+        // Drain writes already writing slots or copying to a live mirror,
+        // then make their data durable before publishing the sealed record.
+        let _writes = handle.hold_seal_writes().await;
+        handle.flush().await.map_err(VolumeError::Drive)?;
         handle.set_sealed(true);
         let before = self.fs_info.get(&id).cloned();
         if let Some(fs) = fs {

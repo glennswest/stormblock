@@ -8,8 +8,9 @@
   and forge1 remains open pending a build and a release on test machines.
 - **#828:** Sealing did not drain writes already past their first seal check,
   and a queued write could continue after the seal because it did not recheck
-  the flag after the per-volume gate. Seal now holds that gate through durable
-  metadata publication; writes and discards recheck after acquiring it. The
+  the flag after the per-volume gate. Seal now drains both the mirror and
+  snapshot gates, flushes data, and holds both through durable metadata
+  publication; writes and discards recheck after acquiring the snapshot gate. The
   regression queues a write behind a seal and verifies the original bytes.
   A digest read now errors on a short read. The two suspect volumes remain
   preserved. Compare their bytes through an independent device read on the
