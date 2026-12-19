@@ -649,7 +649,7 @@ async fn write_zeros(device: &Arc<dyn BlockDevice>, offset: u64, len: u64) -> Dr
     let mut done = 0u64;
     while done < len {
         let n = CHUNK.min(len - done);
-        device.write(offset + done, &zero[..n as usize]).await?;
+        super::write_exact(device.as_ref(), offset + done, &zero[..n as usize]).await?;
         done += n;
     }
     Ok(())
@@ -724,7 +724,7 @@ async fn commit_step(c: &Commit, device: &Arc<dyn BlockDevice>, mut header: Slab
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    device.write(0, &header.to_bytes()).await?;
+    super::write_exact(device.as_ref(), 0, &header.to_bytes()).await?;
     device.flush().await?;
     c.cap.store(target, SeqCst);
     tracing::debug!("slab {}: slot table committed to {target} of {} entries", header.slab_uuid, c.room);

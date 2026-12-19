@@ -3,7 +3,8 @@
 ## #832 — StormFS slot-table lock boundary (2026-12-19)
 
 - [x] Allocate slots in memory under the registry guard; replenish capacity,
-  zero data and sync table entries without that guard.
+  zero data and sync table entries without that guard. Capacity expansion
+  requires complete table-zero and header writes before publishing capacity.
 - [x] Prepare chunk free and versioned-commit slots before global write guards;
   validate map and table state, swap mappings and counts in memory, then
   write tables and discard retired slots outside those guards.
