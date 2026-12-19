@@ -1580,6 +1580,8 @@ volume read-only to this node's host NQN for the read.
 The live mirror copies current source extents without the read cache. A short
 source read or target write fails the mirror instead of marking it synced with
 an incomplete copy.
+Golden import, image build, pallet composition and StormFS chunk migration
+also reject partial device transfers before reporting a complete copy.
 
 **Images** (`what: [images]`, #660). The registry's references are the
 node's registry's to bring, so the engine only asks it to and follows:

@@ -1021,7 +1021,7 @@ impl PalletPlan {
         // unallocated space as zeros already.
         let used = built.header.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
         let header_len = align_up(used as u64, lba as u64) as usize;
-        handle.write(0, &built.header[..header_len]).await?;
+        crate::drive::write_exact(handle.as_ref(), 0, &built.header[..header_len]).await?;
         let mut written = header_len as u64;
         let mut shared_bytes = 0u64;
 
@@ -1045,7 +1045,7 @@ impl PalletPlan {
                     MemberSource::Bytes(b) => b,
                     MemberSource::Volume { .. } => unreachable!(),
                 };
-                handle.write(p.offset, bytes).await?;
+                crate::drive::write_exact(handle.as_ref(), p.offset, bytes).await?;
                 written += align_up(bytes.len() as u64, lba as u64);
             }
             members.push(ComposedMember {

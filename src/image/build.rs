@@ -1356,7 +1356,8 @@ impl GoldenSource {
             }
             self.read_at(off, &mut buf[..take]).await?;
             if buf[..take].iter().any(|&b| b != 0) {
-                vol.write(off, &buf[..take]).await?;
+                crate::drive::write_exact(vol.as_ref(), off, &buf[..take])
+                    .await.map_err(|e| ImageError::Other(format!("writing golden content at {off}: {e}")))?;
                 written += take as u64;
             }
             off += take as u64;

@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828, golden import and image creation now reject short destination writes before sealing, pallet composition rejects short header/member writes, and StormFS chunk copies reject short uncached source reads or destination writes. Software zeroing checks each device write too.
 - **fix:** #828, live mirror's background copy reads uncached source extents and rejects short source reads or destination writes before reporting synchronized. Foreground mirrored writes also treat a short target write as a failed mirror; regressions cover stale cached bytes and partial I/O.
 - **fix:** #828, rebuilds from writable clones use current device bytes even when shared legs belong to a sealed parent. Dirty-stripe and resync parity repairs copy shared parity into private legs instead of overwriting a sealed sharer's physical leg; failed dirty repairs keep the stripe log for retry.
 - **fix:** #828, integrity reads now pass through read-ahead, replication and RAID replacement wrappers to uncached backing reads. RAID 1/10/5/6 passes the uncached choice to member and reconstruction reads and rejects short member reads; regressions compare cached and current backing bytes.

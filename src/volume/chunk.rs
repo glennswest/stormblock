@@ -575,8 +575,11 @@ pub async fn copy(
     let mut done = 0u64;
     while done < src.len {
         let n = COPY_PIECE.min(src.len - done) as usize;
-        src_dev.read(src.offset + done, &mut buf[..n]).await?;
-        dst_dev.write(dst.offset + done, &buf[..n]).await?;
+        let got = src_dev.read_uncached(src.offset + done, &mut buf[..n]).await?;
+        if got != n {
+            return Err(ChunkError::Invalid(format!("short copy read at {}: {got} of {n} bytes", src.offset + done)));
+        }
+        crate::drive::write_exact(dst_dev, dst.offset + done, &buf[..n]).await?;
         done += n as u64;
     }
     dst_dev.flush().await?;

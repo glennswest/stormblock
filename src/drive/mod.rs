@@ -269,8 +269,20 @@ pub async fn write_zeroes_by_writing<D: BlockDevice + ?Sized>(dev: &D, offset: u
     let mut done = 0u64;
     while done < len {
         let n = (len - done).min(zeros.len() as u64) as usize;
-        dev.write(offset + done, &zeros[..n]).await?;
+        write_exact(dev, offset + done, &zeros[..n]).await?;
         done += n as u64;
+    }
+    Ok(())
+}
+
+/// One complete device write. A short success leaves an incomplete image or
+/// copied extent and must not be treated as a published full transfer.
+pub async fn write_exact<D: BlockDevice + ?Sized>(dev: &D, offset: u64, buf: &[u8]) -> DriveResult<()> {
+    let n = dev.write(offset, buf).await?;
+    if n != buf.len() {
+        return Err(DriveError::Other(anyhow::anyhow!(
+            "short write at {offset}: wrote {n} of {} bytes", buf.len()
+        )));
     }
     Ok(())
 }

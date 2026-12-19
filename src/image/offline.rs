@@ -137,7 +137,7 @@ pub async fn import_golden(vm: &Arc<VmLock>, file: &Path) -> Result<Imported, St
                 return undo(format!("{}: {e}", file.display())).await;
             }
             if buf[..n].iter().any(|&b| b != 0) {
-                if let Err(e) = dev.write(off, &buf[..n]).await {
+                if let Err(e) = crate::drive::write_exact(dev.as_ref(), off, &buf[..n]).await {
                     return undo(format!("write {name} at {off}: {e}")).await;
                 }
                 written += n as u64;

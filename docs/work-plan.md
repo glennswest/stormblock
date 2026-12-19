@@ -17,6 +17,9 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Golden import, image build and pallet composition now check each data
+  write's full byte count before a seal. StormFS chunk copies read current
+  bytes and require full reads and writes; software zeroing checks its writes.
 - Live mirror's extent copy now reads through the uncached volume path and
   refuses a short source read or destination write. Foreground writes mark a
   mirror failed on a short target write. A regression distinguishes stale
