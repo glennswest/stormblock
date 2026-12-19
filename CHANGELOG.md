@@ -5,7 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
-- **fix:** #832 moves StormFS chunk and versioned-commit slot-table I/O outside global write guards; a slow-device regression checks that unrelated extent-map and registry readers can proceed.
+- **fix:** #832 moves StormFS chunk allocation, free and versioned-commit slot-table I/O outside global write guards; a gated slow-device regression checks that unrelated extent-map and registry readers can proceed through each operation.
 - **fix:** #828 rejects short metadata v2 superblock, log and tree writes before publishing a durable seal record; recovery refuses unreadable superblocks, log records and tree pages instead of treating a short transfer as an unformatted store or a torn tail.
 - **fix:** #828 fences StormFS allocate, trim, deallocate and versioned commits against sealing, rejecting direct extent-map changes to sealed or read-only volumes; commit protects its staged source too. Chunk zeroing rejects short device writes before publishing a mapping.
 - **fix:** #793 and #829 move the `/v1` plain-clone slot-table preread ahead of the volume-manager lock and make filesystem-template clones fail on preread errors instead of silently repeating device I/O while holding the manager.

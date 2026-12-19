@@ -517,8 +517,8 @@ mod tests {
     use crate::placement::topology::StorageTier;
     use crate::volume::chunk::{self, AllocRequest, ChunkMap};
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::Notify;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::sync::{watch, Notify};
 
     const SLOT: u64 = 4096;
 
@@ -526,7 +526,8 @@ mod tests {
         inner: Arc<dyn BlockDevice>,
         pause: AtomicBool,
         entered: Notify,
-        release: Notify,
+        entered_count: AtomicU64,
+        release: watch::Sender<bool>,
     }
 
     #[async_trait]
@@ -539,8 +540,14 @@ mod tests {
         async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> { self.inner.read(offset, buf).await }
         async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
             if self.pause.load(Ordering::SeqCst) {
+                self.entered_count.fetch_add(1, Ordering::SeqCst);
                 self.entered.notify_one();
-                self.release.notified().await;
+                let mut released = self.release.subscribe();
+                loop {
+                    let open = *released.borrow_and_update();
+                    if open { break; }
+                    released.changed().await.expect("test gate remains open");
+                }
             }
             self.inner.write(offset, buf).await
         }
@@ -555,7 +562,8 @@ mod tests {
         let path = dir.join("slab.bin");
         let inner: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_with_capacity(path.to_str().unwrap(), 8 << 20).await.unwrap());
         let slow = Arc::new(SlowTableDevice {
-            inner, pause: AtomicBool::new(false), entered: Notify::new(), release: Notify::new(),
+            inner, pause: AtomicBool::new(false), entered: Notify::new(),
+            entered_count: AtomicU64::new(0), release: watch::channel(false).0,
         });
         let slab = Slab::format(slow.clone(), SLOT, StorageTier::Hot).await.unwrap();
         let mut reg = SlabRegistry::new();
@@ -572,22 +580,29 @@ mod tests {
         chunk::allocate(&mut source_chunks, &gem, &registry, &request(source)).await.unwrap();
 
         slow.pause.store(true, Ordering::SeqCst);
+        let before = slow.entered_count.load(Ordering::SeqCst);
         let alloc_reg = registry.clone();
         let alloc_gem = gem.clone();
         let allocation = tokio::spawn(async move {
             let mut map = ChunkMap::new();
             chunk::allocate(&mut map, &alloc_gem, &alloc_reg, &request(target)).await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), slow.entered.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while slow.entered_count.load(Ordering::SeqCst) == before {
+                slow.entered.notified().await;
+            }
+        }).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             drop(registry.read().await);
             drop(gem.read().await);
         }).await.expect("allocation holds no global guard across table I/O");
         slow.pause.store(false, Ordering::SeqCst);
-        slow.release.notify_one();
+        slow.release.send_replace(true);
         allocation.await.unwrap().unwrap();
 
+        slow.release.send_replace(false);
         slow.pause.store(true, Ordering::SeqCst);
+        let before = slow.entered_count.load(Ordering::SeqCst);
         let commit_reg = registry.clone();
         let commit_gem = gem.clone();
         let committed = tokio::spawn(async move {
@@ -597,16 +612,22 @@ mod tests {
                 expected_version: 0, staged: Some(StagedRange { volume: source, offset: 0 }),
             }).await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), slow.entered.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while slow.entered_count.load(Ordering::SeqCst) == before {
+                slow.entered.notified().await;
+            }
+        }).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             drop(registry.read().await);
             drop(gem.read().await);
         }).await.expect("commit holds no global guard across table I/O");
         slow.pause.store(false, Ordering::SeqCst);
-        slow.release.notify_one();
+        slow.release.send_replace(true);
         committed.await.unwrap().unwrap();
 
+        slow.release.send_replace(false);
         slow.pause.store(true, Ordering::SeqCst);
+        let before = slow.entered_count.load(Ordering::SeqCst);
         let free_reg = registry.clone();
         let free_gem = gem.clone();
         let freed = tokio::spawn(async move {
@@ -615,13 +636,17 @@ mod tests {
             chunk::free(&mut map, &free_gem, &free_reg,
                 &[chunk::ChunkExtent { volume: target, offset: 0, len: SLOT }], SLOT, true).await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), slow.entered.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while slow.entered_count.load(Ordering::SeqCst) == before {
+                slow.entered.notified().await;
+            }
+        }).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             drop(registry.read().await);
             drop(gem.read().await);
         }).await.expect("free holds no global guard across table I/O");
         slow.pause.store(false, Ordering::SeqCst);
-        slow.release.notify_one();
+        slow.release.send_replace(true);
         assert!(freed.await.unwrap().unwrap().failures.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
