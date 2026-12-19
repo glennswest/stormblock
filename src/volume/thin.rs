@@ -31,6 +31,14 @@ use super::redundancy::{Redundancy, RedundancyPolicy};
 use super::stripe;
 use super::fence;
 
+// Shared-leg resync can alter several volume maps at once. A seal must not
+// persist any one of those maps while the rewrite is in flight. Acquired
+// after the volume's own snap gate in both paths to preserve lock order.
+fn shared_map_seal_gate() -> &'static tokio::sync::RwLock<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::RwLock::new(()))
+}
+
 /// A physical extent with reference counting for COW snapshots.
 /// Legacy type — kept for metadata V1 compatibility.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,7 +412,7 @@ pub struct ResyncReport {
     /// Bytes written to rebuilt legs.
     #[serde(default)]
     pub bytes_copied: u64,
-    /// Slots the rebuilt legs replaced, not yet freed: the map that stopped
+    /// Slots rebuilt or dropped, not yet freed: every map that stopped
     /// naming them has to be durable first. [`ThinVolumeHandle::resync`]
     /// frees them itself; [`ThinVolumeHandle::resync_with`] leaves them here.
     #[serde(skip)]
@@ -886,10 +894,13 @@ impl ThinVolumeHandle {
     /// after the inner write has released the snapshot gate.
     pub async fn hold_seal_writes(
         &self,
-    ) -> (tokio::sync::OwnedRwLockWriteGuard<()>, tokio::sync::OwnedRwLockWriteGuard<()>) {
+    ) -> (tokio::sync::OwnedRwLockWriteGuard<()>, tokio::sync::OwnedRwLockWriteGuard<()>, tokio::sync::RwLockWriteGuard<'static, ()>) {
         let mirror = self.mirror_gate.clone().write_owned().await;
         let snapshot = self.snap_gate.clone().write_owned().await;
-        (mirror, snapshot)
+        // A shared leg can be rewritten by a resync running on another
+        // volume. Its local snapshot gate cannot protect this volume's seal.
+        let shared = shared_map_seal_gate().write().await;
+        (mirror, snapshot, shared)
     }
 
     /// Refuse this volume from now on (#159): its scheme is one this engine
@@ -3047,22 +3058,27 @@ impl ThinVolumeHandle {
 
         if !drops.is_empty() {
             // A seal record must not capture one of these legs between map
-            // removal and slot release, then reboot into a freed slot.
+            // removal and slot release, then reboot into a freed slot. The
+            // rewrite touches every sharer, not just this volume.
             let _seal = self.snap_gate.read().await;
+            let _shared = shared_map_seal_gate().read().await;
             {
                 let mut gem = self.gem.write().await;
+                let mut removed = Vec::new();
                 for leg in &drops {
-                    gem.drop_leg_everywhere(*leg);
-                }
-            }
-            let mut reg = self.registry.write().await;
-            for leg in &drops {
-                if let Some(s) = reg.get_mut(&leg.slab_id) {
-                    if s.free(leg.slot_idx).await.is_ok() {
+                    if gem.drop_leg_everywhere(*leg) > 0 {
                         report.legs_dropped += 1;
+                        removed.push(*leg);
                     }
                 }
+                // `free` retires the whole slot regardless of its recorded
+                // share count. A map left with this as its only leg still
+                // owns it, even if another map dropped a surplus copy.
+                let named = gem.count_naming(&removed.iter().copied().collect());
+                report.owed.extend(removed.into_iter().filter(|leg| !named.contains_key(leg)));
             }
+            // The caller writes all volume records before releasing owed
+            // slots, including a sealed sharer's old mapping after a reboot.
         }
     }
 
@@ -3209,6 +3225,7 @@ impl ThinVolumeHandle {
         // This sweep publishes shared replacement legs after their per-unit
         // locks were released. Keep seal from persisting halfway through it.
         let _seal = self.snap_gate.read().await;
+        let _shared = shared_map_seal_gate().read().await;
         let mut moves: HashMap<Leg, Leg> = HashMap::new();
         let mut adds: Vec<(Leg, Leg)> = Vec::new();
         let mut back: Vec<Leg> = Vec::new();
@@ -4920,6 +4937,39 @@ mod redundancy_tests {
         let mut back = vec![0u8; slot as usize];
         v.read(0, &mut back).await.unwrap();
         assert_eq!(back, data);
+        cleanup(&paths);
+    }
+
+    #[tokio::test]
+    async fn a_seal_on_another_volume_fences_shared_map_rewrites_and_drops_are_owed() {
+        let slot = 4096u64;
+        let (gem, reg, _ids, paths) = setup_slabs(2, slot).await;
+        let sealing = volume(&gem, &reg, "none", slot);
+        let rebuilding = volume(&gem, &reg, "mirror:2", slot);
+        rebuilding.write(0, &[0x5a; 4096]).await.unwrap();
+        let old = loc(&gem, rebuilding.volume_id(), 0).await;
+        let legs: Vec<Leg> = old.legs().collect();
+        rebuilding.set_redundancy(RedundancyPolicy::parse("none").unwrap()).unwrap();
+
+        let seal = sealing.hold_seal_writes().await;
+        let worker = tokio::spawn({
+            let rebuilding = rebuilding.clone();
+            async move { rebuilding.resync_with(&ResyncOptions::default()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!worker.is_finished(), "another volume's seal fences global map changes");
+        assert_eq!(loc(&gem, rebuilding.volume_id(), 0).await.leg_count(), 2);
+        drop(seal);
+
+        let report = worker.await.unwrap();
+        assert_eq!(report.legs_dropped, 1, "{report:?}");
+        assert_eq!(report.owed.len(), 1, "dropped slot stays allocated until records are durable");
+        let dropped = report.owed[0];
+        assert!(legs.contains(&dropped));
+        let before = reg.read().await.get(&dropped.slab_id).unwrap().free_slots();
+        rebuilding.release_slots(&report.owed).await;
+        let after = reg.read().await.get(&dropped.slab_id).unwrap().free_slots();
+        assert_eq!(after, before + 1);
         cleanup(&paths);
     }
 

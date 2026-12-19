@@ -13,6 +13,10 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- A shared-leg resync can change several volume maps while another sharer
+  seals. Seal now fences these global rewrites, and surplus legs remain
+  allocated until the updated records are durable. A regression holds one
+  volume's seal while another's resync drops a leg, then checks deferred free.
 - Integrity reads now carry their uncached request through partition and
   transport retry wrappers. Volatile emulated drives, HTTP image ranges and
   ISO chunks fetch their backing bytes for those reads; parity reconstruction
