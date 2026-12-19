@@ -1928,7 +1928,7 @@ impl ThinVolumeHandle {
         if let Redundancy::Parity { data, .. } = policy.scheme {
             let stripe = vext / data as u64;
             let _s = self.shard(stripe).lock().await;
-            let members = self.assemble_stripe(stripe, data as usize).await?;
+            let members = self.assemble_stripe_with_cache(stripe, data as usize, use_cache).await?;
             let i = (vext % data as u64) as usize;
             let src = &members[i][off as usize..off as usize + buf.len()];
             buf.copy_from_slice(src);

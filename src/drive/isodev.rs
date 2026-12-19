@@ -12,8 +12,9 @@
 //! a golden's name or component in place of `flavour=`) is accepted wherever
 //! a device path is. The ISO is opened with stormdist's own reader and the
 //! release key: the catalogue's signature is checked before anything is
-//! read, and every chunk is checked by its sha256 on every read (the medium
-//! can change under us). Holes read as zeros.
+//! read, and every fetched chunk is checked by its sha256 (the medium can
+//! change under us). Integrity reads fetch again instead of using a cached
+//! chunk. Holes read as zeros.
 //!
 //! **Writes are kept in this process's memory** and never reach the ISO, as
 //! `httpdev.rs` keeps them: the node runs from this disk while the flow-over
@@ -185,9 +186,11 @@ impl IsoDevice {
         &self.golden
     }
 
-    async fn chunk(&self, hash: &str) -> DriveResult<Arc<Vec<u8>>> {
-        if let Some(c) = self.chunks.lock().unwrap().0.get(hash) {
-            return Ok(c.clone());
+    async fn chunk_with_cache(&self, hash: &str, use_cache: bool) -> DriveResult<Arc<Vec<u8>>> {
+        if use_cache {
+            if let Some(c) = self.chunks.lock().unwrap().0.get(hash) {
+                return Ok(c.clone());
+            }
         }
         let (media, h) = (self.media.clone(), hash.to_string());
         let bytes = tokio::task::spawn_blocking(move || media.read_chunk(&h))
@@ -195,13 +198,15 @@ impl IsoDevice {
             .map_err(err)?
             .map_err(|e| err(format!("{}: chunk {hash}: {e}", self.id.path)))?;
         let bytes = Arc::new(bytes);
-        let mut c = self.chunks.lock().unwrap();
-        if c.0.insert(hash.to_string(), bytes.clone()).is_none() {
-            c.1.push_back(hash.to_string());
-        }
-        while c.1.len() > CACHED_CHUNKS {
-            if let Some(old) = c.1.pop_front() {
-                c.0.remove(&old);
+        if use_cache {
+            let mut c = self.chunks.lock().unwrap();
+            if c.0.insert(hash.to_string(), bytes.clone()).is_none() {
+                c.1.push_back(hash.to_string());
+            }
+            while c.1.len() > CACHED_CHUNKS {
+                if let Some(old) = c.1.pop_front() {
+                    c.0.remove(&old);
+                }
             }
         }
         Ok(bytes)
@@ -209,6 +214,10 @@ impl IsoDevice {
 
     /// The ISO's bytes at `[offset, offset + buf.len())`, no writes applied.
     async fn read_base(&self, offset: u64, buf: &mut [u8]) -> DriveResult<()> {
+        self.read_base_with_cache(offset, buf, true).await
+    }
+
+    async fn read_base_with_cache(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<()> {
         buf.fill(0);
         let end = offset + buf.len() as u64;
         let ex = &self.golden.extents;
@@ -221,11 +230,26 @@ impl IsoDevice {
             if start >= stop {
                 continue;
             }
-            let bytes = self.chunk(&e.sha256).await?;
+            let bytes = self.chunk_with_cache(&e.sha256, use_cache).await?;
             buf[(start - offset) as usize..(stop - offset) as usize]
                 .copy_from_slice(&bytes[(start - e.offset) as usize..(stop - e.offset) as usize]);
         }
         Ok(())
+    }
+
+    async fn read_with_cache(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
+        self.check(offset, buf.len())?;
+        self.read_base_with_cache(offset, buf, use_cache).await?;
+        let end = offset + buf.len() as u64;
+        let dirty = self.dirty.lock().unwrap();
+        for (page, bytes) in dirty.range(offset / PAGE * PAGE..end) {
+            let (start, stop) = (offset.max(*page), end.min(page + PAGE));
+            if start < stop {
+                buf[(start - offset) as usize..(stop - offset) as usize]
+                    .copy_from_slice(&bytes[(start - page) as usize..(stop - page) as usize]);
+            }
+        }
+        Ok(buf.len())
     }
 
     fn check(&self, offset: u64, len: usize) -> DriveResult<()> {
@@ -257,18 +281,10 @@ impl BlockDevice for IsoDevice {
         DriveType::File
     }
     async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
-        self.check(offset, buf.len())?;
-        self.read_base(offset, buf).await?;
-        let end = offset + buf.len() as u64;
-        let dirty = self.dirty.lock().unwrap();
-        for (page, bytes) in dirty.range(offset / PAGE * PAGE..end) {
-            let (start, stop) = (offset.max(*page), end.min(page + PAGE));
-            if start < stop {
-                buf[(start - offset) as usize..(stop - offset) as usize]
-                    .copy_from_slice(&bytes[(start - page) as usize..(stop - page) as usize]);
-            }
-        }
-        Ok(buf.len())
+        self.read_with_cache(offset, buf, true).await
+    }
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.read_with_cache(offset, buf, false).await
     }
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
         self.check(offset, buf.len())?;

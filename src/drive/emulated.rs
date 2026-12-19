@@ -767,6 +767,16 @@ impl BlockDevice for EmulatedDevice {
         Ok(buf.len())
     }
 
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.check(offset, buf.len() as u64)?;
+        if let Store::Memory(shards) = &self.inner.store {
+            self.inner.reads.fetch_add(1, Ordering::Relaxed);
+            Self::mem_read(shards, offset, buf);
+            return Ok(buf.len());
+        }
+        self.read(offset, buf).await
+    }
+
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
         self.check(offset, buf.len() as u64)?;
         self.inner.writes.fetch_add(1, Ordering::Relaxed);

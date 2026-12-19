@@ -13,6 +13,11 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Integrity reads now carry their uncached request through partition and
+  transport retry wrappers. Volatile emulated drives, HTTP image ranges and
+  ISO chunks fetch their backing bytes for those reads; parity reconstruction
+  preserves the same cache choice. Regressions cover a wrapped volatile
+  drive and a remote range changed after an ordinary cached read.
 - Mirror rebuild, shared-leg publication and surplus-leg removal hold the seal gate
   while changing placement. A regression verifies rebuild cannot publish its
   new leg before a pending seal releases the gate.

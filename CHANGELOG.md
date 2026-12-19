@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828, uncached integrity reads now propagate through partition and transport retry wrappers and bypass volatile emulated, HTTP range and ISO chunk caches; parity fallback preserves the caller's cache choice. Regressions exercise wrapped physical reads and a remote range changing beneath a cached read.
 - **fix:** #820, boot erase-word recovery now refuses unreadable pending, outcome and appliance records instead of treating them as absent; a refusal cannot overwrite an unreadable outcome record. Regression tests cover malformed and unreadable records.
 - **fix:** #828, mirror rebuild, deferred shared-leg publication and surplus-leg removal now hold the volume seal gate while changing placement, so sealing persists a coherent map after all preceding replacement writes; a regression keeps rebuild queued until the gate opens.
 - **fix:** #828, sealed mirror and parity rebuilds and integrity scrubs read current lower-device bytes when creating replacement legs, parity or verdicts, avoiding stale read-cache content; regressions make ordinary and uncached device reads differ before resync and scrub.

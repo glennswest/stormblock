@@ -103,11 +103,17 @@ impl HttpDevice {
     }
 
     async fn chunk(&self, n: u64) -> DriveResult<Vec<u8>> {
+        self.chunk_with_cache(n, true).await
+    }
+
+    async fn chunk_with_cache(&self, n: u64, use_cache: bool) -> DriveResult<Vec<u8>> {
         if let Some(c) = self.dirty.lock().unwrap().get(&n) {
             return Ok(c.clone());
         }
-        if let Some(c) = self.chunks.lock().unwrap().0.get(&n) {
-            return Ok(c.clone());
+        if use_cache {
+            if let Some(c) = self.chunks.lock().unwrap().0.get(&n) {
+                return Ok(c.clone());
+            }
         }
         let a = n * CHUNK;
         let b = (a + CHUNK).min(self.size) - 1;
@@ -133,14 +139,32 @@ impl HttpDevice {
         )
         .await
         .map_err(|f| DriveError::Other(anyhow::anyhow!("range {a}-{b}: {f}")))?;
-        let mut c = self.chunks.lock().unwrap();
-        c.0.insert(n, body.clone());
-        c.1.push_back(n);
-        while c.1.len() > 64 {
-            let old = c.1.pop_front().unwrap();
-            c.0.remove(&old);
+        if use_cache {
+            let mut c = self.chunks.lock().unwrap();
+            c.0.insert(n, body.clone());
+            c.1.push_back(n);
+            while c.1.len() > 64 {
+                let old = c.1.pop_front().unwrap();
+                c.0.remove(&old);
+            }
         }
         Ok(body)
+    }
+
+    async fn read_with_cache(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
+        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > self.size) {
+            return Err(DriveError::OutOfRange { offset, len: buf.len() as u64, capacity: self.size });
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = offset + done as u64;
+            let c = self.chunk_with_cache(pos / CHUNK, use_cache).await?;
+            let at = (pos % CHUNK) as usize;
+            let n = (c.len() - at).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&c[at..at + n]);
+            done += n;
+        }
+        Ok(done)
     }
 }
 
@@ -162,16 +186,10 @@ impl BlockDevice for HttpDevice {
         DriveType::File
     }
     async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
-        let mut done = 0usize;
-        while done < buf.len() {
-            let pos = offset + done as u64;
-            let c = self.chunk(pos / CHUNK).await?;
-            let at = (pos % CHUNK) as usize;
-            let n = (c.len() - at).min(buf.len() - done);
-            buf[done..done + n].copy_from_slice(&c[at..at + n]);
-            done += n;
-        }
-        Ok(done)
+        self.read_with_cache(offset, buf, true).await
+    }
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.read_with_cache(offset, buf, false).await
     }
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
         let mut done = 0usize;
@@ -194,3 +212,50 @@ impl BlockDevice for HttpDevice {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn integrity_read_fetches_current_remote_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let phase = Arc::new(AtomicU8::new(1));
+        let serving = phase.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 { break; }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let range = request.lines().find_map(|line| line.strip_prefix("Range: bytes=")).unwrap().trim_end();
+                let (a, b) = range.split_once('-').unwrap();
+                let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                let body = vec![serving.load(Ordering::SeqCst); b - a + 1];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/4096\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+        let dev = HttpDevice::open(&format!("http://{address}/image")).await.unwrap();
+        let mut bytes = [0u8; 4096];
+        dev.read(0, &mut bytes).await.unwrap();
+        assert_eq!(bytes, [1; 4096]);
+        phase.store(2, Ordering::SeqCst);
+        dev.read(0, &mut bytes).await.unwrap();
+        assert_eq!(bytes, [1; 4096], "ordinary reads may use the clean chunk cache");
+        dev.read_uncached(0, &mut bytes).await.unwrap();
+        assert_eq!(bytes, [2; 4096], "integrity reads must fetch the current range");
+        server.abort();
+    }
+}

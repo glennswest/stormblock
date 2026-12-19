@@ -159,6 +159,11 @@ impl BlockDevice for PartitionDevice {
         self.inner.read(self.start + offset, buf).await
     }
 
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.check(offset, buf.len() as u64)?;
+        self.inner.read_uncached(self.start + offset, buf).await
+    }
+
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
         self.check(offset, buf.len() as u64)?;
         self.inner.write(self.start + offset, buf).await
@@ -223,6 +228,32 @@ mod tests {
         let mut at = [0u8; 4096];
         disk.read(8192, &mut at).await.unwrap();
         assert!(at.iter().all(|&b| b == 0xAB));
+    }
+
+    #[tokio::test]
+    async fn integrity_reads_reach_the_backing_through_both_wrappers() {
+        let name = format!("uncached-{}", uuid::Uuid::new_v4().simple());
+        let spec = crate::drive::emulated::EmulatedSpec::parse(&format!(
+            "emulated://{name}?size=1M&volatile=1"
+        )).unwrap().unwrap();
+        let drive: Arc<dyn BlockDevice> = Arc::new(crate::drive::emulated::open(&spec).unwrap());
+        drive.write(4096, &[1; 4096]).await.unwrap();
+        drive.flush().await.unwrap();
+        let retry: Arc<dyn BlockDevice> = Arc::new(crate::drive::ridethrough::RideThrough::new(
+            drive.clone(), std::time::Duration::from_secs(1),
+        ));
+        let part = PartitionDevice::new(retry, 4096, 8192).unwrap();
+        part.write(0, &[2; 4096]).await.unwrap();
+        let mut ordinary = [0u8; 4096];
+        part.read(0, &mut ordinary).await.unwrap();
+        assert_eq!(ordinary, [2; 4096]);
+        let mut physical = [0u8; 4096];
+        part.read_uncached(0, &mut physical).await.unwrap();
+        assert_eq!(physical, [1; 4096], "integrity read must bypass the volatile cache");
+        assert!(part.read_uncached(8192, &mut physical).await.is_err());
+        part.flush().await.unwrap();
+        part.read_uncached(0, &mut physical).await.unwrap();
+        assert_eq!(physical, [2; 4096]);
     }
 
     #[tokio::test]

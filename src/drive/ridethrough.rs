@@ -265,6 +265,21 @@ impl BlockDevice for RideThrough {
         }
     }
 
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        let (mut started, mut backoff) = (None, FIRST_BACKOFF);
+        loop {
+            match self.inner.read_uncached(offset, buf).await {
+                Ok(n) => {
+                    if started.is_some() || self.stalled.load(Ordering::Acquire) {
+                        self.on_success(started);
+                    }
+                    return Ok(n);
+                }
+                Err(e) => tokio::time::sleep(self.on_error("read_uncached", offset, e, &mut started, &mut backoff)?).await,
+            }
+        }
+    }
+
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
         let (mut started, mut backoff) = (None, FIRST_BACKOFF);
         loop {
