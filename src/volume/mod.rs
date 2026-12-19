@@ -883,6 +883,10 @@ impl VolumeManager {
     /// (#418).
     pub async fn seal_volume_checked(&mut self, id: VolumeId, fs: Option<FsInfo>) -> Result<(), VolumeError> {
         let handle = self.volumes.get(&id).ok_or(VolumeError::VolumeNotFound(id))?.clone();
+        // A write that passed its first seal check can still be waiting for
+        // the snapshot gate or writing a slot. Drain it before publishing the
+        // seal, then keep the gate until the sealed record is durable.
+        let _writes = handle.hold_writes().await;
         handle.set_sealed(true);
         let before = self.fs_info.get(&id).cloned();
         if let Some(fs) = fs {
@@ -6020,6 +6024,39 @@ mod redundancy_tests {
         let d = std::env::temp_dir().join(format!("stormblock-vm-redundancy-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[tokio::test]
+    async fn seal_drains_writes_and_refuses_a_write_queued_behind_it() {
+        let d = dir();
+        let slot = 4096;
+        let mut mgr = VolumeManager::with_data_dir(slot, d.join("meta")).unwrap();
+        let (slab, _) = file_slab(&d, "seal", slot).await;
+        mgr.add_slab(slab).await;
+        let id = mgr.create_volume_any("golden", slot).await.unwrap();
+        let handle = mgr.get_volume_handle(&id).unwrap();
+        handle.write(0, &[1; 4096]).await.unwrap();
+        handle.flush().await.unwrap();
+        let held = handle.hold_writes().await;
+        let mgr = Arc::new(tokio::sync::Mutex::new(mgr));
+        let sealing = {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.lock().await.seal_volume(id, None).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!sealing.is_finished(), "seal must wait for a write already in flight");
+        let writing = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.write(0, &[7; 4096]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(held);
+        sealing.await.unwrap().unwrap();
+        assert!(writing.await.unwrap().is_err(), "a queued write must recheck the seal after the gate");
+        let mut actual = [0u8; 4096];
+        handle.read(0, &mut actual).await.unwrap();
+        assert_eq!(actual, [1; 4096]);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// #672: a blade's SSD as a `fast` slab beside the HDD's hot one. A
