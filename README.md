@@ -1087,7 +1087,9 @@ deleting an unsealed volume. Each destructive call is in `<data_dir>/audit.log`.
 `GET /api/v1/volumes/{id}/legs` reads a published map and slab-description
 generation. `start` and `limit` page mapped extents; the response retains
 failed or missing leg state, parity, and drive byte offsets while a map move
-is being published. The GET does not wait for the global extent-map lock.
+is being published. The GET does not wait for the global extent-map lock. The
+publisher copies one requested volume per extent-map guard, independently of
+other detailed reads.
 
 ## Backups: a snapshot's changes, shipped (#399, #400)
 
@@ -1105,9 +1107,10 @@ ranges_total, page, next_page, ranges: [{offset, length, zero}]}`:
 - `zero: true` where `base` maps an extent `{id}` does not.
 
 The extent maps only, never the data. Contiguous extents of a kind are one
-range. The GET reads a published map generation: compared volumes come from
-one map copy, and a write becomes visible when the background publisher
-finishes its next pass. It does not take the volume manager or extent-map lock.
+range. The GET reads a published map generation: a compared pair is copied
+under one extent-map guard, separate from other requested volumes. A write
+becomes visible when the background publisher finishes its next pass. The GET
+does not take the volume manager or extent-map lock.
 
 **`POST /v1/snapshots/{id}/ship`** `{target_uri, base?, max_bytes_per_sec}`
 (#400) answers 202 with a job. It needs the admin token, since the

@@ -1051,6 +1051,7 @@ async fn detailed_volume_reads_use_the_last_complete_map_while_writers_hold_glob
     clone_dev.flush().await.unwrap();
     let diff_url = format!("http://{addr}/v1/snapshots/{}/changes?base={}&limit=1", clone.0, source.0);
     let legs_url = format!("http://{addr}/api/v1/volumes/{}/legs?start=1&limit=1", clone.0);
+    let source_legs_url = format!("http://{addr}/api/v1/volumes/{}/legs?start=0&limit=1", source.0);
     let diff: serde_json::Value = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let reply = c.get(&diff_url).send().await.unwrap();
@@ -1062,20 +1063,24 @@ async fn detailed_volume_reads_use_the_last_complete_map_while_writers_hold_glob
         }
     }).await.expect("the detail publisher did not catch up with the clone");
     let legs: serde_json::Value = c.get(&legs_url).send().await.unwrap().json().await.unwrap();
+    let source_legs: serde_json::Value = c.get(&source_legs_url).send().await.unwrap().json().await.unwrap();
     assert_eq!(diff["changed_bytes"], 2 * DEFAULT_EXTENT_SIZE, "{diff}");
     assert_eq!(diff["ranges_total"], 1, "adjacent changes coalesce: {diff}");
     assert_eq!(legs["extents"].as_array().unwrap().len(), 1, "{legs}");
     assert_eq!(legs["next"], 2, "{legs}");
+    assert_eq!(source_legs["extents"][0]["extent"], 0, "{source_legs}");
 
     let manager = state.volume_manager.lock().await;
     let map = state.gem.write().await;
-    for (url, expected) in [(&diff_url, "changed_bytes"), (&legs_url, "extents")] {
+    for (url, expected) in [(&diff_url, "changed_bytes"), (&legs_url, "extents"), (&source_legs_url, "source_extents")] {
         let reply = tokio::time::timeout(Duration::from_millis(500), c.get(url).send()).await
             .unwrap_or_else(|_| panic!("{expected} waited on a global writer")).unwrap();
         assert_eq!(reply.status(), 200, "{expected} returned an error");
         let body: serde_json::Value = tokio::time::timeout(Duration::from_millis(500), reply.json()).await
             .unwrap_or_else(|_| panic!("{expected} body waited on a global writer")).unwrap();
-        if expected == "extents" {
+        if expected == "source_extents" {
+            assert_eq!(body["extents"][0]["extent"], 0, "{body}");
+        } else if expected == "extents" {
             assert_eq!(body["extents"][0]["extent"], 1, "{body}");
             assert_eq!(body["extents"][0]["legs"][0]["state"], "ok", "{body}");
         } else {

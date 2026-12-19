@@ -1,5 +1,10 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #793, #826, #827
+
+- **#793:** Re-read the P0 acceptance and earlier source claims. List and placement still read the asynchronous table, and the 10,000-volume/1,000-drive synthetic read test is in source. This batch bounds the detailed publisher's extent-map hold to one requested volume or comparison pair, so increasing the set of detailed readers cannot make one global guard grow with all of them. The 50 ms lockwatch threshold remains active. The P0 still requires a passing build, image boot, short test run, and pvetest2/forge1 concurrent-workload p99 proof before closure.
+- **#826 and #827:** Snapshot diff and legs GETs still use the prior batch's published detail views and lock-held regressions. The publisher now copies the compared pair consistently under one guard and publishes each independently requested legs map under its own guard. Both request handlers remain free of manager and extent-map locks. Runtime proof remains necessary before closure.
+
 ## Follow-up 2026-12-19: #827, #751, #820, #270
 
 - **#827:** The final request-time GEM read through `handle.health()` was removed in `5ba043d4`; the handler now reads only the handle's failed-slab set and its published map/slab view. The lock-held regression asserts the full response body. Source proof is on the issue. Fresh-VM builds stopped before compilation at the buildbox2 template provenance check (stormcentral#2230), and the short run was rejected because no test machine has a passed release (stormcentral#2299); neither #826 nor #827 is runtime verified or closed.
