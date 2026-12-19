@@ -1027,6 +1027,86 @@ async fn the_slab_listing_answers_while_the_volume_manager_is_held() {
     server.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detailed_volume_reads_use_the_last_complete_map_while_writers_hold_global_locks() {
+    let dir = TempDir::new().unwrap();
+    let state = setup_with_fast_disk(&dir).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = stormblock::mgmt::api::router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    common::wait_for_listener(addr).await;
+    let c = reqwest::Client::new();
+    let source = state.volume_manager.lock().await.create_volume_any("diff-source", 16 * DEFAULT_EXTENT_SIZE).await.unwrap();
+    let source_dev = state.volume_manager.lock().await.get_volume(&source).unwrap();
+    for i in 0..2 {
+        source_dev.write(i * DEFAULT_EXTENT_SIZE, &[1u8; 4096]).await.unwrap();
+    }
+    source_dev.flush().await.unwrap();
+    let clone = state.volume_manager.lock().await.create_snapshot(source, "diff-clone").await.unwrap();
+    let clone_dev = state.volume_manager.lock().await.get_volume(&clone).unwrap();
+    for i in 1..3 {
+        clone_dev.write(i * DEFAULT_EXTENT_SIZE, &[2u8; 4096]).await.unwrap();
+    }
+    clone_dev.flush().await.unwrap();
+    let diff_url = format!("http://{addr}/v1/snapshots/{}/changes?base={}&limit=1", clone.0, source.0);
+    let legs_url = format!("http://{addr}/api/v1/volumes/{}/legs?start=1&limit=1", clone.0);
+    let diff: serde_json::Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = c.get(&diff_url).send().await.unwrap();
+            if reply.status().is_success() {
+                let diff: serde_json::Value = reply.json().await.unwrap();
+                if diff["changed_bytes"] == 2 * DEFAULT_EXTENT_SIZE { break diff; }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("the detail publisher did not catch up with the clone");
+    let legs: serde_json::Value = c.get(&legs_url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(diff["changed_bytes"], 2 * DEFAULT_EXTENT_SIZE, "{diff}");
+    assert_eq!(diff["ranges_total"], 1, "adjacent changes coalesce: {diff}");
+    assert_eq!(legs["extents"].as_array().unwrap().len(), 1, "{legs}");
+    assert_eq!(legs["next"], 2, "{legs}");
+
+    let manager = state.volume_manager.lock().await;
+    let map = state.gem.write().await;
+    for (url, expected) in [(&diff_url, "changed_bytes"), (&legs_url, "extents")] {
+        let reply = tokio::time::timeout(Duration::from_millis(500), c.get(url).send()).await
+            .unwrap_or_else(|_| panic!("{expected} waited on a global writer")).unwrap();
+        assert_eq!(reply.status(), 200, "{expected}: {}", reply.text().await.unwrap());
+    }
+    drop(map);
+    drop(manager);
+
+    // A later write moves the published comparison and leg page together.
+    clone_dev.write(4 * DEFAULT_EXTENT_SIZE, &[3u8; 4096]).await.unwrap();
+    clone_dev.flush().await.unwrap();
+    let updated = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let diff: serde_json::Value = c.get(&diff_url).send().await.unwrap().json().await.unwrap();
+            if diff["changed_bytes"] == 3 * DEFAULT_EXTENT_SIZE { break diff; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("publisher did not reflect the concurrent write");
+    assert_eq!(updated["ranges_total"], 2, "{updated}");
+    let old = state.gem.read().await.get_volume_map(&clone).unwrap().extents.get(&0).unwrap().primary();
+    let moved = stormblock::volume::gem::Leg::new(old.slab_id, old.slot_idx + 100);
+    assert!(state.gem.write().await.replace_leg(clone, 0, old, moved));
+    let moved_leg_url = format!("http://{addr}/api/v1/volumes/{}/legs?start=0&limit=1", clone.0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let diff: serde_json::Value = c.get(&diff_url).send().await.unwrap().json().await.unwrap();
+            let legs: serde_json::Value = c.get(&moved_leg_url).send().await.unwrap().json().await.unwrap();
+            if diff["changed_bytes"] == 4 * DEFAULT_EXTENT_SIZE
+                && legs["extents"][0]["legs"][0]["slot"] == moved.slot_idx {
+                assert_eq!(diff["ranges_total"], 2, "{diff}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("publisher did not reflect the leg move");
+    server.abort();
+}
+
 async fn setup_with_fast_disk(dir: &TempDir) -> Arc<AppState> {
     let devices = common::create_file_devices(dir, 2, 512 * 1024 * 1024).await;
     let mut vm = VolumeManager::new(DEFAULT_EXTENT_SIZE);

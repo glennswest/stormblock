@@ -468,6 +468,41 @@ pub struct ReadTable {
     queued: std::sync::atomic::AtomicBool,
     ready: tokio::sync::Notify,
     refresh: tokio::sync::Mutex<()>,
+    detail_interest: std::sync::Mutex<std::collections::HashSet<VolumeId>>,
+    detail: std::sync::RwLock<Option<Arc<PublishedDetails>>>,
+    detail_ready: tokio::sync::Notify,
+    detail_wake: tokio::sync::Notify,
+}
+
+/// One complete generation of the maps requested by detailed read APIs.
+/// The publisher copies all interested maps under one GEM guard, so a diff
+/// never compares two points in time. Request tasks only clone this Arc.
+pub(crate) struct PublishedDetails {
+    pub(crate) maps: std::collections::HashMap<VolumeId, Option<crate::volume::gem::VolumeExtentMap>>,
+    pub(crate) slabs: std::collections::HashMap<crate::drive::slab::SlabId, (super::slabs::DriveRef, u64, u64)>,
+    pub(crate) aliases: std::collections::HashMap<String, Option<VolumeId>>,
+}
+
+pub(crate) async fn published_details(state: &Arc<AppState>, ids: &[VolumeId]) -> Option<Arc<PublishedDetails>> {
+    spawn_read_table_if_needed(state.clone());
+    {
+        let mut interest = state.volume_read_table.detail_interest.lock().unwrap_or_else(|e| e.into_inner());
+        interest.extend(ids.iter().copied());
+    }
+    state.volume_read_table.detail_wake.notify_one();
+    let wait = async {
+        loop {
+            let notified = state.volume_read_table.detail_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let latest = state.volume_read_table.detail.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(details) = latest.filter(|d| ids.iter().all(|id| d.maps.contains_key(id))) {
+                return details;
+            }
+            notified.await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait).await.ok()
 }
 
 pub(crate) struct PublishedVolumes {
@@ -541,7 +576,10 @@ async fn run_read_table(state: Arc<AppState>) {
     }
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                _ = state.volume_read_table.detail_wake.notified() => {},
+            }
             if let Err(e) = refresh_read_table(&state).await {
                 tracing::warn!("volume read table refresh: {e}");
             }
@@ -585,6 +623,49 @@ async fn refresh_read_table(state: &Arc<AppState>) -> Result<(), String> {
     state.volume_read_table.publish(PublishedVolumes {
         rows, health, plain: plain_bytes, placed: placed_bytes, generation,
     });
+    refresh_details(state).await?;
+    Ok(())
+}
+
+async fn refresh_details(state: &Arc<AppState>) -> Result<(), String> {
+    let ids: Vec<_> = state.volume_read_table.detail_interest.lock()
+        .unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    let aliases = {
+        let v1 = state.v1.lock().await;
+        v1.volumes.iter().map(|(key, rec)| (key.clone(), rec.local_id.map(VolumeId)))
+            .chain(v1.snapshots.iter().map(|(key, rec)| (key.clone(), rec.local_id.map(VolumeId))))
+            .collect()
+    };
+    if ids.is_empty() {
+        *state.volume_read_table.detail.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(PublishedDetails { maps: Default::default(), slabs: Default::default(), aliases }));
+        state.volume_read_table.detail_ready.notify_waiters();
+        return Ok(());
+    }
+    // Paging is publisher work. Pin first so no map can leave memory
+    // between the load and the single consistent copy of all requested maps.
+    let pin = state.gem.read().await.pin();
+    for id in &ids {
+        crate::volume::gem::ensure_resident(&state.gem, *id).await.map_err(|e| e.to_string())?;
+    }
+    let maps: std::collections::HashMap<_, _> = {
+        let gem = state.gem.read().await;
+        ids.into_iter().map(|id| (id, gem.get_volume_map(&id).cloned())).collect()
+    };
+    drop(pin);
+    let slab_ids: std::collections::HashSet<_> = maps.values().flatten()
+        .flat_map(|map| map.all_legs().map(|leg| leg.slab_id)).collect();
+    let slabs = {
+        let reg = state.slab_registry.read().await;
+        slab_ids.into_iter().filter_map(|id| {
+            let slab = reg.get(&id)?;
+            Some((id, (super::slabs::DriveRef::of(slab.device()),
+                slab.device().drive_offset() + slab.data_offset(), slab.slot_size())))
+        }).collect()
+    };
+    *state.volume_read_table.detail.write().unwrap_or_else(|e| e.into_inner()) =
+        Some(Arc::new(PublishedDetails { maps, slabs, aliases }));
+    state.volume_read_table.detail_ready.notify_waiters();
     Ok(())
 }
 

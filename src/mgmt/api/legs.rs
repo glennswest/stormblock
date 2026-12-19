@@ -104,46 +104,29 @@ pub async fn volume_legs(
     let Some(handle) = handle else {
         return ApiError::not_found(format!("volume {} not found", id.0));
     };
-    // A cold map is paged in first (#158), with no manager lock held.
-    if let Err(e) = handle.resident().await {
-        return ApiError::internal(format!("loading volume {}'s extent map: {e}", id.0));
-    }
     let failed = handle.health().await.failed_slabs;
     let extent_bytes = handle.extent_size();
-    match legs_of(&state, id, extent_bytes, &failed, q.start, q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)).await {
+    let Some(details) = super::volumes::published_details(&state, &[id]).await else {
+        return ApiError::internal("volume leg view has not been published");
+    };
+    match legs_of(&details, id, extent_bytes, &failed, q.start, q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)) {
         Some(v) => Json(v).into_response(),
         None => ApiError::not_found(format!("volume {} has no extent map", id.0)),
     }
 }
 
 /// The page of a volume's legs from extent `start`, at most `limit` extents.
-/// Copy the map and slab descriptions under short independent guards (#793).
-pub async fn legs_of(
-    state: &Arc<AppState>,
+/// Read a complete published map and slab generation without engine locks.
+pub fn legs_of(
+    details: &super::volumes::PublishedDetails,
     id: VolumeId,
     extent_bytes: u64,
     failed: &[SlabId],
     start: u64,
     limit: usize,
 ) -> Option<VolumeLegs> {
-    let map = {
-        let gem = state.gem.read().await;
-        gem.get_volume_map(&id).cloned()
-    };
-    let slab_ids: std::collections::HashSet<_> = map.as_ref()
-        .map(|m| m.all_legs().map(|leg| leg.slab_id).collect())
-        .unwrap_or_default();
-    let slab_info: std::collections::HashMap<_, _> = {
-        let reg = state.slab_registry.read().await;
-        slab_ids.into_iter().filter_map(|id| {
-            let slab = reg.get(&id)?;
-            Some((id, (
-                DriveRef::of(slab.device()),
-                slab.device().drive_offset() + slab.data_offset(),
-                slab.slot_size(),
-            )))
-        }).collect()
-    };
+    let map = details.maps.get(&id)?.as_ref();
+    let slab_info = &details.slabs;
     let at = |leg: Leg| -> LegAt {
         match slab_info.get(&leg.slab_id) {
             Some((drive, base, size)) => {
@@ -166,7 +149,7 @@ pub async fn legs_of(
             },
         }
     };
-    let Some(map) = map.as_ref() else {
+    let Some(map) = map else {
         // Nothing written yet: nothing mapped.
         return Some(VolumeLegs { volume: id.0.to_string(), extent_bytes, extents: Vec::new(), parity: Vec::new(), next: None });
     };

@@ -2709,18 +2709,46 @@ async fn snapshot_changes(
     Path(id): Path<String>,
     Query(q): Query<ChangesQuery>,
 ) -> V1Result<serde_json::Value> {
-    let snap = resolve_engine(&state, &id).await?;
+    let names = super::volumes::published_details(&state, &[]).await
+        .ok_or_else(|| V1Error::Conflict("volume detail view has not been published".into()))?;
+    let rows = super::volumes::published_rows(&state).await
+        .ok_or_else(|| V1Error::Conflict("volume read table has not been published".into()))?;
+    let resolve = |key: &str| -> Result<EngineVolumeId, V1Error> {
+        if let Some(local) = names.aliases.get(key) {
+            return local.ok_or_else(|| V1Error::Conflict(format!("snapshot {key} has no data on this node")));
+        }
+        let row = rows.rows.iter().find(|row| row["id"].as_str() == Some(key))
+            .or_else(|| rows.rows.iter().find(|row| row["name"].as_str() == Some(key)));
+        row.and_then(|row| row["id"].as_str())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok()).map(EngineVolumeId)
+            .ok_or_else(|| V1Error::NotFound(format!("snapshot {key}")))
+    };
+    let snap = resolve(&id)?;
     let base = match q.base.as_deref() {
-        Some(b) => Some(resolve_engine(&state, b).await?),
+        Some(b) => Some(resolve(b)?),
         None => None,
     };
-    let (extent, size, changed) = state
-        .volume_manager
-        .lock()
-        .await
-        .changes(snap, base)
-        .await
-        .map_err(|e| V1Error::Conflict(e.to_string()))?;
+    let ids = if let Some(b) = base { vec![snap, b] } else { vec![snap] };
+    let details = super::volumes::published_details(&state, &ids).await
+        .ok_or_else(|| V1Error::Conflict("volume detail view has not been published".into()))?;
+    let handle = state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&snap))
+        .ok_or_else(|| V1Error::Conflict(format!("volume {} no longer exists", snap.0)))?;
+    let (extent, size) = (handle.extent_size(), handle.capacity_bytes());
+    if let Some(b) = base {
+        let bh = state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&b))
+            .ok_or_else(|| V1Error::Conflict(format!("volume {} no longer exists", b.0)))?;
+        if bh.extent_size() != extent {
+            return Err(V1Error::Conflict(format!("{} has {}-byte extents and the base {} {}: they are not snapshots of one volume", snap.0, extent, b.0, bh.extent_size())));
+        }
+    }
+    let placed = |id: EngineVolumeId| -> crate::volume::snapshot::Placed {
+        details.maps.get(&id).and_then(|m| m.as_ref())
+            .map(|m| m.extents.iter().map(|(i, l)| (i, (l.slab_id, l.slot_idx))).collect())
+            .unwrap_or_default()
+    };
+    let mine = placed(snap);
+    let theirs = base.map(placed);
+    let changed = crate::volume::snapshot::changed_extents(&mine, theirs.as_ref());
     let ranges = crate::volume::snapshot::changed_ranges(&changed, extent, size);
     let changed_bytes: u64 = ranges.iter().filter(|r| !r.zero).map(|r| r.length).sum();
     let zero_bytes: u64 = ranges.iter().filter(|r| r.zero).map(|r| r.length).sum();
