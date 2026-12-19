@@ -1582,6 +1582,8 @@ source read or target write fails the mirror instead of marking it synced with
 an incomplete copy.
 Golden import, image build, pallet composition and StormFS chunk migration
 also reject partial device transfers before reporting a complete copy.
+Pallet partition reads bypass content caches and reject short reads before
+checking a pallet's header or member digests.
 
 **Images** (`what: [images]`, #660). The registry's references are the
 node's registry's to bring, so the engine only asks it to and follows:

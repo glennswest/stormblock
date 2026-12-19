@@ -17,6 +17,10 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- One-off golden minting now checks the full write before sealing. Pallet
+  partition reads use current uncached bytes and require a full transfer;
+  its write and read-modify-write paths reject short transfers. A device
+  regression checks stale cached bytes and partial reads and writes.
 - Golden import, image build and pallet composition now check each data
   write's full byte count before a seal. StormFS chunk copies read current
   bytes and require full reads and writes; software zeroing checks its writes.

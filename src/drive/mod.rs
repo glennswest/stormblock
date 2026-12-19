@@ -287,6 +287,17 @@ pub async fn write_exact<D: BlockDevice + ?Sized>(dev: &D, offset: u64, buf: &[u
     Ok(())
 }
 
+/// A full integrity read from the backing device, bypassing content caches.
+pub async fn read_exact_uncached<D: BlockDevice + ?Sized>(dev: &D, offset: u64, buf: &mut [u8]) -> DriveResult<()> {
+    let n = dev.read_uncached(offset, buf).await?;
+    if n != buf.len() {
+        return Err(DriveError::Other(anyhow::anyhow!(
+            "short read at {offset}: read {n} of {} bytes", buf.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Zeros without moving them (#173): `BLKZEROOUT` on a block device (the
 /// drive's WRITE ZEROES / WRITE SAME where it has one, the kernel's own
 /// zeroing where it does not), a punched hole in a regular file. `Ok(false)`

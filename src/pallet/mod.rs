@@ -272,7 +272,7 @@ impl PartitionView {
         let skew = (abs - aligned) as usize;
         let span = ((skew as u64 + len).div_ceil(bs) * bs) as usize;
         let mut tmp = vec![0u8; span];
-        self.device.read(aligned, &mut tmp).await?;
+        crate::drive::read_exact_uncached(self.device.as_ref(), aligned, &mut tmp).await?;
         buf.copy_from_slice(&tmp[skew..skew + buf.len()]);
         Ok(())
     }
@@ -299,25 +299,88 @@ impl PartitionView {
         let tail_partial = (skew as u64 + len) % bs != 0;
         if head_partial || tail_partial {
             if span == bs as usize {
-                self.device.read(aligned, &mut tmp).await?;
+                crate::drive::read_exact_uncached(self.device.as_ref(), aligned, &mut tmp).await?;
             } else {
                 if head_partial {
-                    self.device.read(aligned, &mut tmp[..bs as usize]).await?;
+                    crate::drive::read_exact_uncached(self.device.as_ref(), aligned, &mut tmp[..bs as usize]).await?;
                 }
                 if tail_partial {
                     let last = span - bs as usize;
-                    self.device.read(aligned + last as u64, &mut tmp[last..]).await?;
+                    crate::drive::read_exact_uncached(self.device.as_ref(), aligned + last as u64, &mut tmp[last..]).await?;
                 }
             }
         }
         tmp[skew..skew + buf.len()].copy_from_slice(buf);
-        self.device.write(aligned, &tmp).await?;
+        crate::drive::write_exact(self.device.as_ref(), aligned, &tmp).await?;
         Ok(())
     }
 
     pub async fn flush(&self) -> Result<()> {
         self.device.flush().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod integrity_io_tests {
+    use super::*;
+    use crate::drive::{filedev::FileDevice, DeviceId, DriveResult, DriveType};
+
+    struct Device {
+        inner: FileDevice,
+        short_read: bool,
+        short_write: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockDevice for Device {
+        fn id(&self) -> &DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
+        fn device_type(&self) -> DriveType { self.inner.device_type() }
+        async fn read(&self, _offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            buf.fill(0x11);
+            Ok(buf.len())
+        }
+        async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            if self.short_read {
+                let half = buf.len() / 2;
+                self.inner.read(offset, &mut buf[..half]).await
+            } else {
+                self.inner.read(offset, buf).await
+            }
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+            if self.short_write {
+                self.inner.write(offset, &buf[..buf.len() / 2]).await
+            } else {
+                self.inner.write(offset, buf).await
+            }
+        }
+        async fn flush(&self) -> DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> { self.inner.discard(offset, len).await }
+    }
+
+    #[tokio::test]
+    async fn pallet_view_uses_current_bytes_and_refuses_partial_transfers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pallet.bin");
+        let inner = FileDevice::open_with_capacity(path.to_str().unwrap(), 8192).await.unwrap();
+        inner.write(0, &[0x22; 4096]).await.unwrap();
+        let dev = Arc::new(Device { inner, short_read: false, short_write: false });
+        let view = PartitionView::whole(dev);
+        let mut bytes = [0u8; 4096];
+        view.read_at(0, &mut bytes).await.unwrap();
+        assert_eq!(bytes, [0x22; 4096]);
+
+        let inner = FileDevice::open_with_capacity(path.to_str().unwrap(), 8192).await.unwrap();
+        let view = PartitionView::whole(Arc::new(Device { inner, short_read: true, short_write: false }));
+        assert!(view.read_at(0, &mut bytes).await.is_err());
+
+        let inner = FileDevice::open_with_capacity(path.to_str().unwrap(), 8192).await.unwrap();
+        let view = PartitionView::whole(Arc::new(Device { inner, short_read: false, short_write: true }));
+        assert!(view.write_at(0, &[0x33; 4096]).await.is_err());
     }
 }
 

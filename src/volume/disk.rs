@@ -711,7 +711,7 @@ impl VolumeManager {
             .create_volume_with(name, size, CreateOptions::default().in_role_opt(role))
             .await?;
         let handle = self.get_volume_handle(&id).ok_or(VolumeError::VolumeNotFound(id))?;
-        if let Err(e) = handle.write(at, bytes).await {
+        if let Err(e) = crate::drive::write_exact(handle.as_ref(), at, bytes).await {
             let _ = self.delete_volume(id).await;
             return Err(VolumeError::Drive(e));
         }
