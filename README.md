@@ -103,6 +103,9 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
 - **Thin volumes** allocate on write and give space back on discard (iSCSI
   UNMAP / WRITE SAME, NVMe DSM). **Copy-on-write clones** share extents by
   refcount; a **sealed** volume takes no writes and is what clones come from.
+  Sealing waits for writes and discards already in flight before it records
+  the seal. A digest read fails on a short device read rather than hashing
+  bytes the device did not return.
 - **Redundancy is per volume** — `none`, `mirror:N`, `raid5:D+1`, `raid6:D+2`,
   `ec:K+M` (Reed–Solomon, M 3–4, off unless `[redundancy] erasure_coding`, #159),
   each with the failure-domain rung its legs are kept apart at

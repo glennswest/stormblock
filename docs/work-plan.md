@@ -1,5 +1,21 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #793, #828
+
+- **#793:** Re-read the owner acceptance. The published volume table and its
+  10,000-volume scale regression are on main; no new list-source gap was found
+  in this pass. The 10 ms p99, no `STALLED`, and lockwatch proof on pvetest2
+  and forge1 remains open pending a build and a release on test machines.
+- **#828:** Sealing did not drain writes already past their first seal check,
+  and a queued write could continue after the seal because it did not recheck
+  the flag after the per-volume gate. Seal now holds that gate through durable
+  metadata publication; writes and discards recheck after acquiring it. The
+  regression queues a write behind a seal and verifies the original bytes.
+  A digest read now errors on a short read. The two suspect volumes remain
+  preserved. Compare their bytes through an independent device read on the
+  node that holds them before deciding whether their existing mismatch is
+  changed media or a digest-path error; do not clear their suspect marks.
+
 ## #307 startup scale — 2026-12-19
 
 The engine now opens configured drives and their slabs with a 64-way bound,
