@@ -2092,7 +2092,6 @@ async fn volume_content(
     if row["secret"].as_bool() == Some(true) {
         return ApiError::conflict(format!("volume {} is secret: read out over the API", vol_id.0));
     }
-    let dev: Arc<dyn BlockDevice> = h.clone();
     if !h.is_sealed() {
         return ApiError::conflict(format!(
             "volume {} is not sealed: its content could change under a reader",
@@ -2100,7 +2099,7 @@ async fn volume_content(
         ));
     }
     let name = h.name().await;
-    super::releases::serve_device(dev, &headers, name.clone(), format!("{name}.img"))
+    super::releases::serve_device(h, &headers, name.clone(), format!("{name}.img"))
 }
 
 async fn volume_digest(

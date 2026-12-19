@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828, sealed volume sources for image and pallet composition now bypass read caches and reject short reads; release and golden content streams stop if the volume's seal changes while downloading.
 - **fix:** #793, the volume list returns 503 immediately while its first published table is initializing instead of waiting up to 30 seconds for the publisher.
 - **fix:** #793, rebalance planning now reads volume policy from the published catalog, copies slab planning fields and individual volume maps under short read guards, then scans extents and chooses destinations without the manager, extent-map or registry locks. Live placement is rechecked by each move.
 - **fix:** #828, unseal keeps the volume's write gates closed until its unsealed record is durably written; the record drops the old seal digest, and a failed write restores the in-memory seal and digest. Integrity reads now pass the uncached request through the slab's underlying device, including parity reconstruction, so a lower cache cannot supply stale digest bytes. Regressions cover failed unseal persistence and a stale lower-level read cache.

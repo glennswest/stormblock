@@ -10,8 +10,10 @@
   The list also returns immediately with 503 if its first table is still
   initializing. Runtime latency acceptance remains on the issue.
 - **#828:** Unseal persistence and recursive uncached reads are on main at
-  `f5355f50`. The preserved suspect volumes still need independent reads to
-  classify their historical digest mismatch; no suspect mark is cleared.
+  `f5355f50`. The sealed-source path now uses uncached complete reads, and
+  content streams reject a changed seal. The preserved suspect volumes still
+  need independent reads to classify their historical digest mismatch; no
+  suspect mark is cleared.
 - **#751:** The golden swap needs stormupdate#91's handover mode; this item
   remains moved behind that issue. No stormd config belongs in this image.
 

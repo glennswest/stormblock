@@ -164,9 +164,15 @@ impl VolumeSource {
             let skew = (abs - aligned) as usize;
             let span = ((skew as u64 + n as u64).div_ceil(bs) * bs) as usize;
             tmp.resize(span, 0);
-            dev.read(aligned, &mut tmp[..span])
+            let read = dev.read_uncached(aligned, &mut tmp[..span])
                 .await
                 .map_err(|e| SourceError::Io(format!("{}: read at {abs}: {e}", self.describe())))?;
+            if read != span {
+                return Err(SourceError::Io(format!(
+                    "{}: short read at {abs}: wanted {span} byte(s), got {read}",
+                    self.describe(),
+                )));
+            }
             buf[done..done + n].copy_from_slice(&tmp[skew..skew + n]);
             done += n;
         }

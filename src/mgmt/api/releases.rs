@@ -22,6 +22,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use crate::drive::BlockDevice;
 
 use super::ApiError;
 use crate::mgmt::config::human_size;
@@ -690,11 +691,15 @@ async fn download(
 /// golden's content to forge, #143). `label` names it in a read error's log
 /// line; `filename` is the attachment's name.
 pub(crate) fn serve_device(
-    device: Arc<dyn crate::drive::BlockDevice>,
+    device: Arc<crate::volume::thin::ThinVolumeHandle>,
     headers: &axum::http::HeaderMap,
     label: String,
     filename: String,
 ) -> Response {
+    if !device.is_sealed() {
+        return (StatusCode::CONFLICT, "volume is no longer sealed").into_response();
+    }
+    let seal_epoch = device.seal_epoch();
     let capacity = device.capacity_bytes();
 
     // A 32 GB download that cannot resume is one dropped connection away from
@@ -727,6 +732,10 @@ pub(crate) fn serve_device(
             if offset > end {
                 return None;
             }
+            if !dev.is_sealed() || dev.seal_epoch() != seal_epoch {
+                let error = format!("{label}: seal changed during download");
+                return Some((Err(std::io::Error::other(error)), (dev, end + 1)));
+            }
             let len = CHUNK.min(end - offset + 1) as usize;
             // Read an aligned window and hand back the slice that was asked
             // for. The volume underneath may be a device opened O_DIRECT,
@@ -740,12 +749,16 @@ pub(crate) fn serve_device(
             let span = ((skip + len) as u64).div_ceil(bs) * bs;
             let mut buf = crate::drive::dma::DmaBuf::zeroed(span as usize);
             match dev.read_uncached(aligned_start, &mut buf).await {
-                Ok(n) if n >= skip + len => Some((
+                Ok(n) if n >= skip + len && dev.is_sealed() && dev.seal_epoch() == seal_epoch => Some((
                     Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(
                         &buf[skip..skip + len],
                     )),
                     (dev, offset + len as u64),
                 )),
+                Ok(_) if !dev.is_sealed() || dev.seal_epoch() != seal_epoch => {
+                    let error = format!("{label}: seal changed during download");
+                    Some((Err(std::io::Error::other(error)), (dev, end + 1)))
+                }
                 Ok(n) => {
                     let error = format!("short download read at {aligned_start}: wanted {} bytes, got {n}", skip + len);
                     tracing::error!(what = %label, offset, "{error}");

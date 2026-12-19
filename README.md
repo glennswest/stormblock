@@ -1267,7 +1267,8 @@ allocated_bytes, extent_size_bytes, provenance_from, volume_id, content}`.
   (`provenance_from: record`), else from its name,
   `golden-<component>-<commit>` (`name`); with neither it is 409.
 - Its bytes are `content` (`GET /api/v1/volumes/{id}/content` with `Range`).
-  Sealed, they cannot change between range reads.
+  Sealed, they cannot change between range reads. A download stops if the
+  volume is unsealed and resealed while it streams.
 - An unsealed or secret volume is 409.
 
 **The forge inventory**, `<data_dir>/stormdist.json`, is what a backup ISO
@@ -3199,6 +3200,8 @@ reading (or last read): `what`, `running`, `started_at`, `finished_at`,
 `volumes`, `bytes`, `reading_ms`, `yielded_ms`, `mb_per_s`. Volumes sealed
 before this, and images from engines before it, have no digest: today's
 answer.
+Sealed volume sources used by image and pallet composition bypass read caches
+and reject incomplete device reads, as the digest and content paths do.
 
 **Mappings dropped at a restore (#476, #500).** A record that names a slab
 not attached loses that extent (it reads as zeros); the restore says so once
