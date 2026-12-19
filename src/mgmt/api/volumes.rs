@@ -167,17 +167,21 @@ struct Described {
     seal: Option<crate::volume::metadata::SealDigest>,
 }
 
-async fn describe(vm: &impl crate::volume::catalog::VolumeView, id: &VolumeId) -> Described {
+async fn describe(vm: &impl crate::volume::catalog::VolumeView, id: &VolumeId, space: Option<(u64, u64, u64)>) -> Described {
     match vm.get_volume_handle(id) {
         Some(handle) => {
             let h = handle.health().await;
             let fs = vm.fs_info(id);
+            let (_, shared, physical) = match space {
+                Some(space) => space,
+                None => handle.space_usage().await,
+            };
             Described {
-                shared_bytes: handle.shared().await,
+                shared_bytes: shared,
                 redundancy: h.redundancy,
                 layout: handle.redundancy().is_none().then(|| handle.layout().as_str()),
                 health: h.state.to_string(),
-                physical_bytes: handle.physical().await,
+                physical_bytes: physical,
                 parent: vm.parent(id).map(|p| p.0),
                 sealed: handle.is_sealed(),
                 access: handle.access().to_string(),
@@ -779,12 +783,17 @@ async fn list_from(
     if q.since == Some(generation) || known.as_deref() == Some(etag.as_str()) {
         return (axum::http::StatusCode::NOT_MODIFIED, [(axum::http::header::ETAG, etag)]).into_response();
     }
-    let vols = crate::volume::catalog::list_volumes(vm).await;
+    let mut vols = Vec::new();
+    for id in vm.volume_ids() {
+        if let Some(handle) = vm.get_volume_handle(&id) {
+            vols.push((id, handle.name().await, handle.capacity_bytes(), handle));
+        }
+    }
     crate::lockwatch::step("names");
     let limit = q.limit.unwrap_or(usize::MAX);
     let mut items: Vec<VolumeResponse> = Vec::with_capacity(vols.len().min(limit));
     let mut matched = 0usize;
-    for (id, name, vsize, allocated) in &vols {
+    for (id, name, vsize, handle) in &vols {
         let usage = ctx.usage(vm, id);
         if !super::usage::matches(&usage, vm.owner(id).is_some(), q.kind.as_deref(), q.in_use, q.unowned) {
             continue;
@@ -799,7 +808,9 @@ async fn list_from(
         if items.len() >= limit {
             continue; // counted, not described (#776)
         }
-        let d = describe(vm, id).await;
+        let space = handle.space_usage().await;
+        let allocated = space.0;
+        let d = describe(vm, id, Some(space)).await;
         let kept = provenance_of(state, &id.0);
         items.push(VolumeResponse {
             placement: None,
@@ -808,8 +819,8 @@ async fn list_from(
             name: name.clone(),
             virtual_size_bytes: *vsize,
             virtual_size_human: human_size(*vsize),
-            allocated_bytes: *allocated,
-            allocated_human: human_size(*allocated),
+            allocated_bytes: allocated,
+            allocated_human: human_size(allocated),
             shared_bytes: d.shared_bytes,
             shared_human: human_size(d.shared_bytes),
             array_id: None,
@@ -4053,7 +4064,7 @@ async fn volume_response(vm: &crate::volume::VolumeManager, id: VolumeId) -> Opt
     let name = handle.name().await;
     let allocated = handle.allocated().await;
     let vsize = handle.capacity_bytes();
-    let d = describe(vm, &id).await;
+    let d = describe(vm, &id, None).await;
     Some(VolumeResponse {
         placement: None,
         usage: Default::default(),

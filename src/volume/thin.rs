@@ -1322,12 +1322,32 @@ impl ThinVolumeHandle {
     /// made and owns none, so counting mapped extents reported a fresh clone
     /// of an 11 GB golden as 11 GB of disk.
     pub async fn allocated(&self) -> u64 {
-        let gem = self.gem.read().await;
-        self.allocated_in(&gem)
+        self.space_usage().await.0
     }
 
-    /// [`Self::allocated`] with the extent map already read: a listing takes
-    /// the map's read lock once for every volume (#491), not once each.
+    /// Exclusive, shared and physical bytes from one volume-local copy.
+    /// The global map lock covers only the copy; counting extents happens
+    /// after it is released, including for the API publisher (#793).
+    pub async fn space_usage(&self) -> (u64, u64, u64) {
+        let map = {
+            let gem = self.gem.read().await;
+            if let Some(c) = gem.cold(&self.id) {
+                return (
+                    c.exclusive as u64 * self.slot_size,
+                    c.shared as u64 * self.slot_size,
+                    c.exclusive_legs as u64 * self.slot_size,
+                );
+            }
+            gem.get_volume_map(&self.id).cloned()
+        };
+        map.map(|m| (
+            m.exclusive() as u64 * self.slot_size,
+            m.shared() as u64 * self.slot_size,
+            m.exclusive_legs() as u64 * self.slot_size,
+        )).unwrap_or((0, 0, 0))
+    }
+
+    /// Exclusive bytes when a caller already has an extent-map guard.
     pub fn allocated_in(&self, gem: &GlobalExtentMap) -> u64 {
         if let Some(c) = gem.cold(&self.id) {
             return c.exclusive as u64 * self.slot_size;
@@ -1340,13 +1360,7 @@ impl ThinVolumeHandle {
     /// Bytes this volume reads through but does not own — its parent's, still
     /// shared. Real on the drive, not this volume's to free.
     pub async fn shared(&self) -> u64 {
-        let gem = self.gem.read().await;
-        if let Some(c) = gem.cold(&self.id) {
-            return c.shared as u64 * self.slot_size;
-        }
-        gem.get_volume_map(&self.id)
-            .map(|m| m.shared() as u64 * self.slot_size)
-            .unwrap_or(0)
+        self.space_usage().await.1
     }
 
     /// Every extent this volume maps, owned or shared — its addressable
@@ -1364,13 +1378,7 @@ impl ThinVolumeHandle {
     /// Bytes of physical slots this volume references, legs and parity
     /// included — what the policy actually costs.
     pub async fn physical(&self) -> u64 {
-        let gem = self.gem.read().await;
-        if let Some(c) = gem.cold(&self.id) {
-            return c.exclusive_legs as u64 * self.slot_size;
-        }
-        gem.get_volume_map(&self.id)
-            .map(|m| m.exclusive_legs() as u64 * self.slot_size)
-            .unwrap_or(0)
+        self.space_usage().await.2
     }
 
     pub async fn extent_count(&self) -> usize {
@@ -2751,8 +2759,14 @@ impl ThinVolumeHandle {
             let gem = self.gem.read().await;
             gem.get_volume_map(&self.id).cloned()
         };
-        let reg = self.registry.read().await;
-        let present = |leg: &Leg| reg.get(&leg.slab_id).is_some() && !self.is_failed(leg.slab_id);
+        let slab_ids: std::collections::HashSet<_> = map.as_ref()
+            .map(|m| m.all_legs().map(|leg| leg.slab_id).collect())
+            .unwrap_or_default();
+        let present_slabs: std::collections::HashSet<_> = {
+            let reg = self.registry.read().await;
+            slab_ids.into_iter().filter(|id| reg.get(id).is_some() && !self.is_failed(*id)).collect()
+        };
+        let present = |leg: &Leg| present_slabs.contains(&leg.slab_id);
         let mut h = VolumeHealth {
             state: HealthState::Healthy,
             redundancy: policy.spelling(),

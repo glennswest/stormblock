@@ -7,8 +7,9 @@ pvetest2. Publish a complete volume API table from a background task, then
 serve list and show from its last complete generation. Include placement,
 usage, names, allocation, health, access, secret status and lineage. Resolve
 file, content and pallet-signature handles through the published catalog.
-Digest metadata comes from the read table. Placement and health copy a volume
-map briefly and aggregate it after releasing the global map lock. Make the
+Digest metadata comes from the read table. Placement, health and space-use
+copy a volume map briefly and aggregate it after releasing the global map
+lock. Make the
 first-publish wakeup race safe and exercise plain and placement lists during
 concurrent publication of a 10,000-volume/1,000-drive synthetic table. Set
 lockwatch's hold reporting threshold to 50 ms. Push the source pass, run one

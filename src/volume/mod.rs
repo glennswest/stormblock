@@ -3218,14 +3218,12 @@ impl VolumeManager {
     }
 
     pub async fn list_volumes(&self) -> Vec<(VolumeId, String, u64, u64)> {
-        // Names without any volume's lock, and the extent map read once
-        // (#491): a listing held by the volume manager must not wait behind
-        // each volume's writes, nor once per volume behind the map's writers.
-        let gem = self.gem.read().await;
+        // Each volume copies only its own map while the global lock is held.
+        // Never keep that lock across the full listing (#793).
         let mut list = Vec::with_capacity(self.volumes.len());
         for (id, handle) in &self.volumes {
             let name = handle.name().await;
-            let allocated = handle.allocated_in(&gem);
+            let allocated = handle.allocated().await;
             list.push((*id, name, handle.capacity_bytes(), allocated));
         }
         list

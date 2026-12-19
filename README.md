@@ -2467,7 +2467,10 @@ The listing's `generation` and ETag identify that published table; a caller
 that needs a later view can repeat the request with `?since=<generation>`.
 Volume health, access, secret status, lineage and digest metadata use the
 same table. Placement and health aggregation copy one volume's map under the
-extent map lock, then count legs after releasing it. File, content and pallet
+extent map lock, then count legs after releasing it. The publisher similarly
+computes exclusive, shared and physical bytes from one copy per volume. Health
+checks the set of slab IDs under a short registry read, then scores the copied
+map without that lock. File, content and pallet
 signature reads resolve a handle from the published catalog before reading
 the volume's bytes.
 
