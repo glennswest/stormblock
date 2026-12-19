@@ -108,7 +108,8 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
   then flushes their data before it records the seal. A digest read fails on
   a short device read rather than hashing bytes the device did not return;
   fresh digest checks and sealed content downloads bypass the sealed slot read
-  cache.
+  cache. A background digest or integrity verdict is recorded only if the
+  volume still has the same seal and expected digest when the read finishes.
 - **Redundancy is per volume** — `none`, `mirror:N`, `raid5:D+1`, `raid6:D+2`,
   `ec:K+M` (Reed–Solomon, M 3–4, off unless `[redundancy] erasure_coding`, #159),
   each with the failure-domain rung its legs are kept apart at

@@ -2124,11 +2124,14 @@ async fn volume_digest(
     // kept: each asks its own length.
     if let Some(b) = q.get("bytes") {
         let cap = dev.capacity_bytes();
+        let epoch = h.seal_epoch();
         let n = match b.parse::<u64>() {
             Ok(n) if n > 0 && n <= cap => n,
             _ => return ApiError::bad_request(format!("bytes={b}: 1 to the volume's {cap}")),
         };
         return match tokio::spawn(crate::mgmt::goldens::digest_first(dev, n)).await {
+            Ok(Ok(_)) if !h.is_sealed() || h.seal_epoch() != epoch =>
+                ApiError::conflict(format!("volume {} changed seal during digest", vol_id.0)),
             Ok(Ok(sha)) => Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "bytes": n, "size_bytes": cap }))
                 .into_response(),
             Ok(Err(e)) => ApiError::internal(format!("reading volume {}: {e}", vol_id.0)),
@@ -2145,15 +2148,18 @@ async fn volume_digest(
                 .into_response();
         }
     }
+    let current = h.clone();
     let task = tokio::spawn(async move {
         let epoch = h.seal_epoch();
         let bytes = dev.capacity_bytes();
         let sha = crate::mgmt::goldens::digest(dev).await?;
-        h.cache_digest(sha.clone(), bytes, epoch);
-        Ok::<_, String>((sha, bytes))
+        let cached = h.cache_digest(sha.clone(), bytes, epoch);
+        Ok::<_, String>((sha, bytes, epoch, cached))
     });
     match task.await {
-        Ok(Ok((sha, bytes))) => {
+        Ok(Ok((_, _, epoch, cached))) if !cached || !current.is_sealed() || current.seal_epoch() != epoch =>
+            ApiError::conflict(format!("volume {} changed seal during digest", vol_id.0)),
+        Ok(Ok((sha, bytes, _, _))) => {
             Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "size_bytes": bytes, "cached": false, "seal": seal }))
                 .into_response()
         }

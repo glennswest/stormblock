@@ -1,5 +1,20 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #793, #828, #821 — seal-generation audit
+
+- **#793:** Published-list source remains on main. The clone/reset audit found
+  slot-table reads under the global extent-map and slab-registry write guards;
+  this is filed as #829. The pvetest2/forge1 10 ms p99 and no
+  `STALLED` proof remains open.
+- **#828:** Background digest and integrity verdict publication now checks
+  the same volume handle, seal epoch and expected prior digest after the
+  physical read. A digest GET rejects an unseal/reseal during its read.
+  Preserve the two suspect volumes for independent physical reads; these
+  changes do not identify which earlier path caused their mismatches.
+- **#821:** The open, redacted durable outcome GET and apiserver-down
+  regression remain in source; acceptance still needs an image boot and
+  short test on a current release.
+
 ## Batch 2026-12-19: #793, #828 — sealed mutation audit
 
 - **#793:** The published volume table and lock-held GET regressions remain in

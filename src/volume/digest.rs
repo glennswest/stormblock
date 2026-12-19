@@ -356,18 +356,27 @@ fn now() -> u64 {
 
 /// Record a volume's digest (or verdict) and persist it, owed (#364): never
 /// with the manager held across the write.
-async fn record(vm: &TrackedMutex<VolumeManager>, id: VolumeId, d: SealDigest) {
+async fn record(
+    vm: &TrackedMutex<VolumeManager>, id: VolumeId, d: SealDigest,
+    handle: &Arc<crate::volume::thin::ThinVolumeHandle>, epoch: u64,
+    expected: Option<SealDigest>,
+) -> bool {
     {
         let mut m = vm.lock().await;
-        // Still sealed: an unseal in between forgot it on purpose.
-        if !m.is_sealed(&id) {
-            return;
+        // An unseal/reseal, replacement of the volume or its source digest
+        // makes a read started under the old seal irrelevant (#828).
+        if !handle.is_sealed() || handle.seal_epoch() != epoch
+            || !m.get_volume_handle(&id).is_some_and(|h| Arc::ptr_eq(&h, handle))
+            || m.seal_digest(&id) != expected
+        {
+            return false;
         }
         m.set_seal_digest(id, Some(d));
     }
     if let Err(e) = VolumeManager::persist_detached_checked(vm).await {
         tracing::warn!(volume = %id.0, "a sealed volume's digest was not written to the records: {e}");
     }
+    true
 }
 
 /// Digest every volume sealed here that waits for one.
@@ -379,15 +388,18 @@ pub async fn digest_sealed(vm: &TrackedMutex<VolumeManager>) -> usize {
     let mut run = Run::start("digester", ids.len());
     let mut done = 0;
     for id in ids {
+        let Some(handle) = vm.lock().await.get_volume_handle(&id) else { continue };
+        let epoch = handle.seal_epoch();
         match compute(vm, id, Pace::Background).await {
             Ok(r) => {
                 run.add(&r);
                 // Taken of this copy just now: intact here. A copy of it
                 // elsewhere carries it unchecked (`SealDigest::unchecked`).
                 let d = SealDigest { verdict: Verdict::Intact, checked_at: now(), ..SealDigest::new(r.sha256) };
-                tracing::info!(volume = %id.0, digest = %d.hex(), mb = r.bytes / 1_000_000, mb_per_s = mb_per_s(r.bytes, r.reading + r.yielded), "sealed volume's digest taken (#384)");
-                record(vm, id, d).await;
-                done += 1;
+                if record(vm, id, d, &handle, epoch, None).await {
+                    tracing::info!(volume = %id.0, digest = %d.hex(), mb = r.bytes / 1_000_000, mb_per_s = mb_per_s(r.bytes, r.reading + r.yielded), "sealed volume's digest taken (#384)");
+                    done += 1;
+                }
             }
             Err(e) => tracing::warn!(volume = %id.0, "no digest for a sealed volume: {e}"),
         }
@@ -406,11 +418,12 @@ pub struct Checked {
 /// Read every sealed volume with a digest and no verdict on this copy, and
 /// record what it found (after a flow-over or a stage).
 pub async fn check_unchecked(vm: &TrackedMutex<VolumeManager>) -> Checked {
-    let todo: Vec<(VolumeId, SealDigest)> = {
+    let todo: Vec<_> = {
         let m = vm.lock().await;
         let mut v: Vec<_> =
-            m.seal_digests().into_iter().filter(|(id, d)| d.verdict == Verdict::Unchecked && m.is_sealed(id)).collect();
-        v.sort_by_key(|(id, _)| id.0);
+            m.seal_digests().into_iter().filter(|(id, d)| d.verdict == Verdict::Unchecked && m.is_sealed(id))
+                .filter_map(|(id, d)| m.get_volume_handle(&id).map(|h| (id, d, h.clone(), h.seal_epoch()))).collect();
+        v.sort_by_key(|(id, _, _, _)| id.0);
         v
     };
     let mut out = Checked::default();
@@ -418,37 +431,35 @@ pub async fn check_unchecked(vm: &TrackedMutex<VolumeManager>) -> Checked {
         return out;
     }
     let mut run = Run::start("golden check", todo.len());
-    for (id, d) in todo {
-        let handle = vm.lock().await.get_volume_handle(&id);
-        let name = match handle {
-            Some(h) => h.name().await,
-            None => continue,
-        };
+    for (id, d, handle, epoch) in todo {
+        let name = handle.name().await;
         let r = compute(vm, id, Pace::Background).await;
         if let Ok(r) = &r {
             run.add(r);
         }
         match r {
             Ok(r) if r.sha256 == d.sha256 => {
-                out.intact += 1;
-                tracing::info!(
-                    volume = %id.0, name, mb = r.bytes / 1_000_000,
-                    reading_ms = r.reading.as_millis() as u64, yielded_ms = r.yielded.as_millis() as u64,
-                    "golden intact: its content is the digest it was sealed with"
-                );
-                record(vm, id, SealDigest { verdict: Verdict::Intact, checked_at: now(), ..d }).await;
+                if record(vm, id, SealDigest { verdict: Verdict::Intact, checked_at: now(), ..d }, &handle, epoch, Some(d)).await {
+                    out.intact += 1;
+                    tracing::info!(
+                        volume = %id.0, name, mb = r.bytes / 1_000_000,
+                        reading_ms = r.reading.as_millis() as u64, yielded_ms = r.yielded.as_millis() as u64,
+                        "golden intact: its content is the digest it was sealed with"
+                    );
+                }
             }
             Ok(r) => {
-                out.mismatch += 1;
                 let got: String = r.sha256.iter().map(|b| format!("{b:02x}")).collect();
-                tracing::error!(
-                    volume = %id.0,
-                    name,
-                    sealed = %d.hex(),
-                    read = %got,
-                    "golden NOT intact: this copy does not read as what was sealed; `slab holds` says not held, so the next install lays the system half again"
-                );
-                record(vm, id, SealDigest { verdict: Verdict::Mismatch, checked_at: now(), ..d }).await;
+                if record(vm, id, SealDigest { verdict: Verdict::Mismatch, checked_at: now(), ..d }, &handle, epoch, Some(d)).await {
+                    out.mismatch += 1;
+                    tracing::error!(
+                        volume = %id.0,
+                        name,
+                        sealed = %d.hex(),
+                        read = %got,
+                        "golden NOT intact: this copy does not read as what was sealed; `slab holds` says not held, so the next install lays the system half again"
+                    );
+                }
             }
             Err(e) => {
                 out.unreadable += 1;
@@ -753,5 +764,29 @@ mod tests {
         let s = summary(&vm).await.unwrap();
         assert_eq!(s["mismatch"], 1);
         assert_eq!(s["mismatched"][0], id.0.to_string());
+    }
+
+    /// A background read started under one seal cannot publish its digest
+    /// after an operator has unsealed and sealed the same volume again (#828).
+    #[tokio::test]
+    async fn a_digest_from_an_earlier_seal_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vm, _) = manager(&dir).await;
+        let id = vm.lock().await.create_volume_any("resealed", SLOT).await.unwrap();
+        vm.lock().await.seal_volume(id, None).await.unwrap();
+        let handle = vm.lock().await.get_volume_handle(&id).unwrap();
+        let old_epoch = handle.seal_epoch();
+        vm.lock().await.unseal_volume(id).await.unwrap();
+        vm.lock().await.seal_volume(id, None).await.unwrap();
+        let digest = SealDigest::new([1; 32]);
+        assert!(!record(&vm, id, digest, &handle, old_epoch, None).await);
+        assert!(vm.lock().await.seal_digest(&id).is_none());
+        assert!(record(&vm, id, digest, &handle, handle.seal_epoch(), None).await);
+        let replacement = SealDigest::new([2; 32]);
+        assert!(!record(&vm, id, replacement, &handle, handle.seal_epoch(), None).await);
+        assert_eq!(vm.lock().await.seal_digest(&id).unwrap().sha256, digest.sha256);
+        vm.lock().await.set_seal_digest(id, Some(replacement));
+        assert!(!record(&vm, id, digest, &handle, handle.seal_epoch(), Some(digest)).await);
+        assert_eq!(vm.lock().await.seal_digest(&id).unwrap().sha256, replacement.sha256);
     }
 }
