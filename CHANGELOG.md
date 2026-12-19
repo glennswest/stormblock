@@ -18,6 +18,7 @@
 - **fix:** #793, array GETs use published placement and catalog handles; StormFS extent-map GET copies only its volume's map under the global guard, then formats the report after releasing it.
 - **fix:** #793, namespace usage GETs aggregate from the published rows and answer while the volume manager is held by a writer.
 - **fix:** #820, persist only the erase-word record instead of copying the entire working state, bound Kubernetes bearer review to 8 seconds, and make retries return the original durable word after any in-flight save finishes. GET reports the state volume's durable word rather than a locally staged file; DELETE serializes with PUT and persists after client disconnect.
+- **fix:** #820, retries, replacement reporting and DELETE now read the state-volume word under the shared write gate. A missing local staging file cannot turn an accepted retry into a fresh word or make cancellation miss a durable pending word; the integration test removes that file before retry and DELETE.
 - **chore:** #751 follows stormupdate#91 per the owner's swap routing; stormblock's boot-unit golden remains outside the stormd swap.
 
 ### 2026-12-18
