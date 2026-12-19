@@ -1360,6 +1360,13 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
     assert_eq!(g["runs_here"], true);
     assert!(g["last"].is_null(), "no boot has looked yet: {g}");
 
+    // A local staging file may disappear after the state-volume write.
+    // Retries and cancellation must still use the durable word.
+    std::fs::remove_file(&local_word).unwrap();
+    let (code, retried) = put(ADMIN, word.clone()).await;
+    assert_eq!(code, 202, "{retried}");
+    assert_eq!(retried["word"], body["word"], "retry must return the durable original");
+
     // Cancelled: written, not removed.
     assert_eq!(call(&n, M::DELETE, "/erase-word", Some(NODE), None).await, 401);
     assert_eq!(call(&n, M::DELETE, "/erase-word", Some(ADMIN), None).await, 200);

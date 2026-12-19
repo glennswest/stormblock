@@ -69,25 +69,28 @@ async fn write_pending_unlocked(state: &AppState, p: &Pending) -> Result<(), Str
     ew::keep(std::path::Path::new(dir), store, p).await
 }
 
-async fn persist_or_repeat(state: &AppState, p: Pending) -> Result<Pending, String> {
+async fn durable_pending(state: &AppState) -> Result<Option<Pending>, String> {
+    let store = state.state_store.get().ok_or("no state volume")?;
+    store.get(ew::PENDING).await.map(|bytes|
+        serde_json::from_slice(&bytes).map_err(|e| format!("reading durable erase word: {e}"))
+    ).transpose()
+}
+
+async fn persist_or_repeat(state: &AppState, p: Pending) -> Result<(Pending, Option<String>), String> {
     let _gate = write_gate().lock().await;
-    if let Some(existing) = read_json::<Pending>(state, ew::PENDING)
-        .filter(|saved| saved.pending() && saved.id == p.id && saved.volume == p.volume && saved.appliance == p.appliance)
-    {
-        let store = state.state_store.get().ok_or("no state volume")?;
-        let durable = store.get(ew::PENDING).await
-            .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok());
-        if durable.as_ref() == Some(&existing) {
-            return Ok(existing);
-        }
+    let existing = durable_pending(state).await?;
+    if let Some(saved) = existing.as_ref().filter(|saved|
+        saved.pending() && saved.id == p.id && saved.volume == p.volume && saved.appliance == p.appliance) {
+        return Ok((saved.clone(), None));
     }
+    let replaced = existing.filter(|saved| saved.pending() && saved.id != p.id).map(|saved| saved.id);
     write_pending_unlocked(state, &p).await?;
-    Ok(p)
+    Ok((p, replaced))
 }
 
 async fn cancel_pending(state: &AppState) -> Result<Option<Pending>, String> {
     let _gate = write_gate().lock().await;
-    let Some(mut p) = read_json::<Pending>(state, ew::PENDING).filter(Pending::pending) else {
+    let Some(mut p) = durable_pending(state).await?.filter(Pending::pending) else {
         return Ok(None);
     };
     p.state = "cancelled".into();
@@ -108,11 +111,7 @@ async fn appliance(state: &AppState) -> bool {
 async fn status(State(state): State<Arc<AppState>>) -> Response {
     // The local file is staged before the state-volume write. Only the
     // latter is what the next boot will read and what GET may call pending.
-    let word: Option<Pending> = match state.state_store.get() {
-        Some(store) => store.get(ew::PENDING).await
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
-        None => None,
-    };
+    let word: Option<Pending> = durable_pending(&state).await.ok().flatten();
     let record: Record = read_json(&state, ew::RECORD).unwrap_or_default();
     let last: Option<Last> = read_json(&state, ew::LAST);
     Json(json!({
@@ -157,7 +156,6 @@ async fn ask(
     if appliance(&state).await && w.appliance.as_deref() != Some(ew::APPLIANCE_ALLOWED) {
         return answer(StatusCode::CONFLICT, "appliance", ew::appliance_refusal());
     }
-    let replaced = read_json::<Pending>(&state, ew::PENDING).filter(|p| p.pending() && p.id != id).map(|p| p.id);
     let p = Pending {
         volume: w.volume,
         id: id.clone(),
@@ -170,8 +168,8 @@ async fn ask(
     let saving = state.clone();
     let saved = tokio::spawn(async move { persist_or_repeat(&saving, p).await }).await;
     tracing::info!(id = %id, elapsed_ms = started.elapsed().as_millis(), "erase word durable write finished (#820)");
-    let p = match saved.unwrap_or_else(|e| Err(format!("erase word save task: {e}"))) {
-        Ok(p) => p,
+    let (p, replaced) = match saved.unwrap_or_else(|e| Err(format!("erase word save task: {e}"))) {
+        Ok(result) => result,
         Err(e) => return answer(StatusCode::INTERNAL_SERVER_ERROR, "word", e),
     };
     tracing::warn!("erase word {id} ({}) asked by {}: runs at the next boot (#791)", p.volume, p.asked_by);
