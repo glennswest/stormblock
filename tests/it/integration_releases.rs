@@ -144,6 +144,13 @@ async fn a_release_whose_volume_went_reports_archived_and_410() {
         .await
         .unwrap();
     assert_eq!(body["items"][0]["state"], "available");
+    let manager = state.volume_manager.lock().await;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        c.get(format!("{base}/api/v1/releases")).send(),
+    ).await.expect("release list waited for the volume manager").unwrap();
+    assert_eq!(resp.status(), 200);
+    drop(manager);
     let resp = c
         .get(format!("{base}/api/v1/releases/10.26/image.img"))
         .header("Range", "bytes=0-511")
@@ -158,6 +165,18 @@ async fn a_release_whose_volume_went_reports_archived_and_410() {
         let mut vm = state.volume_manager.lock().await;
         vm.delete_volume(VolumeId(id.parse().unwrap())).await.unwrap();
     }
+    // This test bypasses the HTTP writer middleware; wait for the periodic
+    // publisher to observe the deletion before checking the archived view.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let list: serde_json::Value = c.get(format!("{base}/api/v1/volumes"))
+                .send().await.unwrap().json().await.unwrap();
+            if list["items"].as_array().is_some_and(|rows| rows.iter().all(|row| row["id"] != id)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("volume deletion was not published");
 
     let body: serde_json::Value = c
         .get(format!("{base}/api/v1/releases"))

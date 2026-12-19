@@ -163,17 +163,20 @@ pub(super) async fn body(state: &AppState, s: &Synonym, changed: Option<bool>) -
         }
     }
     if let Some(id) = s.target.volume_id() {
-        let vm = state.volume_manager.lock().await;
-        match vm.get_volume_handle(&id) {
-            Some(h) => {
+        let key = id.0.to_string();
+        let row = super::volumes::published_rows_in(state).await.and_then(|table| {
+            table.rows.iter().find(|row| row["id"].as_str() == Some(key.as_str())).cloned()
+        });
+        match row {
+            Some(row) => {
                 v["volume"] = json!({
                     "id": id.0,
-                    "name": h.name().await,
-                    "size_bytes": h.capacity_bytes(),
-                    "sealed": h.is_sealed(),
-                    "access": h.access().to_string(),
-                    "writable": h.writable(),
-                    "role": h.placement_role().to_string(),
+                    "name": row["name"],
+                    "size_bytes": row["virtual_size_bytes"],
+                    "sealed": row["sealed"],
+                    "access": row["access"],
+                    "writable": row["writable"],
+                    "role": row["role"],
                 });
             }
             // A name whose volume is gone. Said plainly rather than by

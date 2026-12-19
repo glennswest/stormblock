@@ -536,6 +536,13 @@ async fn kept_volumes_show_up_as_orphans_and_are_reclaimable() {
         .await
         .unwrap();
     assert_eq!(clean["count"], 0);
+    let manager = state.volume_manager.lock().await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        client.get(format!("{url}/api/v1/fstemplates/orphans")).send(),
+    ).await.expect("orphan listing waited for the volume manager").unwrap();
+    assert_eq!(response.status(), 200);
+    drop(manager);
 
     // The old behaviour, asked for explicitly: forget the template, keep its
     // volume. Nothing afterwards can name that volume from the store.

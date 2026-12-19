@@ -144,14 +144,22 @@ impl Item {
 }
 
 /// What a release does to each volume on this node, in name order.
-pub async fn plan(m: &VolumeManager) -> Vec<Item> {
+pub async fn plan(vm: &crate::fs::template::VmLock) -> Vec<Item> {
+    let volumes: Vec<_> = {
+        let m = vm.lock().await;
+        m.volume_ids().into_iter().filter_map(|id| {
+            let handle = m.get_volume_handle(&id)?;
+            let origin = m.origin(&id);
+            let sealed = m.is_sealed(&id);
+            let relay_parent = m.parent(&id).filter(|p| {
+                m.get_volume_handle(p).is_some() && m.is_sealed(p) && m.origin(p) == Origin::Release
+            });
+            Some((id, handle, origin, sealed, relay_parent))
+        }).collect()
+    };
     let mut items = Vec::new();
-    for id in m.volume_ids() {
-        let Some(h) = m.get_volume_handle(&id) else { continue };
+    for (id, h, origin, sealed, relay_parent) in volumes {
         let name = h.name().await;
-        let origin = m.origin(&id);
-        let sealed = m.is_sealed(&id);
-        let kept_golden = |v: &VolumeId| m.is_sealed(v) && m.origin(v) == Origin::Release;
         let action = if name == SYSTEM_DATA {
             Action::Keep { why: "the machine record" }
         } else if name == STATE_NEW {
@@ -159,7 +167,7 @@ pub async fn plan(m: &VolumeManager) -> Vec<Item> {
         } else if sealed && origin == Origin::Release {
             Action::Keep { why: "a release golden" }
         } else if !sealed && origin == Origin::Release {
-            match m.parent(&id).filter(|p| m.get_volume_handle(p).is_some() && kept_golden(p)) {
+            match relay_parent {
                 Some(p) => Action::Relay { from: p.0.to_string() },
                 None => Action::Erase { why: "the release's, with no golden here to lay it from" },
             }
@@ -278,7 +286,7 @@ pub async fn finish_interrupted(m: &mut VolumeManager) -> bool {
 /// one runs the ticket again from the plan it carries.
 pub async fn run(vm: &Arc<crate::fs::template::VmLock>, store: &crate::state::StateStore, mut t: Ticket) -> anyhow::Result<Report> {
     println!("RELEASE: ticket {} ({} erase, asked by {}): erasing what this node holds for its cluster", t.id, t.erase, t.asked_by);
-    let items = plan(&*vm.lock().await).await;
+    let items = plan(vm).await;
     // The declaration and the plan of what is laid again, kept in the ticket
     // before anything is deleted (#716, finding e535779343ee): a cut after a
     // delete still knows what to lay and what to write into it, though the

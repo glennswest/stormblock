@@ -2293,11 +2293,21 @@ pub async fn orphans(
     store: &StoreLock,
     in_use: &std::collections::HashSet<Uuid>,
 ) -> Vec<OrphanVolume> {
+    let volumes = crate::volume::catalog::current_inventory(vm).await;
+    orphans_from_inventory(volumes, store, in_use).await
+}
+
+/// The same orphan rule for a read-only listing whose inventory was already
+/// published; reclamation still passes a current writer-side inventory.
+pub async fn orphans_from_inventory(
+    volumes: Vec<(VolumeId, String, u64, u64)>,
+    store: &StoreLock,
+    in_use: &std::collections::HashSet<Uuid>,
+) -> Vec<OrphanVolume> {
     let claimed: std::collections::HashSet<Uuid> = {
         let s = store.lock().await;
         s.templates.iter().flat_map(|t| t.volumes()).map(|v| v.0).collect()
     };
-    let volumes = crate::volume::catalog::current_inventory(vm).await;
     volumes
         .into_iter()
         .filter(|(id, name, _, _)| {

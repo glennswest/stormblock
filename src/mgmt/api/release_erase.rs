@@ -91,7 +91,7 @@ async fn ask(
 ) -> Response {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let erase = req.erase.unwrap_or(EraseLevel::Once).max(EraseLevel::Once);
-    let items = rel::plan(&*state.volume_manager.lock().await).await;
+    let items = rel::plan(&state.volume_manager).await;
 
     // A volume it would erase that a remote host has attached (#292).
     let ctx = crate::mgmt::api::usage::Context::gather(&state).await;

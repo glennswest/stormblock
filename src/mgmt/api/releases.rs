@@ -195,18 +195,19 @@ struct ReleaseSummary {
 /// with manifests, digests and download links for bytes that had been
 /// reclaimed. Nothing said which of those a consumer could actually fetch.
 async fn size_of(state: &AppState, r: &Release) -> Option<u64> {
-    let vm = state.volume_manager.lock().await;
-    vm.get_volume(&VolumeId(r.volume_id)).map(|d| d.capacity_bytes())
+    let table = super::volumes::published_rows_in(state).await?;
+    let id = r.volume_id.to_string();
+    table.rows.iter().find(|row| row["id"].as_str() == Some(id.as_str()))
+        .and_then(|row| row["virtual_size_bytes"].as_u64())
 }
 
 /// What a release is: something that can be downloaded, or a record of one
 /// that could.
 ///
-/// Derived, never stored. A stored flag would be a second copy of a fact the
-/// volume manager already holds, and it would be wrong exactly when it
-/// mattered — after the volume went, which is the event nothing was watching
-/// for in the first place. It also reads correctly on a node whose slab is not
-/// attached yet: the release is archived until the bytes are back.
+/// Derived from the last complete published volume table. A stored flag
+/// would be a second copy of a fact the engine already holds, and it would
+/// be wrong after the volume went. On a node whose slab is not attached yet,
+/// the release is archived until the bytes are back.
 pub const STATE_AVAILABLE: &str = "available";
 pub const STATE_ARCHIVED: &str = "archived";
 

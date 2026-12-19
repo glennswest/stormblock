@@ -83,6 +83,18 @@ async fn a_synonym_resolves_re_points_and_says_whether_it_changed() {
     assert_eq!(body["target"]["id"], v1.to_string());
     assert_eq!(body["volume"]["name"], "golden-1");
 
+    // Enriching a synonym with its target's name and state must read the
+    // published volume row, even while a writer owns the manager (#793).
+    let manager = state.volume_manager.lock().await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        client.get(format!("{base}/api/v1/synonyms/images/fedora")).send(),
+    ).await.expect("synonym GET waited for the volume manager").unwrap();
+    assert_eq!(response.status(), 200);
+    let row: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(row["volume"]["name"], "golden-1");
+    drop(manager);
+
     // Resolving at the version we hold: unchanged, and the ETag agrees.
     let resp = client
         .get(format!("{base}/api/v1/synonyms/images/fedora?since=1"))

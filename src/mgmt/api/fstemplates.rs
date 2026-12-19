@@ -663,7 +663,16 @@ async fn list_orphans(State(state): State<Arc<AppState>>) -> Response {
         .increment(1);
     // Never offer to reclaim something this node is serving (#48).
     let in_use = protected_from_reap(&state).await;
-    let found = template::orphans(&state.volume_manager, &state.fstemplates, &in_use).await;
+    let Some(table) = super::volumes::published_rows(&state).await else {
+        return ApiError::internal("volume read table has not been published");
+    };
+    let volumes = table.rows.iter().filter_map(|row| Some((
+        VolumeId(row["id"].as_str()?.parse().ok()?),
+        row["name"].as_str()?.to_string(),
+        row["virtual_size_bytes"].as_u64()?,
+        row["allocated_bytes"].as_u64()?,
+    ))).collect();
+    let found = template::orphans_from_inventory(volumes, &state.fstemplates, &in_use).await;
     let bytes: u64 = found.iter().map(|o| o.allocated_bytes).sum();
     Json(json!({ "orphans": found, "count": found.len(), "allocated_bytes": bytes }))
         .into_response()
