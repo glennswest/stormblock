@@ -33,6 +33,8 @@ publishes their table entries before returning the mappings. Deallocation and
 trim prepare slot entries before changing counts and finish table writes and
 discards after releasing global map and registry guards. A slow device can
 delay that request without holding those guards against other volumes.
+The `bytes_freed` response counts slots whose deferred release finished;
+an incomplete device write is reported in `failures`.
 
 ### Allocate
 

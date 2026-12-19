@@ -743,12 +743,12 @@ pub async fn free(
                 let Some(result) = prepared else { continue };
                 match result {
                     Ok((outcome, finisher)) => {
-                        out.bytes_freed += outcome.freed as u64 * slot_size;
                         for (slot, why) in outcome.rejected {
                             out.failures.push(format!("slab {} slot {slot}: {why}", slab_id.0));
                         }
-                        if let Err(e) = finisher.finish().await {
-                            out.failures.push(format!("slab {}: {e}", slab_id.0));
+                        match finisher.finish().await {
+                            Ok(()) => out.bytes_freed += outcome.freed as u64 * slot_size,
+                            Err(e) => out.failures.push(format!("slab {}: {e}", slab_id.0)),
                         }
                     }
                     Err(e) => out.failures.push(format!("slab {}: {e}", slab_id.0)),
