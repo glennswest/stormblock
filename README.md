@@ -102,7 +102,10 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
   — a tier, and a failure domain (`site/…/rack/node/hba/shelf/set/bay/drive`).
 - **Thin volumes** allocate on write and give space back on discard (iSCSI
   UNMAP / WRITE SAME, NVMe DSM). **Copy-on-write clones** share extents by
-  refcount; a **sealed** volume takes no writes and is what clones come from.
+  refcount. Clone creation and reset prepare slot entries outside the global
+  map and slab-registry write guards; a changed table generation is reread
+  before retry, and reset finishes table writes and discards after those
+  guards are released. A **sealed** volume takes no writes and is what clones come from.
   Sealed volumes also refuse size changes and clone resets. Sealing waits for
   writes, mirrored copies and discards already in flight,
   then flushes their data before it records the seal. A digest read fails on

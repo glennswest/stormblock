@@ -1,5 +1,20 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #829, #793 — clone and reset lock boundary
+
+- **#829:** Single and group snapshot creation prepare per-slab entries before
+  global write guards, retry a changed slot-table epoch without I/O under
+  those guards, and update shares in memory. Reset gates both source and
+  clone writes, prepares source and private entries, applies map and share
+  changes from memory, then finishes released-slot I/O after dropping global
+  guards. A refcount test checks the prepared path does no device I/O; a
+  manager test checks group clone/reset contents.
+- **#793:** Published list and lock-held GET source remains on main. The
+  clone/reset source gap is addressed by #829. Acceptance still requires the
+  shared build, an image boot, a short test run, and pvetest2/forge1 workload
+  measurements: list p99 under 10 ms, no stormpump `STALLED`, and lockwatch
+  reporting holds over 50 ms.
+
 ## Batch 2026-12-19: #793, #828, #821 — seal-generation audit
 
 - **#793:** Published-list source remains on main. The clone/reset audit found

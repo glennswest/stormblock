@@ -2675,9 +2675,8 @@ impl VolumeManager {
 
     /// Snapshot several volumes at a single consistency point.
     ///
-    /// Holds the GEM and slab-registry locks across every member clone, so
-    /// no write can allocate or COW between the first and last snapshot —
-    /// this is the single fence VolumeGroupSnapshot semantics require.
+    /// Holds every source's write gate across the group fence; slot-table
+    /// reads and retries occur without either global write guard.
     pub async fn create_snapshots_atomic(
         &mut self,
         sources: &[(VolumeId, String)],
@@ -2709,15 +2708,22 @@ impl VolumeManager {
         }
 
         let mut snaps = Vec::with_capacity(sources.len());
-        {
-            let mut gem = self.gem.write().await;
-            let mut reg = self.registry.write().await;
-            for (source_id, name, virtual_size, slot_size) in &params {
-                let snap = snapshot::create_snapshot(
-                    *source_id, name, *virtual_size, *slot_size,
-                    &mut gem, &mut reg,
-                ).await?;
-                snaps.push(snap);
+        for (source_id, name, virtual_size, slot_size) in &params {
+            let mut pre = self.preread_volume(*source_id).await?;
+            loop {
+                let attempt = {
+                    let mut gem = self.gem.write().await;
+                    let mut reg = self.registry.write().await;
+                    snapshot::create_snapshot_prepared(
+                        *source_id, name, *virtual_size, *slot_size,
+                        &mut gem, &mut reg, &pre,
+                    )?
+                };
+                if let Some(snap) = attempt {
+                    snaps.push(snap);
+                    break;
+                }
+                pre = self.preread_volume(*source_id).await?;
             }
         }
         drop(_writes);
@@ -2930,21 +2936,41 @@ impl VolumeManager {
     ) -> Result<snapshot::ResetStats, VolumeError> {
         let clone = self.volumes.get(&clone_id)
             .ok_or(VolumeError::VolumeNotFound(clone_id))?.clone();
-        if !self.volumes.contains_key(&source_id) {
-            return Err(VolumeError::VolumeNotFound(source_id));
-        }
+        let source = self.volumes.get(&source_id)
+            .ok_or(VolumeError::VolumeNotFound(source_id))?.clone();
 
         // Reset changes the clone's logical bytes. Drain writes and live
         // mirror copies before changing its map, and serialize with sealing.
+        let _source_writes = if source_id != clone_id { Some(source.hold_writes().await) } else { None };
         let _writes = clone.hold_seal_writes().await;
         if clone.is_sealed() {
             return Err(VolumeError::Sealed(clone_id));
         }
-        let stats = {
-            let mut gem = self.gem.write().await;
-            let mut reg = self.registry.write().await;
-            snapshot::reset_to_source(clone_id, source_id, &mut gem, &mut reg).await?
+        let mut clone_pre = self.preread_volume(clone_id).await?;
+        let mut source_pre = self.preread_volume(source_id).await?;
+        let (finish, stats) = loop {
+            let mut pre = clone_pre.clone();
+            for (id, entries) in &source_pre {
+                pre.entry(*id).and_modify(|existing| {
+                    if existing.epoch == entries.epoch {
+                        existing.entries.extend(entries.entries.clone());
+                    } else {
+                        *existing = entries.clone();
+                    }
+                }).or_insert_with(|| entries.clone());
+            }
+            let attempt = {
+                let mut gem = self.gem.write().await;
+                let mut reg = self.registry.write().await;
+                snapshot::reset_to_source_with(clone_id, source_id, &mut gem, &mut reg, Some(&pre)).await?
+            };
+            if let Some(result) = attempt { break result; }
+            clone_pre = self.preread_volume(clone_id).await?;
+            source_pre = self.preread_volume(source_id).await?;
         };
+        for fin in finish {
+            fin.finish().await.map_err(VolumeError::Drive)?;
+        }
         self.persist().await;
         Ok(stats)
     }
@@ -3044,19 +3070,23 @@ impl VolumeManager {
 
         // Its entries: read before the manager was taken (#475), else now
         // (with the manager held, but neither map lock, #438).
-        let pre = match pre {
+        let mut pre = match pre {
             Some(p) => p,
             None => self.preread_volume(source_id).await?,
         };
         // In-place writes held off while the slots are shared (#367).
         let _writes = source_handle.hold_writes().await;
-        let snap = {
-            let mut gem = self.gem.write().await;
-            let mut reg = self.registry.write().await;
-            snapshot::create_snapshot_with(
-                source_id, name, virtual_size, slot_size,
-                &mut gem, &mut reg, &pre,
-            ).await?
+        let snap = loop {
+            let attempt = {
+                let mut gem = self.gem.write().await;
+                let mut reg = self.registry.write().await;
+                snapshot::create_snapshot_prepared(
+                    source_id, name, virtual_size, slot_size,
+                    &mut gem, &mut reg, &pre,
+                )?
+            };
+            if let Some(snap) = attempt { break snap; }
+            pre = self.preread_volume(source_id).await?;
         };
         let snap_id = snap.id();
         let snap_handle = Arc::new(self.inherit_handle_on(snap, &source_id, tier));
@@ -7127,6 +7157,29 @@ mod redundancy_tests {
         let mut back = vec![0u8; 4096];
         mgr.get_volume(&clone).unwrap().read(0, &mut back).await.unwrap();
         assert!(back.iter().all(|&b| b == 3));
+    }
+
+    /// Group snapshots and resets use the prepared refcount path (#829).
+    #[tokio::test]
+    async fn group_clone_and_reset_share_without_global_guard_io() {
+        let d = dir();
+        let mut mgr = VolumeManager::with_data_dir(4096, d.join("meta")).unwrap();
+        let (slab, _) = file_slab(&d, "a", 4096).await;
+        mgr.add_slab(slab).await;
+        let a = mgr.create_volume_any("a", 1 << 20).await.unwrap();
+        let b = mgr.create_volume_any("b", 1 << 20).await.unwrap();
+        mgr.get_volume(&a).unwrap().write(0, &[7; 4096]).await.unwrap();
+        mgr.get_volume(&b).unwrap().write(0, &[8; 4096]).await.unwrap();
+        let group = mgr.create_snapshots_atomic(&[(a, "a-copy".into()), (b, "b-copy".into())]).await.unwrap();
+        let copy = group[0];
+        mgr.get_volume(&copy).unwrap().write(0, &[9; 4096]).await.unwrap();
+        let stats = mgr.reset_volume(copy, a).await.unwrap();
+        assert_eq!(stats.restored, 1);
+        let mut data = [0; 4096];
+        mgr.get_volume(&copy).unwrap().read(0, &mut data).await.unwrap();
+        assert_eq!(data[0], 7);
+        mgr.get_volume(&group[1]).unwrap().read(0, &mut data).await.unwrap();
+        assert_eq!(data[0], 8);
     }
 
     /// #76: a sealed volume takes no writes, a clone records its parent and

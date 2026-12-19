@@ -1778,6 +1778,43 @@ impl Slab {
         pre.is_some_and(|p| p.epoch == self.table.epoch())
     }
 
+    /// Resolve a whole refcount batch from memory. A stale or incomplete
+    /// preread asks the caller to reread after dropping its global guards.
+    pub fn prepared_slots(
+        &self,
+        indices: &[u64],
+        pre: Option<&super::slottable::Preread>,
+    ) -> DriveResult<Option<HashMap<u64, Slot>>> {
+        let epoch = self.table.epoch();
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = HashMap::with_capacity(indices.len());
+        for &idx in indices {
+            self.in_range(idx)?;
+            let slot = pending.entries.get(&idx).or_else(|| {
+                pre.filter(|p| p.epoch == epoch).and_then(|p| p.entries.get(&idx))
+            });
+            let Some(slot) = slot else { return Ok(None) };
+            slots.insert(idx, slot.clone());
+        }
+        if self.table.epoch() != epoch { return Ok(None); }
+        Ok(Some(slots))
+    }
+
+    /// Raise counts from a complete memory snapshot, with no device access.
+    pub fn inc_ref_batch_prepared(&mut self, indices: &[u64], slots: &HashMap<u64, Slot>) -> DriveResult<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for &idx in indices {
+            let slot = slots.get(&idx).ok_or_else(|| DriveError::Other(anyhow::anyhow!("missing prepared slot {idx}")))?;
+            if !slot.state.is_owned() { return Err(DriveError::Other(anyhow::anyhow!("cannot inc_ref on free slot {idx}"))); }
+        }
+        for &idx in indices {
+            let slot = pending.entries.entry(idx).or_insert_with(|| slots[&idx].clone());
+            slot.ref_count += 1;
+            pending.ready.insert(idx);
+        }
+        Ok(())
+    }
+
     /// Change an entry in memory; written by the next write of it.
     fn set_slot(&self, slot_idx: u64, slot: Slot) {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).entries.insert(slot_idx, slot);
@@ -2236,6 +2273,22 @@ impl Slab {
         if !self.preread_valid(pre) {
             self.table.prefetch(slot_indices.iter().copied()).await;
         }
+        let mut slots = HashMap::new();
+        for &idx in slot_indices {
+            if idx < self.commit.committed() && !slots.contains_key(&idx) {
+                slots.insert(idx, self.slot_with(idx, pre).await?);
+            }
+        }
+        self.dec_ref_batch_deferred_prepared(slot_indices, &slots)
+    }
+
+    /// Apply a release from entries prepared before global guards were taken.
+    /// The returned finisher performs all table writes and discards afterward.
+    pub fn dec_ref_batch_deferred_prepared(
+        &mut self,
+        slot_indices: &[u64],
+        slots: &HashMap<u64, Slot>,
+    ) -> DriveResult<(DecRefOutcome, FreeFinisher)> {
         let mut out = DecRefOutcome::default();
         let mut fin = FreeFinisher {
             pending: self.pending.clone(),
@@ -2255,7 +2308,10 @@ impl Slab {
                 out.rejected.push((slot_idx, DecRefReject::OutOfRange));
                 continue;
             }
-            let mut slot = self.slot_with(slot_idx, pre).await?;
+            let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner())
+                .entries.get(&slot_idx).cloned()
+                .or_else(|| slots.get(&slot_idx).cloned())
+                .ok_or_else(|| DriveError::Other(anyhow::anyhow!("missing prepared slot {slot_idx}")))?;
             if !slot.state.is_owned() || slot.ref_count == 0 {
                 out.rejected.push((slot_idx, DecRefReject::AlreadyFree));
                 continue;
@@ -3849,6 +3905,38 @@ mod tests {
         // Per-slot would have been 256 writes and 256 reads.
         assert!(w < slots.len() / 10);
 
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn prepared_refcounts_never_read_or_write_under_the_caller_guard() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (dev, path) = create_slab_device(64 * 1024 * 1024).await;
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn BlockDevice> = Arc::new(WriteCounter {
+            inner: dev,
+            writes: writes.clone(),
+            reads: reads.clone(),
+        });
+        let mut slab = Slab::format(counting, 64 * 1024, StorageTier::Hot).await.unwrap();
+        let slot = slab.allocate(VolumeId::new(), 0).await.unwrap();
+        slab.sync().await.unwrap();
+        let pre = slab.table().read_many(&[slot]).await.unwrap();
+        let mut stale = pre.clone();
+        stale.epoch = u64::MAX;
+        assert!(slab.prepared_slots(&[slot], Some(&stale)).unwrap().is_none());
+        let prepared = slab.prepared_slots(&[slot], Some(&pre)).unwrap().unwrap();
+        reads.store(0, Relaxed);
+        writes.store(0, Relaxed);
+        slab.inc_ref_batch_prepared(&[slot], &prepared).unwrap();
+        let (_, retained) = slab.dec_ref_batch_deferred_prepared(&[slot], &prepared).unwrap();
+        assert!(retained.is_empty());
+        let (_, finish) = slab.dec_ref_batch_deferred_prepared(&[slot], &prepared).unwrap();
+        assert_eq!(reads.load(Relaxed), 0);
+        assert_eq!(writes.load(Relaxed), 0);
+        finish.finish().await.unwrap();
+        assert!(writes.load(Relaxed) > 0);
         cleanup(&path);
     }
 

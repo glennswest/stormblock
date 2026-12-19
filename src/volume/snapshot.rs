@@ -79,6 +79,55 @@ pub async fn create_snapshot_with(
     Ok(snap)
 }
 
+/// Clone using only entries prepared before either global write guard. `None`
+/// means a table epoch moved; the caller drops both guards and rereads.
+pub fn create_snapshot_prepared(
+    source_id: VolumeId,
+    name: &str,
+    virtual_size: u64,
+    slot_size: u64,
+    gem: &mut GlobalExtentMap,
+    registry: &mut SlabRegistry,
+    pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
+) -> Result<Option<ThinVolume>, VolumeError> {
+    let mut by_slab: HashMap<SlabId, Vec<u64>> = HashMap::new();
+    if let Some(map) = gem.get_volume_map(&source_id) {
+        for leg in map.all_legs() {
+            by_slab.entry(leg.slab_id).or_default().push(leg.slot_idx);
+        }
+    }
+    let mut prepared = HashMap::new();
+    for (id, indices) in &by_slab {
+        if let Some(slab) = registry.get(id) {
+            let Some(slots) = slab.prepared_slots(indices, pre.get(id)).map_err(VolumeError::Drive)? else {
+                return Ok(None);
+            };
+            prepared.insert(*id, slots);
+        }
+    }
+    let snap_id = VolumeId::new();
+    for (id, indices) in by_slab {
+        if let Some(slab) = registry.get_mut(&id) {
+            slab.inc_ref_batch_prepared(&indices, &prepared[&id]).map_err(VolumeError::Drive)?;
+        }
+    }
+    gem.clone_volume_map(source_id, snap_id);
+    Ok(Some(ThinVolume {
+        id: snap_id,
+        name: name.to_string(),
+        virtual_size,
+        slot_size,
+        purpose: crate::volume::thin::VolumePurpose::Partition,
+        device_id: crate::drive::DeviceId {
+            wwn: String::new(),
+            uuid: snap_id.0,
+            serial: format!("snap-{}", &snap_id.0.simple().to_string()[..8]),
+            model: "ThinVolume".to_string(),
+            path: format!("volume:{snap_id}"),
+        },
+    }))
+}
+
 /// Delete a snapshot, freeing slab slots that are no longer shared.
 ///
 /// Removes the volume from the GEM and decrements ref_count on all slab
@@ -194,6 +243,50 @@ pub async fn reset_to_source(
     gem: &mut GlobalExtentMap,
     registry: &mut SlabRegistry,
 ) -> Result<ResetStats, VolumeError> {
+    let (_, result) = reset_to_source_with(clone_id, source_id, gem, registry, None).await?
+        .expect("unprepared reset always applies");
+    Ok(result)
+}
+
+/// Reset from preread entries. `None` result asks the caller to refresh a
+/// stale table epoch after releasing the extent-map and registry guards.
+pub async fn reset_to_source_with(
+    clone_id: VolumeId,
+    source_id: VolumeId,
+    gem: &mut GlobalExtentMap,
+    registry: &mut SlabRegistry,
+    pre: Option<&HashMap<SlabId, crate::drive::slottable::Preread>>,
+) -> Result<Option<(Vec<crate::drive::slab::FreeFinisher>, ResetStats)>, VolumeError> {
+    let mut prepared = HashMap::new();
+    if let Some(pre) = pre {
+        let mut indices: HashMap<SlabId, Vec<u64>> = HashMap::new();
+        for idx in snapshot_diff(gem, clone_id, source_id) {
+            for id in [clone_id, source_id] {
+                if let Some(loc) = gem.lookup(id, idx) {
+                    for leg in loc.legs() {
+                        indices.entry(leg.slab_id).or_default().push(leg.slot_idx);
+                    }
+                }
+            }
+        }
+        for id in [clone_id, source_id] {
+            if let Some(map) = gem.get_volume_map(&id) {
+                for group in map.parity.values() {
+                    for leg in &group.legs {
+                        indices.entry(leg.slab_id).or_default().push(leg.slot_idx);
+                    }
+                }
+            }
+        }
+        for (id, slots) in indices {
+            if let Some(slab) = registry.get(&id) {
+                let Some(entries) = slab.prepared_slots(&slots, pre.get(&id)).map_err(VolumeError::Drive)? else {
+                    return Ok(None);
+                };
+                prepared.insert(id, entries);
+            }
+        }
+    }
     let total_before = gem
         .get_volume_map(&clone_id)
         .map(|m| m.extents.len())
@@ -273,12 +366,23 @@ pub async fn reset_to_source(
     // halfway that leaks a reference, rather than freeing data still in use.
     for (slab_id, slots) in to_share {
         if let Some(slab) = registry.get_mut(&slab_id) {
-            slab.inc_ref_batch(&slots).await.map_err(VolumeError::Drive)?;
+            if pre.is_some() {
+                slab.inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
+            } else {
+                slab.inc_ref_batch(&slots).await.map_err(VolumeError::Drive)?;
+            }
         }
     }
+    let mut finish = Vec::new();
     for (slab_id, slots) in to_free {
         if let Some(slab) = registry.get_mut(&slab_id) {
-            let outcome = slab.dec_ref_batch(&slots).await.map_err(VolumeError::Drive)?;
+            let outcome = if pre.is_some() {
+                let (outcome, fin) = slab.dec_ref_batch_deferred_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
+                if !fin.is_empty() { finish.push(fin); }
+                outcome
+            } else {
+                slab.dec_ref_batch(&slots).await.map_err(VolumeError::Drive)?
+            };
             if !outcome.rejected.is_empty() {
                 tracing::warn!(
                     clone = %clone_id,
@@ -290,11 +394,11 @@ pub async fn reset_to_source(
         }
     }
 
-    Ok(ResetStats {
+    Ok(Some((finish, ResetStats {
         freed,
         restored,
         shared: total_before.saturating_sub(freed),
-    })
+    })))
 }
 
 /// Compute the diff between two volumes — returns virtual extent indices
