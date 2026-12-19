@@ -190,14 +190,14 @@ pub async fn sweep(
             })
             .collect()
     };
-    let volumes: Vec<(Uuid, String, u64, u64)> = {
-        let vm = ctx.state.volume_manager.lock().await;
-        vm.list_volumes()
-            .await
-            .into_iter()
-            .map(|(id, name, virtual_bytes, allocated)| (id.0, name, virtual_bytes, allocated))
-            .collect()
-    };
+    let volumes: Vec<(Uuid, String, u64, u64)> = crate::mgmt::api::volumes::published_rows(&ctx.state).await
+        .map(|table| table.rows.iter().filter_map(|row| Some((
+            row["id"].as_str()?.parse().ok()?,
+            row["name"].as_str()?.to_string(),
+            row["virtual_size_bytes"].as_u64()?,
+            row["allocated_bytes"].as_u64()?,
+        ))).collect())
+        .unwrap_or_default();
 
     let found = scan(&volumes, &referenced, &exported);
     let mut report = SweepReport { applied: false, ..Default::default() };
@@ -257,8 +257,7 @@ pub async fn sweep(
 /// Every volume id the manager currently knows. Take this *before* a clone, so
 /// [`sweep_failed_clone`] can tell what the clone made.
 pub async fn volume_ids(ctx: &Arc<ServeContext>) -> HashSet<Uuid> {
-    let vm = ctx.state.volume_manager.lock().await;
-    vm.list_volumes().await.into_iter().map(|(id, _, _, _)| id.0).collect()
+    ctx.state.volume_presence.ids().into_iter().map(|id| id.0).collect()
 }
 
 /// Remove whatever a **failed clone** left behind.
@@ -304,14 +303,8 @@ pub async fn sweep_failed_clone(
         let w = ctx.wiring.lock().await;
         w.exports.iter().map(|r| r.volume_id).collect()
     };
-    let after: Vec<(Uuid, String, u64, u64)> = {
-        let vm = ctx.state.volume_manager.lock().await;
-        vm.list_volumes()
-            .await
-            .into_iter()
-            .map(|(id, n, v, a)| (id.0, n, v, a))
-            .collect()
-    };
+    let after: Vec<(Uuid, String, u64, u64)> = crate::mgmt::api::volumes::current_inventory(&ctx.state).await
+        .into_iter().map(|(id, n, v, a)| (id.0, n, v, a)).collect();
 
     let mut removed = Vec::new();
     for (id, vol_name, virtual_bytes, allocated_bytes) in after {

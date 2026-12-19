@@ -470,12 +470,31 @@ pub struct ReadTable {
     refresh: tokio::sync::Mutex<()>,
 }
 
-struct PublishedVolumes {
-    rows: Vec<serde_json::Value>,
+pub(crate) struct PublishedVolumes {
+    pub(crate) rows: Vec<serde_json::Value>,
     health: std::collections::HashMap<String, serde_json::Value>,
     plain: Bytes,
     placed: Bytes,
     generation: u64,
+}
+
+pub(crate) async fn published_rows(state: &Arc<AppState>) -> Option<Arc<PublishedVolumes>> {
+    spawn_read_table_if_needed(state.clone());
+    state.volume_read_table.wait_ready().await
+}
+
+/// A current inventory for writer decisions. Copy handles under the manager
+/// lock and perform every name/allocation read after releasing it.
+pub(crate) async fn current_inventory(state: &Arc<AppState>) -> Vec<(VolumeId, String, u64, u64)> {
+    let handles: Vec<_> = {
+        let vm = state.volume_manager.lock().await;
+        vm.volume_ids().into_iter().filter_map(|id| vm.get_volume_handle(&id).map(|h| (id, h))).collect()
+    };
+    let mut rows = Vec::with_capacity(handles.len());
+    for (id, h) in handles {
+        rows.push((id, h.name().await, h.capacity_bytes(), h.allocated().await));
+    }
+    rows
 }
 
 impl ReadTable {
@@ -583,8 +602,15 @@ pub(crate) async fn publish_after_write(
 ) -> Response {
     let write = request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD;
     let response = next.run(request).await;
-    if write && response.status().is_success()
-        && !state.volume_read_table.queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if write && response.status().is_success() {
+        request_read_table_publish(state).await;
+    }
+    response
+}
+
+/// Coalesce writer notifications from the management and serving APIs.
+pub(crate) async fn request_read_table_publish(state: Arc<AppState>) {
+    if !state.volume_read_table.queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
         let (done, wait) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _ = refresh_read_table(&state).await;
@@ -593,7 +619,6 @@ pub(crate) async fn publish_after_write(
         });
         let _ = tokio::time::timeout(std::time::Duration::from_millis(250), wait).await;
     }
-    response
 }
 
 /// What the listing reports that a persist does not move (#218), hashed.
@@ -978,6 +1003,16 @@ fn published_row(state: &AppState, id: &str) -> Result<serde_json::Value, Respon
     }
 }
 
+/// Resolve an API read entirely from the published name and namespace view.
+pub(crate) async fn published_volume_id(state: &Arc<AppState>, key: &str) -> Result<VolumeId, Response> {
+    if state.volume_read_table.wait_ready().await.is_none() {
+        return Err(ApiError::internal("volume read table has not been published"));
+    }
+    let row = published_row(state, key)?;
+    row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+        .map(VolumeId).ok_or_else(|| ApiError::internal("published volume id is invalid"))
+}
+
 fn published_handle(state: &AppState, id: &str) -> Result<(VolumeId, serde_json::Value, Arc<crate::volume::thin::ThinVolumeHandle>), Response> {
     let row = published_row(state, id)?;
     let uuid = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
@@ -1135,13 +1170,10 @@ async fn compose_volume(
 
     // What it cost is the interesting number, so report it: a composition
     // that shares everything allocates nothing of its own.
-    let (virtual_size, allocated) = vm
-        .list_volumes()
-        .await
-        .into_iter()
-        .find(|(vid, _, _, _)| *vid == id)
-        .map(|(_, _, v, a)| (v, a))
-        .unwrap_or((0, 0));
+    let (virtual_size, allocated) = match vm.get_volume_handle(&id) {
+        Some(h) => (h.capacity_bytes(), h.allocated().await),
+        None => (0, 0),
+    };
 
     let resp = VolumeResponse {
         placement: None,
@@ -1187,7 +1219,7 @@ async fn compose_volume(
         // orphan question answer wrongly in the safe-looking direction.
         owner: None,
     };
-    metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+    metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
     (axum::http::StatusCode::CREATED, Json(resp)).into_response()
 }
 
@@ -1360,7 +1392,7 @@ async fn create_volume(
             sealed_by: None,
             provenance: None,
         };
-        metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+        metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
         return (axum::http::StatusCode::CREATED, Json(resp)).into_response();
     }
 
@@ -1522,7 +1554,7 @@ async fn create_volume(
                 fs: None,
                 owner: req.owner.clone(),
             };
-            metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+            metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
             (axum::http::StatusCode::CREATED, Json(resp)).into_response()
         }
         Err(e @ crate::volume::VolumeError::InsufficientDomains { .. }) => {
@@ -2957,7 +2989,7 @@ async fn ana_view(state: &Arc<AppState>, id: Uuid) -> serde_json::Value {
 /// `GET /api/v1/volumes/{id}/ana` — the volume's ANA state here (#83).
 async fn get_ana(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     {
-        let vid = match resolve_volume(&state, &id).await {
+        let vid = match published_volume_id(&state, &id).await {
             Ok(v) => v,
             Err(r) => return r,
         };
@@ -3326,7 +3358,7 @@ async fn delete_volume(
     crate::lockwatch::step("delete");
     match deleted {
         Ok(scrubbed) => {
-            metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+            metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
             drop(vm);
             state.eraser.kick();
             // Stop serving it. An address that outlives what it names is the
@@ -3427,7 +3459,7 @@ async fn create_snapshot(
             sealed_by: None,
             provenance: None,
             };
-            metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+            metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
             (axum::http::StatusCode::CREATED, Json(resp)).into_response()
         }
         Err(e) => ApiError::bad_request(format!("failed to create snapshot: {e}")),

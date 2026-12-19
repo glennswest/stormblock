@@ -745,7 +745,7 @@ async fn rebalance_start(
         std::collections::HashSet<crate::volume::VolumeId>,
     ) = {
         let vm = state.volume_manager.lock().await;
-        let ids: Vec<_> = vm.list_volumes().await.into_iter().map(|(id, ..)| id).collect();
+        let ids = vm.volume_ids();
         (
             ids.iter().filter_map(|id| vm.redundancy(id).map(|p| (*id, p.spread.clone()))).collect(),
             ids.iter().copied().filter(|id| vm.is_affine(id)).collect(),

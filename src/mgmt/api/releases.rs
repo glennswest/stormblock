@@ -886,21 +886,18 @@ async fn publish(State(state): State<Arc<AppState>>, Json(req): Json<PublishRequ
         return ApiError::bad_request(why);
     }
 
-    let (volume_id, volume_name) = {
+    let (volume_id, handle) = {
         let vm = state.volume_manager.lock().await;
         match vm.find_volume(&req.volume).await {
             Some(id) => {
-                let name = vm
-                    .list_volumes()
-                    .await
-                    .into_iter()
-                    .find(|(vid, ..)| *vid == id)
-                    .map(|(_, n, _, _)| n)
-                    .unwrap_or_else(|| req.volume.clone());
-                (id, name)
+                (id, vm.get_volume_handle(&id))
             }
             None => return ApiError::not_found(format!("no volume {}", req.volume)),
         }
+    };
+    let volume_name = match handle {
+        Some(h) => h.name().await,
+        None => req.volume.clone(),
     };
 
     let created_unix = req.created_unix.unwrap_or_else(|| {

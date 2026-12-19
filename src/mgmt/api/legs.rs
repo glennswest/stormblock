@@ -27,6 +27,7 @@ use super::slabs::DriveRef;
 use super::ApiError;
 use crate::drive::slab::SlabId;
 use crate::mgmt::AppState;
+use crate::volume::catalog::VolumeView;
 use crate::volume::gem::Leg;
 use crate::volume::VolumeId;
 
@@ -95,11 +96,11 @@ pub async fn volume_legs(
     Path(id): Path<String>,
     Query(q): Query<LegsQuery>,
 ) -> Response {
-    let id = match super::volumes::volume_key(&state, &id).await {
+    let id = match super::volumes::published_volume_id(&state, &id).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let handle = state.volume_manager.lock().await.get_volume_handle(&id);
+    let handle = state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&id));
     let Some(handle) = handle else {
         return ApiError::not_found(format!("volume {} not found", id.0));
     };
@@ -116,7 +117,7 @@ pub async fn volume_legs(
 }
 
 /// The page of a volume's legs from extent `start`, at most `limit` extents.
-/// The map then the registry, both read, nothing else held (#364).
+/// Copy the map and slab descriptions under short independent guards (#793).
 pub async fn legs_of(
     state: &Arc<AppState>,
     id: VolumeId,
@@ -125,19 +126,33 @@ pub async fn legs_of(
     start: u64,
     limit: usize,
 ) -> Option<VolumeLegs> {
-    let gem = state.gem.read().await;
-    let map = gem.get_volume_map(&id);
-    let reg = state.slab_registry.read().await;
+    let map = {
+        let gem = state.gem.read().await;
+        gem.get_volume_map(&id).cloned()
+    };
+    let slab_ids: std::collections::HashSet<_> = map.as_ref()
+        .map(|m| m.all_legs().map(|leg| leg.slab_id).collect())
+        .unwrap_or_default();
+    let slab_info: std::collections::HashMap<_, _> = {
+        let reg = state.slab_registry.read().await;
+        slab_ids.into_iter().filter_map(|id| {
+            let slab = reg.get(&id)?;
+            Some((id, (
+                DriveRef::of(slab.device()),
+                slab.device().drive_offset() + slab.data_offset(),
+                slab.slot_size(),
+            )))
+        }).collect()
+    };
     let at = |leg: Leg| -> LegAt {
-        match reg.get(&leg.slab_id) {
-            Some(slab) => {
-                let size = slab.slot_size();
+        match slab_info.get(&leg.slab_id) {
+            Some((drive, base, size)) => {
                 LegAt {
                     slab: leg.slab_id.0.to_string(),
                     slot: leg.slot_idx,
-                    drive: DriveRef::of(slab.device()),
-                    drive_offset: slab.device().drive_offset() + slab.data_offset() + leg.slot_idx * size,
-                    bytes: size,
+                    drive: drive.clone(),
+                    drive_offset: *base + leg.slot_idx * *size,
+                    bytes: *size,
                     state: if failed.contains(&leg.slab_id) { "failed" } else { "ok" },
                 }
             }
@@ -151,7 +166,7 @@ pub async fn legs_of(
             },
         }
     };
-    let Some(map) = map else {
+    let Some(map) = map.as_ref() else {
         // Nothing written yet: nothing mapped.
         return Some(VolumeLegs { volume: id.0.to_string(), extent_bytes, extents: Vec::new(), parity: Vec::new(), next: None });
     };

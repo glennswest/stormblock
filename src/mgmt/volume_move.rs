@@ -456,7 +456,7 @@ pub async fn start(State(state): State<Arc<AppState>>, Path(id): Path<String>, J
 
 /// `GET /api/v1/volumes/{id}/move`.
 pub async fn get(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let uuid = match crate::mgmt::api::volumes::volume_key(&state, &id).await {
+    let uuid = match crate::mgmt::api::volumes::published_volume_id(&state, &id).await {
         Ok(v) => v.0,
         Err(r) => return r,
     };

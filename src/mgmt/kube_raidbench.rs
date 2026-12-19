@@ -94,12 +94,7 @@ pub async fn pass(state: &Arc<AppState>, b: &mut Benches, s: &mut Summary) -> Re
         Err((_, e)) => return Err(e),
     };
     // Scratch volumes whose bench has ended or gone.
-    let scratch: Vec<(VolumeId, String)> = state
-        .volume_manager
-        .lock()
-        .await
-        .list_volumes()
-        .await
+    let scratch: Vec<(VolumeId, String)> = crate::mgmt::api::volumes::current_inventory(state).await
         .into_iter()
         .filter_map(|(id, name, ..)| name.strip_prefix(PREFIX).map(|bench| (id, bench.to_string())))
         .collect();

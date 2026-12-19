@@ -37,12 +37,11 @@ pub async fn index(State(state): State<Arc<AppState>>) -> Response {
     let total_array_bytes: u64 = arrays.values().map(|a| a.capacity_bytes).sum();
     drop(arrays);
 
-    let vm = state.volume_manager.lock().await;
-    let vols = vm.list_volumes().await;
-    let volume_count = vols.len();
-    let total_vol_bytes: u64 = vols.iter().map(|(_, _, vsize, _)| vsize).sum();
-    let total_allocated: u64 = vols.iter().map(|(_, _, _, alloc)| alloc).sum();
-    drop(vm);
+    let volumes = crate::mgmt::api::volumes::published_rows(&state).await;
+    let rows = volumes.as_ref().map(|table| table.rows.as_slice()).unwrap_or_default();
+    let volume_count = rows.len();
+    let total_vol_bytes: u64 = rows.iter().filter_map(|row| row["virtual_size_bytes"].as_u64()).sum();
+    let total_allocated: u64 = rows.iter().filter_map(|row| row["allocated_bytes"].as_u64()).sum();
 
     let exports = state.exports.read().await;
     let export_count = exports.len();

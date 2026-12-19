@@ -301,6 +301,9 @@ impl Drop for VolumeOp {
 pub struct VolumePresence(Arc<std::sync::RwLock<std::collections::HashSet<VolumeId>>>);
 
 impl VolumePresence {
+    pub fn ids(&self) -> Vec<VolumeId> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
+    }
     pub fn contains(&self, id: &VolumeId) -> bool {
         self.0.read().unwrap_or_else(|e| e.into_inner()).contains(id)
     }

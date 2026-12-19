@@ -69,15 +69,14 @@ async fn gather_exports(state: &AppState) -> Vec<ExportRow> {
         .collect()
 }
 
-async fn gather_volume_options(state: &AppState) -> Vec<VolumeOption> {
-    let vm = state.volume_manager.lock().await;
-    let vols = vm.list_volumes().await;
-    vols.iter()
-        .map(|(id, name, vsize, _)| VolumeOption {
-            id: id.0,
-            name: name.clone(),
-            virtual_size_human: human_size(*vsize),
-        })
+async fn gather_volume_options(state: &Arc<AppState>) -> Vec<VolumeOption> {
+    let Some(table) = crate::mgmt::api::volumes::published_rows(state).await else { return Vec::new() };
+    table.rows.iter()
+        .filter_map(|row| Some(VolumeOption {
+            id: row["id"].as_str()?.parse().ok()?,
+            name: row["name"].as_str()?.to_string(),
+            virtual_size_human: human_size(row["virtual_size_bytes"].as_u64()?),
+        }))
         .collect()
 }
 

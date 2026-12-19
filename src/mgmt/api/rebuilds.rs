@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use super::ApiError;
 use crate::mgmt::AppState;
+use crate::volume::catalog::VolumeView;
 use crate::volume::{HealthState, VolumeId};
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -63,9 +64,10 @@ async fn start(State(state): State<Arc<AppState>>, body: Option<Json<StartReques
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let mut ids: Vec<VolumeId> = Vec::new();
     if req.volumes.is_empty() {
-        let vm = state.volume_manager.lock().await;
-        for (id, ..) in vm.list_volumes().await {
-            if let Some(h) = vm.health(&id).await {
+        let catalog = state.volume_catalog.latest();
+        for id in catalog.as_ref().map(|c| c.volume_ids()).unwrap_or_default() {
+            if let Some(h) = catalog.as_ref().and_then(|c| c.get_volume_handle(&id)) {
+                let h = h.health().await;
                 if h.state != HealthState::Healthy {
                     ids.push(id);
                 }

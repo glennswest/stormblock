@@ -1460,12 +1460,7 @@ async fn claim_boothost(
     // something this tag has booted.
     let clone_name = format!("{BOOTHOST_NS}-{tag}");
     let clone_names: Vec<String> = names.iter().map(|n| format!("{BOOTHOST_NS}-{n}")).collect();
-    let predecessors: Vec<VolumeId> = state
-        .volume_manager
-        .lock()
-        .await
-        .list_volumes()
-        .await
+    let predecessors: Vec<VolumeId> = super::volumes::current_inventory(state).await
         .into_iter()
         .filter(|(_, name, _, _)| clone_names.contains(name))
         .map(|(id, ..)| id)
@@ -1682,12 +1677,7 @@ async fn claim_maint(
     }
     let clone_name = format!("{MAINT_IMAGE}-{tag}");
     let clone_names: Vec<String> = names.iter().map(|n| format!("{MAINT_IMAGE}-{n}")).collect();
-    let predecessors: Vec<VolumeId> = state
-        .volume_manager
-        .lock()
-        .await
-        .list_volumes()
-        .await
+    let predecessors: Vec<VolumeId> = super::volumes::current_inventory(state).await
         .into_iter()
         .filter(|(_, name, _, _)| clone_names.contains(name))
         .map(|(id, ..)| id)
@@ -1878,11 +1868,17 @@ async fn claim_media(
             if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
                 return ApiError::bad_request(format!("target name {name:?}: 1 to 64 of [A-Za-z0-9._-]"));
             }
-            let existing = {
+            let handles: Vec<_> = {
                 let vm = state.volume_manager.lock().await;
-                let found = vm.list_volumes().await.into_iter().find(|(_, n, _, _)| n == name).map(|(id, ..)| id);
-                found.map(|id| (id, vm.is_sealed(&id)))
+                vm.volume_ids().into_iter().filter_map(|id| vm.get_volume_handle(&id).map(|h| (id, h))).collect()
             };
+            let mut existing = None;
+            for (id, handle) in handles {
+                if handle.name().await == name {
+                    existing = Some((id, handle.is_sealed()));
+                    break;
+                }
+            }
             match existing {
                 Some((_, true)) => {
                     return ApiError::conflict(format!(
@@ -1919,12 +1915,7 @@ async fn claim_media(
     // The medium and the extras, each a clone of its own.
     let new_names = media_clone_names(tag, extras.len());
     let before: Vec<String> = names.iter().flat_map(|n| media_clone_names(n, 8)).collect();
-    let predecessors: Vec<VolumeId> = state
-        .volume_manager
-        .lock()
-        .await
-        .list_volumes()
-        .await
+    let predecessors: Vec<VolumeId> = super::volumes::current_inventory(state).await
         .into_iter()
         .filter(|(_, name, _, _)| before.contains(name))
         .map(|(id, ..)| id)

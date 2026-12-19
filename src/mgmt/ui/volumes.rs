@@ -52,16 +52,15 @@ pub struct SnapshotForm {
     pub source_volume_id: Uuid,
 }
 
-async fn gather_volumes(state: &AppState) -> Vec<VolumeRow> {
-    let vm = state.volume_manager.lock().await;
-    let vols = vm.list_volumes().await;
-    vols.iter()
-        .map(|(id, name, vsize, allocated)| VolumeRow {
-            id: id.0,
-            name: name.clone(),
-            virtual_size_human: human_size(*vsize),
-            allocated_human: human_size(*allocated),
-        })
+async fn gather_volumes(state: &Arc<AppState>) -> Vec<VolumeRow> {
+    let Some(table) = crate::mgmt::api::volumes::published_rows(state).await else { return Vec::new() };
+    table.rows.iter()
+        .filter_map(|row| Some(VolumeRow {
+            id: row["id"].as_str()?.parse().ok()?,
+            name: row["name"].as_str()?.to_string(),
+            virtual_size_human: human_size(row["virtual_size_bytes"].as_u64()?),
+            allocated_human: human_size(row["allocated_bytes"].as_u64()?),
+        }))
         .collect()
 }
 
@@ -120,7 +119,7 @@ pub async fn create(
     let mut vm = state.volume_manager.lock().await;
     match vm.create_volume(&form.name, size, array_id).await {
         Ok(_vol_id) => {
-            metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+            metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
             drop(vm);
             let toast = shared::toast_oob(&format!("Volume '{}' created", form.name), "success");
             let table = VolumesTable { volumes: gather_volumes(&state).await };
@@ -154,7 +153,7 @@ pub async fn snapshot(
     let mut vm = state.volume_manager.lock().await;
     match vm.create_snapshot(source_id, &snap_name).await {
         Ok(_snap_id) => {
-            metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+            metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
             drop(vm);
             let toast = shared::toast_oob(&format!("Snapshot '{snap_name}' created"), "success");
             let table = VolumesTable { volumes: gather_volumes(&state).await };
@@ -179,7 +178,7 @@ pub async fn snapshot_form(
     let mut vm = state.volume_manager.lock().await;
     match vm.create_snapshot(source_id, &form.name).await {
         Ok(_snap_id) => {
-            metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+            metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
             drop(vm);
             let toast = shared::toast_oob(&format!("Snapshot '{}' created", form.name), "success");
             let table = VolumesTable { volumes: gather_volumes(&state).await };
@@ -221,7 +220,7 @@ pub async fn delete(
     let mut vm = state.volume_manager.lock().await;
     match vm.delete_volume(vol_id).await {
         Ok(()) => {
-            metrics::gauge!("stormblock_volumes_total").set(vm.list_volumes().await.len() as f64);
+            metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
             drop(vm);
             let toast = shared::toast_oob("Volume deleted", "success");
             let table = VolumesTable { volumes: gather_volumes(&state).await };

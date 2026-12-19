@@ -182,8 +182,7 @@ pub async fn delete(
 
     {
         let vm = state.volume_manager.lock().await;
-        let vols = vm.list_volumes().await;
-        if !vols.is_empty() {
+        if !vm.volume_ids().is_empty() {
             let toast = shared::toast_oob("Cannot delete array while volumes exist", "error");
             let table = ArraysTable { arrays: gather_arrays(&state).await };
             return Html(format!("{}{}", table.render().unwrap_or_default(), toast)).into_response();

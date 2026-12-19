@@ -25,6 +25,7 @@ use serde_json::json;
 
 use super::ApiError;
 use crate::mgmt::AppState;
+use crate::volume::catalog::VolumeView;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new().route("/", get(status).delete(cancel)).with_state(state)
@@ -32,7 +33,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn status(State(state): State<Arc<AppState>>) -> Response {
     let s = &state.scrubber;
-    let present: std::collections::HashSet<_> = state.volume_manager.lock().await.volume_ids().into_iter().collect();
+    let present: std::collections::HashSet<_> = state.volume_catalog.latest()
+        .map(|c| c.volume_ids().into_iter().collect()).unwrap_or_default();
     let mut volumes: Vec<_> = s
         .all()
         .into_iter()
@@ -72,7 +74,7 @@ async fn cancel(State(state): State<Arc<AppState>>) -> Response {
 
 /// `GET /api/v1/volumes/{id}/scrub`.
 pub async fn volume_scrub(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let vol = match super::volumes::volume_key(&state, &id).await {
+    let vol = match super::volumes::published_volume_id(&state, &id).await {
         Ok(v) => v,
         Err(r) => return r,
     };

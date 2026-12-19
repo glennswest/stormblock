@@ -782,7 +782,22 @@ pub async fn require_token(
 /// registered from one route table, so the two prefixes cannot drift; drop
 /// the alias once mkube and sbregistry have moved.
 pub fn router(ctx: Arc<ServeContext>) -> Router {
-    routes(SERVE_PREFIX).merge(routes(LEGACY_PREFIX)).with_state(ctx)
+    routes(SERVE_PREFIX).merge(routes(LEGACY_PREFIX))
+        .layer(axum::middleware::from_fn_with_state(ctx.clone(), publish_after_write))
+        .with_state(ctx)
+}
+
+async fn publish_after_write(
+    State(ctx): State<Arc<ServeContext>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let write = request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD;
+    let response = next.run(request).await;
+    if write && response.status().is_success() {
+        crate::mgmt::api::volumes::request_read_table_publish(ctx.state.clone()).await;
+    }
+    response
 }
 
 /// Where the serving API lives.
@@ -1134,19 +1149,28 @@ async fn delete_export(
 // ---------------------------------------------------------------------------
 
 async fn list_volumes(State(ctx): State<Arc<ServeContext>>) -> MkResult {
-    let vols = { ctx.state.volume_manager.lock().await.list_volumes().await };
-    let w = ctx.wiring.lock().await;
+    let vols = crate::mgmt::api::volumes::published_rows(&ctx.state).await
+        .ok_or_else(|| MkError::internal("volume read table has not been published"))?;
+    let exports: std::collections::HashMap<Uuid, Value> = {
+        let w = ctx.wiring.lock().await;
+        let mut exports = std::collections::HashMap::new();
+        for row in &w.exports {
+            exports.entry(row.volume_id).or_insert_with(|| ctx.wiring_json(row));
+        }
+        exports
+    };
     let items: Vec<Value> = vols
-        .iter()
-        .map(|(id, name, virtual_size, allocated)| {
-            let row = w.exports.iter().find(|r| r.volume_id == id.0);
+        .rows.iter()
+        .map(|volume| {
+            let id = volume["id"].as_str().and_then(|s| s.parse::<Uuid>().ok());
+            let row = id.and_then(|id| exports.get(&id));
             json!({
-                "id": id.0,
-                "name": name,
-                "virtual_bytes": virtual_size,
-                "allocated_bytes": allocated,
+                "id": volume["id"],
+                "name": volume["name"],
+                "virtual_bytes": volume["virtual_size_bytes"],
+                "allocated_bytes": volume["allocated_bytes"],
                 "slot_size": DEFAULT_EXTENT_SIZE,
-                "export": row.map(|r| ctx.wiring_json(r)),
+                "export": row,
             })
         })
         .collect();

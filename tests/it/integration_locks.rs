@@ -116,6 +116,26 @@ async fn listings_keep_their_time_while_builds_and_creates_flush_a_slow_disk() {
     state.volume_manager.lock().await.seal_volume(VolumeId(source_id.parse().unwrap()), None).await.unwrap();
     std::env::set_var("STORMBLOCK_LOCK_ASSERT", "1");
 
+    // A published read must answer even when an engine writer owns either
+    // global lock. Placement and show use the same read table (#793).
+    for held in ["extent map", "volume manager"] {
+        let gem_guard = (held == "extent map").then(|| state.gem.clone());
+        let map_lock = if let Some(gem) = gem_guard.as_ref() { Some(gem.write().await) } else { None };
+        let manager_lock = if held == "volume manager" { Some(state.volume_manager.lock().await) } else { None };
+        for path in [
+            "/api/v1/volumes".to_string(),
+            "/api/v1/volumes?placement=true".to_string(),
+            format!("/api/v1/volumes/{source_id}"),
+        ] {
+            let r = tokio::time::timeout(Duration::from_millis(200), c.get(format!("{base}{path}")).send())
+                .await.unwrap_or_else(|_| panic!("{path} waited for {held}"))
+                .unwrap();
+            assert_eq!(r.status(), 200, "{path} while holding {held}");
+        }
+        drop(manager_lock);
+        drop(map_lock);
+    }
+
     // Two builds on different volumes, and twenty creates and clones, at once.
     let mut work = Vec::new();
     for i in 0..2 {

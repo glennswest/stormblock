@@ -802,12 +802,12 @@ async fn stop_subsystem(ctx: &Arc<ServeContext>, export_id: &Uuid) {
 /// Refresh the readiness counters and the Prometheus gauges.
 pub async fn refresh_counters(ctx: &Arc<ServeContext>) {
     let (volumes, virt, alloc, ids) = {
-        let vm = ctx.state.volume_manager.lock().await;
-        let list = vm.list_volumes().await;
-        let virt: u64 = list.iter().map(|(_, _, v, _)| *v).sum();
-        let alloc: u64 = list.iter().map(|(_, _, _, a)| *a).sum();
-        let ids: HashSet<Uuid> = list.iter().map(|(id, _, _, _)| id.0).collect();
-        (list.len() as u64, virt, alloc, ids)
+        let table = crate::mgmt::api::volumes::published_rows(&ctx.state).await;
+        let rows = table.as_ref().map(|t| t.rows.as_slice()).unwrap_or_default();
+        let virt: u64 = rows.iter().filter_map(|r| r["virtual_size_bytes"].as_u64()).sum();
+        let alloc: u64 = rows.iter().filter_map(|r| r["allocated_bytes"].as_u64()).sum();
+        let ids: HashSet<Uuid> = rows.iter().filter_map(|r| r["id"].as_str()?.parse().ok()).collect();
+        (rows.len() as u64, virt, alloc, ids)
     };
     let w = ctx.wiring.lock().await;
     let s = &ctx.status;
