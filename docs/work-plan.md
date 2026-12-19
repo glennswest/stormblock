@@ -2,6 +2,9 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Release, golden and volume content streams now hold the seal gate around
+  each physical chunk read, so deletion waits before reclaiming its slots.
+  A queued read fails after deletion rather than serving a reused slot.
 - Release staging and offline image export now read current uncached device
   bytes and reject short reads; staging rejects short destination writes.
   A short-I/O regression covers the stage copy before it can seal a volume.

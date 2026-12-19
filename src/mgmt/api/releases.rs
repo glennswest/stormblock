@@ -732,7 +732,11 @@ pub(crate) fn serve_device(
             if offset > end {
                 return None;
             }
-            if !dev.is_sealed() || dev.seal_epoch() != seal_epoch {
+            // Deletion takes this gate exclusively before it frees the
+            // volume's slots. Keep it for the physical read so a streamed
+            // chunk cannot come from slots reclaimed midway through I/O.
+            let _seal = dev.hold_seal_stable().await;
+            if dev.refused().is_some() || !dev.is_sealed() || dev.seal_epoch() != seal_epoch {
                 let error = format!("{label}: seal changed during download");
                 return Some((Err(std::io::Error::other(error)), (dev, end + 1)));
             }
@@ -749,13 +753,13 @@ pub(crate) fn serve_device(
             let span = ((skip + len) as u64).div_ceil(bs) * bs;
             let mut buf = crate::drive::dma::DmaBuf::zeroed(span as usize);
             match dev.read_uncached(aligned_start, &mut buf).await {
-                Ok(n) if n >= skip + len && dev.is_sealed() && dev.seal_epoch() == seal_epoch => Some((
+                Ok(n) if n >= skip + len && dev.refused().is_none() && dev.is_sealed() && dev.seal_epoch() == seal_epoch => Some((
                     Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(
                         &buf[skip..skip + len],
                     )),
                     (dev, offset + len as u64),
                 )),
-                Ok(_) if !dev.is_sealed() || dev.seal_epoch() != seal_epoch => {
+                Ok(_) if dev.refused().is_some() || !dev.is_sealed() || dev.seal_epoch() != seal_epoch => {
                     let error = format!("{label}: seal changed during download");
                     Some((Err(std::io::Error::other(error)), (dev, end + 1)))
                 }

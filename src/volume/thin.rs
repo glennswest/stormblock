@@ -4204,6 +4204,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn sealed_download_does_not_read_while_deletion_holds_gate() {
+        let (handle, paths) = setup_test_volume(4096).await;
+        handle.write(0, &[0x5a; 4096]).await.unwrap();
+        handle.set_sealed(true);
+        let deleting = handle.hold_writes().await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::RANGE, "bytes=0-4095".parse().unwrap());
+        let response = crate::mgmt::api::releases::serve_device(
+            handle.clone(), &headers, "sealed test".into(), "sealed.img".into(),
+        );
+        let mut download = tokio::spawn(async move {
+            axum::body::to_bytes(response.into_body(), 4096).await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut download).await.is_err(),
+            "download read through the deletion gate"
+        );
+        handle.refuse("volume deleted".into());
+        drop(deleting);
+        assert!(download.await.unwrap().is_err(), "deleted volume was served");
+        cleanup(&paths);
+    }
+
     /// #628: a read that failed because this process's runtime is stopping
     /// marks no leg failed; a media error still does.
     #[tokio::test]

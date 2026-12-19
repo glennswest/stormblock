@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828, sealed release, golden and volume downloads hold the seal gate for each physical read, so deletion cannot reclaim a slot during a streamed chunk; a concurrent deletion regression verifies the stream refuses a removed volume.
 - **fix:** #828, release staging now copies uncached extents and rejects short source reads or destination writes before sealing; golden volume reads and offline golden export also bypass device caches, and offline export refuses short reads. A regression checks stage failure on short I/O.
 - **fix:** #828, slab migration now reads source and readback bytes without the device cache and refuses short destination writes before publishing the map, including bulk flow-over runs with readback disabled.
 - **fix:** #828, cross-role copy and restripe now take full uncached source reads and reject short reads or writes; a sealed source changing generation during a copy aborts publication. Regressions corrupt a physical slot beneath a primed sealed read cache and verify copy and restripe use its current bytes.
