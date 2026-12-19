@@ -3,6 +3,7 @@
 #[allow(unused_imports)]
 use crate::volume::catalog::VolumeView;
 use std::sync::Arc;
+use axum::body::Bytes;
 
 use axum::{
     Router,
@@ -131,7 +132,7 @@ pub struct VolumeResponse {
     pub provenance: Option<std::collections::BTreeMap<String, String>>,
     /// Where the volume lives — slabs, drives, RAID partners and the state of
     /// each (#136). Always on the single-volume GET; on the listing only with
-    /// `?placement=true`, since it walks the volume's extent map.
+    /// `?placement=true`. The background publisher walks the extent map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<super::placement::Placement>,
     /// `kind`, `in_use`, `attachments` and `consumer` (#138): what the
@@ -454,6 +455,112 @@ struct VolumeList {
     generation: u64,
 }
 
+/// A complete, immutable API table. The publisher does the extent-map and
+/// placement work; request tasks only clone an Arc or filter these rows.
+#[derive(Default)]
+pub struct ReadTable {
+    latest: std::sync::RwLock<Option<Arc<PublishedVolumes>>>,
+    started: std::sync::atomic::AtomicBool,
+    ready: tokio::sync::Notify,
+}
+
+struct PublishedVolumes {
+    rows: Vec<serde_json::Value>,
+    health: std::collections::HashMap<String, serde_json::Value>,
+    plain: Bytes,
+    placed: Bytes,
+    generation: u64,
+}
+
+impl ReadTable {
+    fn latest(&self) -> Option<Arc<PublishedVolumes>> {
+        self.latest.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn publish(&self, next: PublishedVolumes) {
+        *self.latest.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(next));
+        self.ready.notify_waiters();
+    }
+
+    async fn wait_ready(&self) -> Option<Arc<PublishedVolumes>> {
+        let wait = async {
+            loop {
+                let notified = self.ready.notified();
+                if let Some(table) = self.latest() { return table; }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), wait).await.ok()
+    }
+}
+
+/// Refresh outside request and I/O tasks. An incomplete pass never replaces
+/// the last usable table. The next pass picks up changes made while it ran.
+pub async fn start_read_table(state: Arc<AppState>) {
+    if state.volume_read_table.started.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    run_read_table(state).await;
+}
+
+/// Direct router users (including integration harnesses) have the same
+/// publisher as the management listener.
+pub fn spawn_read_table_if_needed(state: Arc<AppState>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return; };
+    if state.volume_read_table.started.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    runtime.spawn(run_read_table(state));
+}
+
+async fn run_read_table(state: Arc<AppState>) {
+    if let Err(e) = refresh_read_table(&state).await {
+        tracing::warn!("initial volume read table: {e}");
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if let Err(e) = refresh_read_table(&state).await {
+                tracing::warn!("volume read table refresh: {e}");
+            }
+        }
+    });
+}
+
+async fn refresh_read_table(state: &Arc<AppState>) -> Result<(), String> {
+    let catalog = state.volume_catalog.latest().ok_or("no volume catalog")?;
+    let ctx = super::usage::Context::gather(state).await;
+    let q = ListVolumesQuery { placement: true, since: None, kind: None, in_use: None,
+        unowned: false, namespace: None, limit: None, only: None };
+    let response = list_from(state, &catalog, &ctx, &q, &axum::http::HeaderMap::new()).await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await.map_err(|e| e.to_string())?;
+    let mut placed: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let rows = placed["items"].as_array().ok_or("volume rows missing")?.clone();
+    let mut health = std::collections::HashMap::new();
+    for row in &rows {
+        let Some(id) = row["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else { continue };
+        if let Some(handle) = catalog.get_volume_handle(&VolumeId(id)) {
+            let report = serde_json::to_value(handle.health().await).map_err(|e| e.to_string())?;
+            health.insert(id.to_string(), report);
+        }
+    }
+    let previous = state.volume_read_table.latest();
+    let generation = match &previous {
+        Some(old) if old.rows == rows => old.generation,
+        Some(old) => old.generation.saturating_add(1),
+        None => placed["generation"].as_u64().unwrap_or(1),
+    };
+    placed["generation"] = generation.into();
+    let placed_bytes = Bytes::from(serde_json::to_vec(&placed).map_err(|e| e.to_string())?);
+    let mut plain = placed;
+    for row in plain["items"].as_array_mut().ok_or("volume rows missing")? {
+        row.as_object_mut().ok_or("volume row malformed")?.remove("placement");
+        row["array_id"] = serde_json::Value::Null;
+    }
+    let plain_bytes = Bytes::from(serde_json::to_vec(&plain).map_err(|e| e.to_string())?);
+    state.volume_read_table.publish(PublishedVolumes {
+        rows, health, plain: plain_bytes, placed: placed_bytes, generation,
+    });
+    Ok(())
+}
+
 /// What the listing reports that a persist does not move (#218), hashed.
 async fn listing_fingerprint(state: &AppState, vm: &impl crate::volume::catalog::VolumeView, ctx: &super::usage::Context) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -527,35 +634,76 @@ async fn list_volumes(
 ) -> Response {
     q.only = only.map(|o| o.0 .0);
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "volumes", "method" => "list").increment(1);
-    // What is served, gathered before anything else (#138).
-    let ctx = super::usage::Context::gather(&state).await;
-    crate::lockwatch::step("usage");
-    // The catalog the manager published (#364): read with no manager lock,
-    // so a listing never waits on a create, a clone or a persist. Only when
-    // it does not name exactly the volumes that exist (one added or removed
-    // since its last persist) is the manager read instead.
-    let latest = state.volume_catalog.latest();
-    if let Some(c) = &latest {
-        if crate::volume::catalog::is_current(c, &state.volume_presence) {
-            return list_from(&state, c, &ctx, &q, &headers).await;
+    let Some(table) = state.volume_read_table.wait_ready().await else {
+        return ApiError::internal("volume read table has not been published");
+    };
+    serve_read_table(&table, &q, &headers)
+}
+
+fn serve_read_table(table: &PublishedVolumes, q: &ListVolumesQuery, headers: &axum::http::HeaderMap) -> Response {
+    let etag = format!("\"{}\"", table.generation);
+    let known = headers.get(axum::http::header::IF_NONE_MATCH).and_then(|h| h.to_str().ok());
+    if q.since == Some(table.generation) || known == Some(etag.as_str()) {
+        return (axum::http::StatusCode::NOT_MODIFIED, [(axum::http::header::ETAG, etag)]).into_response();
+    }
+    if q.kind.is_none() && q.in_use.is_none() && !q.unowned && q.namespace.is_none()
+        && q.only.is_none() && q.limit.is_none() {
+        let body = if q.placement { table.placed.clone() } else { table.plain.clone() };
+        return ([(axum::http::header::ETAG, etag), (axum::http::header::CONTENT_TYPE, "application/json".to_string())], body).into_response();
+    }
+    let mut items = Vec::new();
+    let mut count = 0usize;
+    for row in &table.rows {
+        if q.namespace.as_deref().is_some_and(|n| row["namespace"].as_str() != Some(n)) { continue; }
+        if q.only.as_ref().is_some_and(|only| !only.iter().any(|n| row["namespace"].as_str() == Some(n))) { continue; }
+        let kind = row["kind"].as_str().unwrap_or("volume");
+        if q.kind.as_deref().is_some_and(|want| {
+            want != "all" && !(want == "image" && super::usage::IMAGE_KINDS.contains(&kind))
+                && !want.split(',').any(|k| k.trim() == kind)
+        }) { continue; }
+        if q.in_use.is_some_and(|want| row["in_use"].as_bool() != Some(want)) { continue; }
+        if q.unowned && !row["owner"].is_null() { continue; }
+        count += 1;
+        if items.len() < q.limit.unwrap_or(usize::MAX) {
+            let mut item = row.clone();
+            if !q.placement {
+                item.as_object_mut().expect("volume row").remove("placement");
+                item["array_id"] = serde_json::Value::Null;
+            }
+            items.push(item);
         }
     }
-    // Never in line behind a writer (#418): while the manager is held, the
-    // last catalog answers. It lacks only what was made or removed since the
-    // manager's last persist, and the next listing has it.
-    match state.volume_manager.try_lock() {
-        Ok(vm) => {
-            vm.publish_catalog();
-            list_from(&state, &vm, &ctx, &q, &headers).await
+    ([(axum::http::header::ETAG, etag)], Json(serde_json::json!({
+        "items": items, "count": count, "generation": table.generation,
+    }))).into_response()
+}
+
+#[cfg(test)]
+mod read_table_tests {
+    use super::*;
+
+    #[test]
+    fn ten_thousand_volumes_on_a_thousand_drives_list_in_milliseconds() {
+        let rows: Vec<_> = (0..10_000).map(|i| serde_json::json!({
+            "id": format!("volume-{i}"), "name": format!("volume-{i}"),
+            "namespace": "default", "kind": "volume", "in_use": i % 2 == 0,
+            "owner": null, "placement": { "drives": [{ "drive": i % 1_000 }] },
+        })).collect();
+        let placed = Bytes::from(serde_json::to_vec(&serde_json::json!({
+            "items": &rows, "count": 10_000, "generation": 1,
+        })).unwrap());
+        let table = PublishedVolumes { rows, health: Default::default(), plain: placed.clone(), placed, generation: 1 };
+        let query = ListVolumesQuery { placement: true, since: None, kind: None, in_use: None,
+            unowned: false, namespace: None, limit: None, only: None };
+        let mut samples = Vec::new();
+        for _ in 0..100 {
+            let start = std::time::Instant::now();
+            let response = serve_read_table(&table, &query, &axum::http::HeaderMap::new());
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            samples.push(start.elapsed());
         }
-        Err(_) => match &latest {
-            Some(c) => list_from(&state, c, &ctx, &q, &headers).await,
-            None => {
-                let vm = state.volume_manager.lock().await;
-                vm.publish_catalog();
-                list_from(&state, &vm, &ctx, &q, &headers).await
-            }
-        },
+        samples.sort();
+        assert!(samples[98] < std::time::Duration::from_millis(10), "p99: {:?}", samples[98]);
     }
 }
 
@@ -728,83 +876,50 @@ async fn get_volume(
     Path(id): Path<String>,
 ) -> Response {
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "volumes", "method" => "get").increment(1);
-    // A UUID, or a name (#112).
-    let uuid = match volume_key(&state, &id).await {
-        Ok(v) => v.0,
-        Err(r) => return r,
-    };
-
-    let vol_id = VolumeId(uuid);
-    // Gathered before the volume manager is held (#138).
-    let ctx = super::usage::Context::gather(&state).await;
-    // The published catalog when it is current (#364), else the manager.
-    if let Some(c) = state.volume_catalog.latest() {
-        // Current, or the volume is in it and the manager is busy (#418): a
-        // read never waits in line behind a writer for what it already has.
-        if crate::volume::catalog::is_current(&c, &state.volume_presence)
-            || (c.get_volume_handle(&vol_id).is_some() && state.volume_manager.try_lock().is_err())
-        {
-            return get_from(&state, &c, &ctx, vol_id, uuid).await;
-        }
+    if state.volume_read_table.wait_ready().await.is_none() {
+        return ApiError::internal("volume read table has not been published");
     }
-    let vm = state.volume_manager.lock().await;
-    get_from(&state, &vm, &ctx, vol_id, uuid).await
+    match published_row(&state, &id) {
+        Ok(row) => Json(row).into_response(),
+        Err(response) => response,
+    }
 }
 
-async fn get_from(
-    state: &Arc<AppState>,
-    vm: &impl VolumeView,
-    ctx: &super::usage::Context,
-    vol_id: VolumeId,
-    uuid: Uuid,
-) -> Response {
-    match vm.get_volume_handle(&vol_id) {
-        Some(handle) => {
-            let name = handle.name().await;
-            let allocated = handle.allocated().await;
-            let vsize = handle.capacity_bytes();
-            let d = describe(vm, &vol_id).await;
-            let placement = super::placement::of_volume(state, vm, vol_id).await;
-            let usage = ctx.usage(vm, &vol_id);
-            let kept = provenance_of(state, &uuid);
-            let resp = VolumeResponse {
-                array_id: placement.as_ref().and_then(one_array),
-                placement,
-                usage,
-                id: uuid,
-                name,
-                virtual_size_bytes: vsize,
-                virtual_size_human: human_size(vsize),
-                allocated_bytes: allocated,
-                allocated_human: human_size(allocated),
-                shared_bytes: d.shared_bytes,
-                shared_human: human_size(d.shared_bytes),
-                fs_uuid: d.fs_uuid,
-                redundancy: d.redundancy,
-            layout: d.layout,
-                health: d.health,
-                physical_bytes: d.physical_bytes,
-                parent: d.parent,
-                sealed: d.sealed,
-                lba: d.lba,
-                extent_size: d.extent_size,
-                access: d.access.clone(),
-                writable: d.writable,
-                role: d.role.clone(),
-                fs: d.fs,
-                owner: d.owner.clone(),
-            origin: d.origin,
-            secret: d.secret,
-            namespace: d.namespace.clone(),
-            rollback: d.rollback.clone(),
-            seal: d.seal.map(|s| s.json()),
-            sealed_by: kept.0,
-            provenance: kept.1,
-            };
-            Json(resp).into_response()
-        }
-        None => ApiError::not_found(format!("volume {uuid} not found")),
+fn published_row(state: &AppState, id: &str) -> Result<serde_json::Value, Response> {
+    let Some(table) = state.volume_read_table.latest() else {
+        return Err(ApiError::internal("volume read table has not been published"));
+    };
+    let ns = request_namespace();
+    let matches: Vec<_> = table.rows.iter().filter(|row| {
+        (row["id"].as_str() == Some(id) || row["name"].as_str() == Some(id))
+            && ns.as_deref().is_none_or(|n| row["namespace"].as_str() == Some(n))
+    }).collect();
+    let selected = matches.iter().find(|row| row["id"].as_str() == Some(id)).copied();
+    let synonym = if matches.is_empty() {
+        state.synonyms.try_read().ok().and_then(|s| s.find(id).and_then(|entry| entry.target.volume_id()))
+            .and_then(|target| {
+                let target = target.0.to_string();
+                table.rows.iter().find(|row| {
+                row["id"].as_str() == Some(target.as_str())
+                    && ns.as_deref().is_none_or(|n| row["namespace"].as_str() == Some(n))
+                })
+            })
+    } else { None };
+    match selected.or_else(|| (matches.len() == 1).then(|| matches[0])).or(synonym) {
+        Some(row) => Ok(row.clone()),
+        None if matches.len() > 1 => Err(ApiError::conflict(format!("{} volumes are called {id}; name one by id", matches.len()))),
+        None => Err(ApiError::not_found(format!("volume {id} not found"))),
     }
+}
+
+fn published_handle(state: &AppState, id: &str) -> Result<(VolumeId, serde_json::Value, Arc<crate::volume::thin::ThinVolumeHandle>), Response> {
+    let row = published_row(state, id)?;
+    let uuid = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(|| ApiError::internal("published volume id is invalid"))?;
+    let id = VolumeId(uuid);
+    let handle = state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&id))
+        .ok_or_else(|| ApiError::not_found(format!("volume {uuid} not found")))?;
+    Ok((id, row, handle))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1383,15 +1498,9 @@ async fn set_secret(State(state): State<Arc<AppState>>, Path(id): Path<String>, 
 
 /// `GET /api/v1/volumes/{id}/secret` — whether it is.
 async fn get_secret(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let uuid = match volume_key(&state, &id).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let vm = state.volume_manager.lock().await;
-    if vm.get_volume_handle(&uuid).is_none() {
-        return ApiError::not_found(format!("volume {} not found", uuid.0));
-    }
-    Json(serde_json::json!({ "id": uuid.0, "secret": vm.is_secret(&uuid) })).into_response()
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let row = match published_row(&state, &id) { Ok(row) => row, Err(r) => return r };
+    Json(serde_json::json!({ "id": row["id"], "secret": row["secret"] })).into_response()
 }
 
 /// A 409 when the volume is secret (#74): `what` is the copy or the read
@@ -1402,15 +1511,12 @@ pub(crate) async fn refuse_secret(state: &AppState, id: VolumeId, what: &str) ->
 
 /// `GET /api/v1/volumes/{id}/health` — the full health report.
 async fn volume_health(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    // A UUID, or a name (#112).
-    let uuid = match volume_key(&state, &id).await {
-        Ok(v) => v.0,
-        Err(r) => return r,
-    };
-    let vm = state.volume_manager.lock().await;
-    match vm.health(&VolumeId(uuid)).await {
-        Some(h) => Json(h).into_response(),
-        None => ApiError::not_found(format!("volume {uuid} not found")),
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let row = match published_row(&state, &id) { Ok(row) => row, Err(r) => return r };
+    let Some(table) = state.volume_read_table.latest() else { return ApiError::internal("volume read table has not been published") };
+    match row["id"].as_str().and_then(|id| table.health.get(id)) {
+        Some(report) => Json(report.clone()).into_response(),
+        None => ApiError::not_found(format!("volume {id} not found")),
     }
 }
 
@@ -1746,20 +1852,12 @@ async fn volume_content(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let vol_id = match volume_key(&state, &id).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    if let Some(r) = refuse_secret(&state, vol_id, "read out over the API").await {
-        return r;
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let (vol_id, row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
+    if row["secret"].as_bool() == Some(true) {
+        return ApiError::conflict(format!("volume {} is secret: read out over the API", vol_id.0));
     }
-    let (h, dev) = {
-        let vm = state.volume_manager.lock().await;
-        match (vm.get_volume_handle(&vol_id), vm.get_volume(&vol_id)) {
-            (Some(h), Some(d)) => (h, d),
-            _ => return ApiError::not_found(format!("volume {} not found", vol_id.0)),
-        }
-    };
+    let dev: Arc<dyn BlockDevice> = h.clone();
     if !h.is_sealed() {
         return ApiError::conflict(format!(
             "volume {} is not sealed: its content could change under a reader",
@@ -2096,21 +2194,12 @@ async fn set_access(
 
 /// `GET /api/v1/volumes/{id}/access` — the setting and whether writes land.
 async fn get_access(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let vol_id = match resolve_volume(&state, &id).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let vm = state.volume_manager.lock().await;
-    match vm.access(&vol_id) {
-        Some(a) => Json(serde_json::json!({
-            "id": vol_id.0,
-            "access": a.to_string(),
-            "sealed": vm.is_sealed(&vol_id),
-            "writable": vm.writable(&vol_id),
-        }))
-        .into_response(),
-        None => ApiError::not_found(format!("volume {vol_id} not found")),
-    }
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let row = match published_row(&state, &id) { Ok(row) => row, Err(r) => return r };
+    Json(serde_json::json!({
+        "id": row["id"], "access": row["access"],
+        "sealed": row["sealed"], "writable": row["writable"],
+    })).into_response()
 }
 
 async fn unseal_volume(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -2530,14 +2619,10 @@ async fn get_attach(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
             .into_response();
         }
     }
-    // A UUID, or a name (#112).
-    let uuid = match volume_key(&state, &id).await {
-        Ok(v) => v.0,
-        Err(r) => return r,
-    };
-    if state.volume_manager.lock().await.get_volume(&VolumeId(uuid)).is_none() {
-        return ApiError::not_found(format!("volume {uuid} not found"));
-    }
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let row = match published_row(&state, &id) { Ok(row) => row, Err(r) => return r };
+    let uuid = Uuid::parse_str(row["id"].as_str().expect("published volume id"))
+        .expect("published volume UUID");
     let key = uuid.to_string();
     #[cfg(target_os = "linux")]
     if let Some(v) = state.vhost_exports.lock().await.info(uuid) {
@@ -3033,26 +3118,24 @@ async fn get_import(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
 /// `GET /api/v1/volumes/{id}/lineage` — the volume, its parent, and so on up;
 /// and the volumes cloned directly from it.
 async fn volume_lineage(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    // A UUID, or a name (#112).
-    let uuid = match volume_key(&state, &id).await {
-        Ok(v) => v.0,
-        Err(r) => return r,
-    };
-    let vm = state.volume_manager.lock().await;
-    let vol_id = VolumeId(uuid);
-    if vm.get_volume(&vol_id).is_none() {
-        return ApiError::not_found(format!("volume {uuid} not found"));
-    }
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let row = match published_row(&state, &id) { Ok(row) => row, Err(r) => return r };
+    let Some(table) = state.volume_read_table.latest() else { return ApiError::internal("volume read table has not been published") };
+    let uuid = row["id"].as_str().expect("published volume id");
     let mut ancestors = Vec::new();
-    for a in vm.lineage(&vol_id) {
-        let present = vm.get_volume(&a).is_some();
-        let name = match vm.get_volume_handle(&a) {
-            Some(h) => Some(h.name().await),
-            None => None,
-        };
-        ancestors.push(serde_json::json!({ "id": a.0, "name": name, "present": present, "sealed": vm.is_sealed(&a) }));
+    let mut current = Some(uuid.to_string());
+    while let Some(key) = current {
+        if ancestors.len() > 1024 || ancestors.iter().any(|a: &serde_json::Value| a["id"].as_str() == Some(key.as_str())) { break; }
+        let found = table.rows.iter().find(|r| r["id"].as_str() == Some(key.as_str()));
+        ancestors.push(serde_json::json!({
+            "id": key, "name": found.map(|r| &r["name"]), "present": found.is_some(),
+            "sealed": found.is_some_and(|r| r["sealed"].as_bool() == Some(true)),
+        }));
+        current = found.and_then(|r| r["parent"].as_str().map(str::to_string));
     }
-    let children: Vec<serde_json::Value> = vm.children(&vol_id).iter().map(|c| serde_json::json!({ "id": c.0 })).collect();
+    let mut children: Vec<serde_json::Value> = table.rows.iter().filter(|r| r["parent"].as_str() == Some(uuid))
+        .map(|r| serde_json::json!({ "id": r["id"] })).collect();
+    children.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Json(serde_json::json!({ "id": uuid, "lineage": ancestors, "children": children })).into_response()
 }
 
@@ -3691,26 +3774,18 @@ async fn read_volume_file(
 ) -> Response {
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "volumes", "method" => "read_files")
         .increment(1);
-    // A UUID, or a name (#112).
-    let uuid = match volume_key(&state, &id).await {
-        Ok(v) => v.0,
-        Err(r) => return r,
-    };
-    if let Some(r) = refuse_secret(&state, VolumeId(uuid), "file read out over the API").await {
-        return r;
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let (vol_id, row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
+    let uuid = vol_id.0;
+    if row["secret"].as_bool() == Some(true) {
+        return ApiError::conflict(format!("volume {uuid} is secret: file read out over the API"));
     }
     let path = match q.get("path") {
         Some(p) => p.clone(),
         None => return ApiError::bad_request("path is required"),
     };
 
-    let dev = {
-        let vm = state.volume_manager.lock().await;
-        match vm.get_volume(&VolumeId(uuid)) {
-            Some(d) => d,
-            None => return ApiError::not_found(format!("volume {uuid} not found")),
-        }
-    };
+    let dev: Arc<dyn BlockDevice> = h;
 
     // A directory reads as a listing; a file reads as its bytes. Base64 so a
     // binary file survives the trip.

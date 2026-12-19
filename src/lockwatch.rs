@@ -31,9 +31,9 @@ use std::panic::Location;
 use std::time::{Duration, Instant};
 
 /// A hold or a wait longer than this is logged when it ends.
-pub const HOLD_LOG: Duration = Duration::from_secs(1);
+pub const HOLD_LOG: Duration = Duration::from_millis(50);
 /// A hold longer than this is logged at WARN rather than INFO.
-pub const HOLD_WARN: Duration = Duration::from_secs(10);
+pub const HOLD_WARN: Duration = Duration::from_millis(50);
 /// A write hold this long is stuck (#752): the watchdog says so at ERROR,
 /// once a hold, with where it was taken.
 pub const WRITE_STUCK: Duration = Duration::from_secs(60);
