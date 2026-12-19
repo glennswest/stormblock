@@ -957,9 +957,7 @@ impl MetaV2 {
             if used >= self.layout.log_len {
                 break;
             }
-            if read_full(self.dev.as_ref(), self.base + self.layout.log_off + pos, &mut b).await.is_err() {
-                break;
-            }
+            read_full(self.dev.as_ref(), self.base + self.layout.log_off + pos, &mut b).await?;
             if b[0..8] != LOG_MAGIC
                 || u64::from_le_bytes(b[8..16].try_into().unwrap()) != self.nonce
                 || u64::from_le_bytes(b[16..24].try_into().unwrap()) != seq
@@ -974,9 +972,7 @@ impl MetaV2 {
             let mut rec = b.clone();
             if size > PAGE {
                 rec = vec![0u8; size as usize];
-                if read_full(self.dev.as_ref(), self.base + self.layout.log_off + pos, &mut rec).await.is_err() {
-                    break;
-                }
+                read_full(self.dev.as_ref(), self.base + self.layout.log_off + pos, &mut rec).await?;
             }
             let mut c = rec[0..32].to_vec();
             c.extend_from_slice(&rec[LOG_HEADER..LOG_HEADER + len]);
@@ -2183,6 +2179,10 @@ mod tests {
         assert!(store.overlay.is_empty(), "failed log append cannot become visible");
         dev.short_write_at.store(u64::MAX, Ordering::Relaxed);
         store.append(vec![Op::Put(k(1, 1), vec![1])]).await.unwrap();
+        dev.short_read_at.store(store.layout.log_off, Ordering::Relaxed);
+        let failure = MetaV2::open(dev.clone(), 0, size).await.err().expect("short log read fails recovery");
+        assert!(failure.to_string().contains("short metadata read"));
+        dev.short_read_at.store(u64::MAX, Ordering::Relaxed);
         dev.short_write_at.store(PAGE, Ordering::Relaxed);
         assert!(store.checkpoint().await.unwrap_err().to_string().contains("short write"));
         assert!(!store.overlay.is_empty(), "failed checkpoint keeps its pending record");
