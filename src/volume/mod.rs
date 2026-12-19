@@ -6258,6 +6258,105 @@ mod redundancy_tests {
     }
 
     #[tokio::test]
+    async fn sealed_mirror_rebuild_copies_current_device_bytes() {
+        let d = dir();
+        let slot = 4096;
+        let mut mgr = VolumeManager::with_data_dir(slot, d.join("meta")).unwrap();
+        let path = d.join("cached-source.bin");
+        let inner: Arc<dyn BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(path.to_str().unwrap(), 8 * 1024 * 1024).await.unwrap(),
+        );
+        let cached = Arc::new(CachedLeg {
+            inner: inner.clone(),
+            stale_at: std::sync::atomic::AtomicU64::new(u64::MAX),
+        });
+        mgr.add_slab(Slab::format(cached.clone(), slot, StorageTier::Hot).await.unwrap()).await;
+        let id = mgr.create_volume_any("sealed", slot).await.unwrap();
+        mgr.get_volume(&id).unwrap().write(0, &[1; 4096]).await.unwrap();
+        mgr.seal_volume(id, None).await.unwrap();
+        let source = mgr.gem().read().await.lookup(id, 0).unwrap().primary();
+        let at = mgr.registry().read().await.get(&source.slab_id).unwrap()
+            .slot_device_and_offset(source.slot_idx, 0).unwrap().1;
+        inner.write(at, &[2; 4096]).await.unwrap();
+        inner.flush().await.unwrap();
+        cached.stale_at.store(at, std::sync::atomic::Ordering::SeqCst);
+
+        let (target, _) = file_slab(&d, "rebuild-target", slot).await;
+        mgr.add_slab(target).await;
+        mgr.set_redundancy(id, RedundancyPolicy::mirror(2)).await.unwrap();
+        let report = mgr.resync_volume(id, false).await.unwrap();
+        assert_eq!(report.legs_added, 1, "{report:?}");
+        let new = mgr.gem().read().await.lookup(id, 0).unwrap().legs()
+            .find(|leg| *leg != source).unwrap();
+        let reg = mgr.registry().read().await;
+        let mut copied = [0u8; 4096];
+        reg.get(&new.slab_id).unwrap().read_slot(new.slot_idx, 0, &mut copied).await.unwrap();
+        assert_eq!(copied, [2; 4096], "rebuild must copy the current physical bytes");
+        drop(reg);
+        let scrubbed = mgr.get_volume_handle(&id).unwrap().scrub(
+            &crate::volume::thin::scrub::ScrubOptions::default(), || false, |_, _| {},
+        ).await;
+        assert_eq!(scrubbed.mirror_mismatches, 0, "scrub must compare current physical bytes");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn sealed_parity_rebuild_hashes_current_member_bytes() {
+        let d = dir();
+        let slot = 4096;
+        let mut mgr = VolumeManager::with_data_dir(slot, d.join("meta")).unwrap();
+        let mut devices = HashMap::new();
+        for name in ["a", "b", "c", "d"] {
+            let path = d.join(format!("{name}.bin"));
+            let inner: Arc<dyn BlockDevice> = Arc::new(
+                FileDevice::open_with_capacity(path.to_str().unwrap(), 8 * 1024 * 1024).await.unwrap(),
+            );
+            let cached = Arc::new(CachedLeg {
+                inner: inner.clone(),
+                stale_at: std::sync::atomic::AtomicU64::new(u64::MAX),
+            });
+            let slab = Slab::format(cached.clone(), slot, StorageTier::Hot).await.unwrap();
+            devices.insert(slab.slab_id(), (inner, cached));
+            mgr.add_slab(slab).await;
+        }
+        let id = mgr.create_volume_with(
+            "sealed-parity", slot * 2,
+            CreateOptions::redundant(RedundancyPolicy::parity(2, 1)),
+        ).await.unwrap();
+        let handle = mgr.get_volume_handle(&id).unwrap();
+        handle.write(0, &[1; 4096]).await.unwrap();
+        handle.write(slot, &[2; 4096]).await.unwrap();
+        handle.flush().await.unwrap();
+        mgr.seal_volume(id, None).await.unwrap();
+        let (data, lost) = {
+            let gem = mgr.gem().read().await;
+            (gem.lookup(id, 0).unwrap().primary(), gem.lookup_parity(id, 0).unwrap().legs[0])
+        };
+        let at = mgr.registry().read().await.get(&data.slab_id).unwrap()
+            .slot_device_and_offset(data.slot_idx, 0).unwrap().1;
+        let (inner, cached) = devices.get(&data.slab_id).unwrap();
+        inner.write(at, &[4; 4096]).await.unwrap();
+        inner.flush().await.unwrap();
+        cached.stale_at.store(at, std::sync::atomic::Ordering::SeqCst);
+        let scrubbed = handle.scrub(
+            &crate::volume::thin::scrub::ScrubOptions::default(), || false, |_, _| {},
+        ).await;
+        assert_eq!(scrubbed.parity_mismatches, 1, "scrub must see current physical data");
+        mgr.distrust_slab(lost.slab_id).await;
+
+        let report = mgr.resync_volume(id, false).await.unwrap();
+        assert_eq!(report.unrecoverable, 0, "{report:?}");
+        let rebuilt = mgr.gem().read().await.lookup_parity(id, 0).unwrap().legs[0];
+        assert_ne!(rebuilt, lost);
+        let reg = mgr.registry().read().await;
+        let mut parity = [0u8; 4096];
+        reg.get(&rebuilt.slab_id).unwrap().read_slot(rebuilt.slot_idx, 0, &mut parity).await.unwrap();
+        assert_eq!(parity, [4 ^ 2; 4096], "parity must use the current source bytes");
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
     async fn failed_seal_persist_keeps_the_volume_write_protected() {
         let d = dir();
         let slot = 4096;

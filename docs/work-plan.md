@@ -9,6 +9,11 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Sealed mirror and parity resync now read source legs uncached before
+  publishing replacement data or parity. Mirror and parity scrubs compare
+  uncached physical bytes, as does an explicit selected-leg repair.
+  Regressions put stale bytes in a lower read cache and check rebuilt legs
+  and scrub verdicts against current device bytes.
 - Release, golden and volume content streams now hold the seal gate around
   each physical chunk read, so deletion waits before reclaiming its slots.
   A queued read fails after deletion rather than serving a reused slot.

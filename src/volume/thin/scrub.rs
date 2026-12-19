@@ -173,7 +173,7 @@ impl ThinVolumeHandle {
         let mut copies: Vec<(Leg, Vec<u8>)> = Vec::with_capacity(legs.len());
         for leg in legs {
             let mut buf = vec![0u8; self.slot_size as usize];
-            match self.read_leg(leg, 0, &mut buf).await {
+            match self.read_leg_with_cache(leg, 0, &mut buf, false).await {
                 Ok(()) => {
                     report.bytes += self.slot_size;
                     copies.push((leg, buf));
@@ -272,7 +272,7 @@ impl ThinVolumeHandle {
         let group = { self.gem.read().await.lookup_parity(self.id, stripe).cloned() };
         let Some(g) = group else { return };
         report.stripes += 1;
-        let members = match self.assemble_stripe(stripe, width).await {
+        let members = match self.assemble_stripe_with_cache(stripe, width, false).await {
             Ok(m) => m,
             Err(e) => {
                 report.unreadable += 1;
@@ -288,7 +288,7 @@ impl ThinVolumeHandle {
                 continue;
             }
             let mut have = vec![0u8; self.slot_size as usize];
-            if let Err(e) = self.read_leg(*leg, 0, &mut have).await {
+            if let Err(e) = self.read_leg_with_cache(*leg, 0, &mut have, false).await {
                 report.unreadable += 1;
                 self.mark_failed(leg.slab_id, &e);
                 report.find(ScrubFinding { kind: "unreadable".into(), extent: None, stripe: Some(stripe), legs: vec![leg_name(leg)], action: format!("reported: {e}") });
@@ -341,7 +341,7 @@ impl ThinVolumeHandle {
             .find(|l| l.slab_id == from)
             .ok_or_else(|| format!("extent {vext} has no leg on slab {}", from.0))?;
         let mut good = vec![0u8; self.slot_size as usize];
-        self.read_leg(source, 0, &mut good).await.map_err(|e| format!("reading the chosen leg: {e}"))?;
+        self.read_leg_with_cache(source, 0, &mut good, false).await.map_err(|e| format!("reading the chosen leg: {e}"))?;
         let mut wrote = 0;
         for leg in legs.into_iter().filter(|l| *l != source && !self.is_failed(l.slab_id)) {
             self.write_leg(leg, 0, &good).await.map_err(|e| format!("{}: {e}", leg_name(&leg)))?;

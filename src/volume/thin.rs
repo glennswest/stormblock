@@ -3102,7 +3102,9 @@ impl ThinVolumeHandle {
         let mut data = vec![0u8; self.slot_size as usize];
         let mut got = false;
         for leg in &healthy {
-            if self.read_leg(*leg, 0, &mut data).await.is_ok() {
+            // A sealed volume's replacement leg must contain the current
+            // device bytes, even when a lower layer has a stale read cache.
+            if self.read_leg_with_cache(*leg, 0, &mut data, !self.is_sealed()).await.is_ok() {
                 got = true;
                 break;
             }
@@ -3346,7 +3348,7 @@ impl ThinVolumeHandle {
         let _seal = self.snap_gate.read().await;
         let _s = self.shard(stripe).lock().await;
         let _f = self.fenced_stripe(stripe, width).await;
-        let members = match self.assemble_stripe(stripe, width).await {
+        let members = match self.assemble_stripe_with_cache(stripe, width, !self.is_sealed()).await {
             Ok(m) => m,
             Err(e) => {
                 out.unrecoverable += 1;
