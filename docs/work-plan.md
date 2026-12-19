@@ -6,6 +6,8 @@
   existing legs of a sealed volume. They now report the mismatch or refuse
   repair while sealed; missing-leg rebuild remains available. Regression
   tests check the sealed legs' bytes after mirror and parity repair requests.
+- Tier relocation now copies current uncached bytes while holding the seal
+  gate, so it cannot publish a stale cached slot as the sealed volume's leg.
 - The remaining source audit found that digest GET and stormdist export/reuse
   trusted a cached hash even when physical bytes could change under a seal.
   They now read current bytes and reject seal or handle replacement during

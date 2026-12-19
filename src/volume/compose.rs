@@ -352,6 +352,38 @@ mod tests {
         (vm, ids[0], ids[1], paths)
     }
 
+    #[tokio::test]
+    async fn retiering_a_sealed_volume_copies_current_leg_bytes_not_cached_bytes() {
+        let (mut vm, hot, cool, paths) = two_tiers().await;
+        let id = golden(&mut vm, "sealed.golden", SLOT, 0xAA).await;
+        let h = vm.get_volume_handle(&id).unwrap();
+        h.set_sealed(true);
+
+        // A sealed read retains the old slot. Simulate damage to the device
+        // below that cache; relocation must copy the device, not its cache.
+        let mut cached = vec![0u8; 4096];
+        h.read(4096, &mut cached).await.unwrap();
+        assert!(cached.iter().all(|&b| b == 0xAA));
+        let source = vm.gem().read().await.lookup(id, 0).unwrap().primary();
+        assert_eq!(source.slab_id, hot);
+        {
+            let reg = vm.registry().read().await;
+            let slab = reg.get(&hot).unwrap();
+            slab.write_slot(source.slot_idx, 4096, &vec![0xEE; 512]).await.unwrap();
+            slab.device().flush().await.unwrap();
+        }
+
+        let report = vm.retier_volume(id, StorageTier::Cool).await.unwrap();
+        assert_eq!(report.destination, cool);
+        assert_eq!(report.moved, 1);
+        let moved = vm.gem().read().await.lookup(id, 0).unwrap().primary();
+        let mut current = vec![0u8; 512];
+        vm.registry().read().await.get(&cool).unwrap().read_slot(moved.slot_idx, 4096, &mut current).await.unwrap();
+        assert!(current.iter().all(|&b| b == 0xEE), "relocation published stale cached bytes");
+
+        for path in paths { let _ = std::fs::remove_file(path); }
+    }
+
     /// The demotion rule, which is the whole reason tiering exists here.
     ///
     /// An old image and a new one share some content. Demoting the old one must

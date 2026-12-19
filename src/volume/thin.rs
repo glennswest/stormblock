@@ -2098,6 +2098,10 @@ impl ThinVolumeHandle {
     /// fast one.
     pub async fn relocate_extent(&self, vext_idx: u64, dest: SlabId) -> DriveResult<Relocated> {
         self.resident().await?;
+        // Retiering may replace the only mapped leg of a sealed volume. Keep
+        // the seal stable and copy the device's current bytes, never a cached
+        // slot image that could predate a physical change.
+        let _seal = self.snap_gate.read().await;
         let loc = {
             let gem = self.gem.read().await;
             gem.lookup(self.id, vext_idx)
@@ -2119,7 +2123,7 @@ impl ThinVolumeHandle {
         }
 
         let shared = loc.ref_count > 1;
-        let data = self.read_full(vext_idx, &loc).await.ok_or_else(|| {
+        let data = self.read_full_with_cache(vext_idx, &loc, false).await.ok_or_else(|| {
             DriveError::Other(anyhow::anyhow!(
                 "extent {vext_idx} of volume {} could not be read, so it is not \
                  going to be relocated",
