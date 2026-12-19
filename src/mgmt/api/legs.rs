@@ -104,7 +104,9 @@ pub async fn volume_legs(
     let Some(handle) = handle else {
         return ApiError::not_found(format!("volume {} not found", id.0));
     };
-    let failed = handle.health().await.failed_slabs;
+    // Health recomputes from GEM; the trusted-slab set is already kept on
+    // the handle and is the only part this response needs.
+    let failed = handle.failed_slabs();
     let extent_bytes = handle.extent_size();
     let Some(details) = super::volumes::published_details(&state, &[id]).await else {
         return ApiError::internal("volume leg view has not been published");

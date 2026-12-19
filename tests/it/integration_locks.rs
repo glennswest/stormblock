@@ -1072,7 +1072,15 @@ async fn detailed_volume_reads_use_the_last_complete_map_while_writers_hold_glob
     for (url, expected) in [(&diff_url, "changed_bytes"), (&legs_url, "extents")] {
         let reply = tokio::time::timeout(Duration::from_millis(500), c.get(url).send()).await
             .unwrap_or_else(|_| panic!("{expected} waited on a global writer")).unwrap();
-        assert_eq!(reply.status(), 200, "{expected}: {}", reply.text().await.unwrap());
+        assert_eq!(reply.status(), 200, "{expected} returned an error");
+        let body: serde_json::Value = tokio::time::timeout(Duration::from_millis(500), reply.json()).await
+            .unwrap_or_else(|_| panic!("{expected} body waited on a global writer")).unwrap();
+        if expected == "extents" {
+            assert_eq!(body["extents"][0]["extent"], 1, "{body}");
+            assert_eq!(body["extents"][0]["legs"][0]["state"], "ok", "{body}");
+        } else {
+            assert_eq!(body["changed_bytes"], 2 * DEFAULT_EXTENT_SIZE, "{body}");
+        }
     }
     drop(map);
     drop(manager);
