@@ -268,9 +268,17 @@ impl SlotTable {
     /// device in large pieces (not through the cache). For restore and the
     /// collector, which want the whole table once.
     pub async fn scan(&self, total: u64) -> DriveResult<Vec<(u64, Slot)>> {
+        let mut out = Vec::new();
+        self.scan_with(total, |idx, slot| out.push((idx, slot))).await?;
+        Ok(out)
+    }
+
+    /// Scan without retaining every occupied entry. Slab open builds its
+    /// free map directly from this stream, so a parallel restart of many
+    /// full slabs does not hold one huge vector per in-flight scan (#307).
+    pub async fn scan_with(&self, total: u64, mut visit: impl FnMut(u64, Slot) + Send) -> DriveResult<()> {
         const PIECE: u64 = 4 << 20;
         let want = (total * SLOT_ENTRY_BYTES).min(self.limit);
-        let mut out = Vec::new();
         let mut at = 0u64;
         while at < want {
             let n = PIECE.min(want - at);
@@ -282,13 +290,13 @@ impl SlotTable {
                 }
                 if let Some(slot) = Slot::from_bytes(e) {
                     if slot.state != super::slab::SlotState::Free {
-                        out.push(((at / SLOT_ENTRY_BYTES) + i as u64, slot));
+                        visit((at / SLOT_ENTRY_BYTES) + i as u64, slot);
                     }
                 }
             }
             at += n;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Pages cached, for tests and the footprint example.

@@ -1455,15 +1455,19 @@ impl Slab {
             header.data_offset,
         ));
 
-        // The table in one pass, kept nowhere but in the free map (#155).
+        // The table in one pass. Keep only a small occupied list for immediate
+        // adoption; a full slab's open must not retain millions of records
+        // per in-flight scan (#307).
+        const OPEN_VIEW_LIMIT: usize = 65_536;
         let mut free_bitmap = super::freemap::FreeMap::new(total_slots, true);
         let mut pending = Pending::default();
         let mut used = 0u64;
-        let opened = table.scan(total_slots as u64).await?;
-        for (i, slot) in &opened {
-            let i = *i as usize;
+        let mut opened = Vec::new();
+        let mut cacheable = true;
+        table.scan_with(total_slots as u64, |i, slot| {
+            let i = i as usize;
             if i >= total_slots {
-                continue;
+                return;
             }
             free_bitmap.set(i, false);
             used += 1;
@@ -1473,8 +1477,17 @@ impl Slab {
                 pending.erasing.insert(i as u64, (level, slot.volume_id));
                 *pending.erasing_by_volume.entry(slot.volume_id).or_default() += 1;
             }
-        }
+            if cacheable {
+                if opened.len() < OPEN_VIEW_LIMIT {
+                    opened.push((i as u64, slot));
+                } else {
+                    opened.clear();
+                    cacheable = false;
+                }
+            }
+        }).await?;
         let free_count = total_slots as u64 - used;
+        let opened_epoch = table.epoch();
 
         let id = SlabId(header.slab_uuid);
         let tier = header.tier;
@@ -1486,7 +1499,7 @@ impl Slab {
             tier,
             free_bitmap,
             table,
-            opened_view: Arc::new(std::sync::Mutex::new(Some((0, opened)))),
+            opened_view: Arc::new(std::sync::Mutex::new(cacheable.then_some((opened_epoch, opened)))),
             free_count,
             commit,
             pending: Arc::new(std::sync::Mutex::new(pending)),

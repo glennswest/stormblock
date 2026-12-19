@@ -4,8 +4,9 @@
 
 The engine now opens configured drives and their slabs with a 64-way bound,
 then merges the entire found set before volume adoption. The first restore
-view consumes each slab's occupied-slot scan when its table epoch has not
-changed; concurrent table-view reads cover different slabs. Per-slab timing
+view consumes a small occupied-slot scan when its table epoch has not
+changed; full slabs stream directly into the free map without retaining an
+unbounded list. Concurrent table-view reads cover different slabs. Per-slab timing
 is logged. The normal management listener binds before discovery and answers
 startup health with the paths being scanned, while non-health routes return
 503 until adoption and serving have completed. The startup-router regression
