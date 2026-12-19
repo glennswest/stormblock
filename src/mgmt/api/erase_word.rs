@@ -76,7 +76,7 @@ async fn write_pending_unlocked(state: &AppState, p: &Pending) -> Result<(), Str
 
 async fn durable_pending(state: &AppState) -> Result<Option<Pending>, String> {
     let store = state.state_store.get().ok_or("no state volume")?;
-    store.get(ew::PENDING).await.map(|bytes|
+    store.try_get(ew::PENDING).await.map_err(|e| e.to_string())?.map(|bytes|
         serde_json::from_slice(&bytes).map_err(|e| format!("reading durable erase word: {e}"))
     ).transpose()
 }
@@ -125,7 +125,14 @@ async fn appliance(state: &AppState) -> bool {
 async fn status(State(state): State<Arc<AppState>>) -> Response {
     // The local file is staged before the state-volume write. Only the
     // latter is what the next boot will read and what GET may call pending.
-    let word: Option<Pending> = durable_pending(&state).await.ok().flatten();
+    let word = if state.state_store.get().is_some() {
+        match durable_pending(&state).await {
+            Ok(word) => word,
+            Err(e) => return answer(StatusCode::INTERNAL_SERVER_ERROR, "word", format!("durable erase-word status is unreadable: {e}")),
+        }
+    } else {
+        None
+    };
     let record: Record = read_json(&state, ew::RECORD).unwrap_or_default();
     let last: Option<Last> = read_json(&state, ew::LAST);
     Json(json!({
@@ -146,8 +153,10 @@ async fn last_outcome(State(state): State<Arc<AppState>>) -> Response {
     let Some(store) = state.state_store.get() else {
         return answer(StatusCode::NOT_FOUND, "no_outcome", "this engine has no state volume".into());
     };
-    let Some(bytes) = store.get(ew::LAST).await else {
-        return answer(StatusCode::NOT_FOUND, "no_outcome", "no erase-word boot outcome is recorded".into());
+    let bytes = match store.try_get(ew::LAST).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return answer(StatusCode::NOT_FOUND, "no_outcome", "no erase-word boot outcome is recorded".into()),
+        Err(e) => return answer(StatusCode::INTERNAL_SERVER_ERROR, "outcome", format!("reading durable erase-word outcome: {e}")),
     };
     match serde_json::from_slice::<Last>(&bytes) {
         Ok(last) => Json(json!({"at": last.at, "outcome": last.outcome})).into_response(),

@@ -162,13 +162,26 @@ impl StateStore {
     /// exported anything has no export table, and that is an ordinary state to
     /// be in rather than a fault.
     pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.try_get(key).await.ok().flatten()
+    }
+
+    /// Read a key while preserving a device or filesystem failure. Callers
+    /// answering whether a destructive request was saved must distinguish an
+    /// absent record from a record they could not read.
+    pub async fn try_get(&self, key: &str) -> Result<Option<Vec<u8>>, StateError> {
         match &self.backing {
-            Backing::Dir(dir) => std::fs::read(dir.join(key)).ok(),
+            Backing::Dir(dir) => match std::fs::read(dir.join(key)) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(StateError::Io(e)),
+            },
             Backing::Volume(dev) => {
                 let path = format!("{ROOT}/{key}");
                 match crate::fs::files::exists(dev, &path).await {
-                    Ok(true) => crate::fs::files::read_file(dev, &path).await.ok(),
-                    _ => None,
+                    Ok(true) => crate::fs::files::read_file(dev, &path).await
+                        .map(Some).map_err(|e| StateError::Fs(format!("reading {key}: {e}"))),
+                    Ok(false) => Ok(None),
+                    Err(e) => Err(StateError::Fs(format!("checking {key}: {e}"))),
                 }
             }
         }
@@ -336,6 +349,18 @@ mod tests {
         assert_eq!(again.get(VOLUMES).await.unwrap(), vec![7, 7, 7]);
         assert_eq!(again.keys().await, vec!["luns.json".to_string(), VOLUMES.to_string()]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_durable_read_distinguishes_missing_from_unreadable() {
+        let dir = temp("read-error");
+        let s = StateStore::in_dir(&dir);
+        assert!(matches!(s.try_get("word.json").await, Ok(None)));
+        let file = dir.join("occupied");
+        std::fs::write(&file, b"x").unwrap();
+        let broken = StateStore::in_dir(&file);
+        assert!(matches!(broken.try_get("word.json").await, Err(StateError::Io(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

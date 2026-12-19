@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #820 and #821, distinguish an absent erase word or boot outcome from a failed state-volume read. Full status, retry and the open last-outcome GET report an unreadable durable record as an error instead of falsely reporting no pending word or no outcome.
 - **fix:** #793, #826 and #827, retire idle detail-map comparison groups after 60 seconds so arbitrary snapshot `base` pairs do not retain map copies indefinitely; active pair and legs views continue refreshing.
 - **fix:** #793, #826 and #827, bound detailed-read publication to one requested volume or snapshot comparison pair per extent-map guard; unrelated detailed requests no longer extend one global hold. A snapshot diff still compares both maps from one consistent copy.
 - **fix:** #827, the legs GET reads the handle's failed-slab set directly; recomputing volume health still entered the global extent map after the detail-map publication. The lock-held regression now consumes and checks the response body.

@@ -1,5 +1,11 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #793, #751, #820, #821
+
+- **#793:** The published list and detailed-read source is on main through `2393ee1e`. A direct registered-GET scan over `src/mgmt/api` found no remaining request-time manager or extent-map lock acquisitions; the pvetest2/forge1 workload proof remains open. Build VM provenance and test-machine release state are tracked in stormcentral#2230 and #2299.
+- **#751:** Still routed behind stormupdate#91; a stormd-style golden swap cannot safely replace this boot-unit engine.
+- **#820 and #821:** The status, retry and open last-outcome routes now distinguish a missing durable record from an unreadable state volume. A failed read answers an error, so a timed-out PUT caller is not told falsely that no word is pending. `StateStore::try_get` preserves read errors; the previous optional `get` contract remains for callers that only need best-effort state. Unit and API regressions cover a missing record and an unreadable backing path.
+
 ## Batch 2026-12-19: #793, #826, #827
 
 - **#793:** Re-read the P0 acceptance and earlier source claims. List and placement still read the asynchronous table, and the 10,000-volume/1,000-drive synthetic read test is in source. This batch bounds the detailed publisher's extent-map hold to one requested volume or comparison pair, so increasing the set of detailed readers cannot make one global guard grow with all of them. The 50 ms lockwatch threshold remains active. The P0 still requires a passing build, image boot, short test run, and pvetest2/forge1 concurrent-workload p99 proof before closure.

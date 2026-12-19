@@ -249,9 +249,14 @@ why, or `ERASE: done`. It is also recorded in `stormblock-state`, where
 - `word`: the word waiting from the API, `pending` until a boot takes it
   (`ran`).
 
+A failed read of the durable word answers 500, not `pending: false`; a
+timed-out PUT's caller must be able to distinguish a missing word from a
+state-volume read failure. A retry of the same id is safe after a read failure.
+
 After recovery the apiserver may stay down. `GET /api/v1/erase-word/last`
 is open and reads the durable state-volume record directly, answering only
-`{"at":1234,"outcome":"done"}` (or 404 when no result exists). It exposes
+`{"at":1234,"outcome":"done"}` (or 404 when no result exists, 500 when the
+state volume cannot be read). It exposes
 neither the word nor its id, source or reason. The full GET, PUT and DELETE
 still require credentials; PUT and DELETE retain their destructive review.
 

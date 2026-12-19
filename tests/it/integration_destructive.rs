@@ -1413,6 +1413,20 @@ async fn erase_word_last_is_readable_with_the_apiserver_down() {
     assert_eq!(call(&n, M::DELETE, "/erase-word", None, None).await, 401);
 }
 
+#[tokio::test]
+async fn erase_word_reads_report_an_unreadable_durable_store() {
+    use reqwest::Method as M;
+    let n = node(false, None).await;
+    let dir = TempDir::new().unwrap();
+    let occupied = dir.path().join("occupied");
+    std::fs::write(&occupied, b"x").unwrap();
+    let _ = n.state.state_store.set(Arc::new(stormblock::state::StateStore::in_dir(&occupied)));
+    assert_eq!(call(&n, M::GET, "/erase-word", Some(ADMIN), None).await, 500);
+    assert_eq!(call(&n, M::GET, "/erase-word/last", None, None).await, 500);
+    assert_eq!(call(&n, M::PUT, "/erase-word", Some(ADMIN),
+        Some(json!({"volume": "stormcert-data", "id": "retry"}))).await, 500);
+}
+
 /// #709 (finding d893aaefa0ff): a Volume patched on the engine's kube
 /// surface is the admin's, as the REST `…/seal` and PATCH are. The node token
 /// can neither open a golden again (`sealed: false`), nor seal a live volume,
