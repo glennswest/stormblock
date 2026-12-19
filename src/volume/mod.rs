@@ -707,12 +707,55 @@ impl VolumeManager {
         }
     }
 
+    /// Read a golden's slot entries without holding either global guard.
+    /// A short registry read validates the table epochs and combines pending
+    /// in-memory entries with the preread device entries (#825).
+    async fn golden_slot_snapshot(
+        registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
+        legs: &[(u64, gem::Leg)],
+    ) -> Result<Vec<(u64, gem::Leg, Option<crate::drive::slab::Slot>, Option<u64>)>, String> {
+        let tables: HashMap<SlabId, (Arc<crate::drive::slottable::SlotTable>, Vec<u64>)> = {
+            let reg = registry.read().await;
+            let mut tables = HashMap::new();
+            for (_, leg) in legs {
+                if let Some(slab) = reg.get(&leg.slab_id) {
+                    tables.entry(leg.slab_id).or_insert_with(|| (slab.table(), Vec::new())).1.push(leg.slot_idx);
+                }
+            }
+            tables
+        };
+        for _ in 0..3 {
+            let mut preread = HashMap::with_capacity(tables.len());
+            for (id, (table, slots)) in &tables {
+                let pre = table.read_many(slots).await
+                    .map_err(|e| format!("golden slot table on slab {}: {e}", id.0))?;
+                preread.insert(*id, pre);
+            }
+            let reg = registry.read().await;
+            if preread.iter().any(|(id, pre)| reg.get(id).is_none_or(|slab|
+                pre.epoch != slab.table().epoch() || pre.epoch % 2 != 0)) {
+                continue;
+            }
+            let snapshot: Vec<_> = legs.iter().map(|(vext, leg)| {
+                let pre = preread.get(&leg.slab_id);
+                let slot = reg.get(&leg.slab_id).and_then(|slab| pre
+                    .and_then(|pre| slab.get_slot_preread(leg.slot_idx, pre)));
+                (*vext, *leg, slot, pre.map(|pre| pre.epoch))
+            }).collect();
+            if preread.iter().any(|(id, pre)| reg.get(id).is_none_or(|slab|
+                pre.epoch != slab.table().epoch())) {
+                continue;
+            }
+            return Ok(snapshot);
+        }
+        Err("golden slot table changed during three off-lock reads".into())
+    }
+
     /// Set right each slot a golden maps that its slab records as another
-    /// volume's with a count of one (#760): with every map in memory and the
-    /// maps and the table locked, a slot two or more maps name gets that
-    /// count; one only the golden names is given back to the golden (what a
-    /// restore's reclaim does, #370). Counts are only raised: a count too
-    /// high costs a needless copy, never data. Returns the slots repaired.
+    /// volume's with a count of one (#760): a slot two or more maps name gets
+    /// that count; one only the golden names is given back to the golden
+    /// (what a restore's reclaim does, #370). Counts are only raised: a
+    /// count too high costs a needless copy, never data.
     async fn repair_golden_slots(
         gem: &Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
         registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
@@ -728,17 +771,10 @@ impl VolumeManager {
             }
         };
         let mut bad: Vec<(u64, gem::Leg, crate::drive::slab::Slot, u64)> = Vec::new();
-        {
-            let reg = registry.read().await;
-            for (vext, leg) in legs {
-                let Some(slab) = reg.get(&leg.slab_id) else { continue };
-                let epoch = slab.table().epoch();
-                if let Some(s) = slab.get_slot(leg.slot_idx).await {
-                    if slab.table().epoch() == epoch && s.state.is_owned()
-                        && !(lineage.contains(&s.volume_id) || s.ref_count >= 2) {
-                        bad.push((vext, leg, s, epoch));
-                    }
-                }
+        for (vext, leg, slot, epoch) in Self::golden_slot_snapshot(registry, &legs).await? {
+            if let (Some(s), Some(epoch)) = (slot.filter(|s| s.state.is_owned()
+                && !(lineage.contains(&s.volume_id) || s.ref_count >= 2)), epoch) {
+                bad.push((vext, leg, s, epoch));
             }
         }
         let named = {
@@ -782,15 +818,15 @@ impl VolumeManager {
             };
             legs
         };
-        let reg = registry.read().await;
+        let slots = Self::golden_slot_snapshot(registry, &legs).await?;
         let mut bad = Vec::new();
         // Slots no longer allocated at all (#487): let go while the golden
         // still maps them. Secure delete overwrites a freed slot (#286), so
         // a restart does not give these back.
         let mut released = Vec::new();
-        for (vext, leg) in legs {
-            let Some(slab) = reg.get(&leg.slab_id) else { continue };
-            match slab.get_slot(leg.slot_idx).await {
+        for (vext, _leg, slot, epoch) in slots {
+            if epoch.is_none() { continue; }
+            match slot {
                 Some(s) if s.state.is_owned() => {
                     if !(lineage.contains(&s.volume_id) || s.ref_count >= 2) {
                         bad.push(vext);
@@ -5190,6 +5226,8 @@ mod tests {
         inner: Arc<dyn crate::drive::BlockDevice>,
         slow: Arc<std::sync::atomic::AtomicBool>,
         writing: Arc<std::sync::atomic::AtomicBool>,
+        slow_reads: Arc<std::sync::atomic::AtomicBool>,
+        reading: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -5200,6 +5238,10 @@ mod tests {
         fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
         fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
         async fn read(&self, offset: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            if self.slow_reads.load(std::sync::atomic::Ordering::Acquire) {
+                self.reading.store(true, std::sync::atomic::Ordering::Release);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
             self.inner.read(offset, buf).await
         }
         async fn write(&self, offset: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> {
@@ -5227,8 +5269,10 @@ mod tests {
         );
         let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reading = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dev: Arc<dyn crate::drive::BlockDevice> = Arc::new(SlowRepairWrites {
-            inner: file, slow: slow.clone(), writing: writing.clone(),
+            inner: file, slow: slow.clone(), writing: writing.clone(), slow_reads, reading,
         });
         let mut slab = Slab::format(dev, 4096, StorageTier::Hot).await.unwrap();
         let golden = VolumeId::new();
@@ -5259,6 +5303,53 @@ mod tests {
         assert_eq!(task.await.unwrap().unwrap(), 1);
         let reg = registry.read().await;
         assert_eq!(reg.get(&slab_id).unwrap().get_slot(slot).await.unwrap().volume_id, golden);
+    }
+
+    #[tokio::test]
+    async fn golden_slot_read_does_not_hold_registry() {
+        use crate::drive::slab::Slab;
+        use crate::drive::filedev::FileDevice;
+        use crate::placement::topology::StorageTier;
+        let dir = tempfile::tempdir().unwrap();
+        let file: Arc<dyn crate::drive::BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(dir.path().join("slab.bin").to_str().unwrap(), 64 << 20)
+                .await.unwrap(),
+        );
+        let slow_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dev: Arc<dyn crate::drive::BlockDevice> = Arc::new(SlowRepairWrites {
+            inner: file,
+            slow: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            writing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            slow_reads: slow_reads.clone(),
+            reading: reading.clone(),
+        });
+        let mut slab = Slab::format(dev.clone(), 4096, StorageTier::Hot).await.unwrap();
+        let volume = VolumeId::new();
+        let slot = slab.allocate(volume, 0).await.unwrap();
+        // Reopen with an empty page cache so the snapshot must reach the
+        // device rather than answer from the allocation's cached page.
+        let slab = Slab::open(dev).await.unwrap();
+        let slab_id = slab.slab_id();
+        let mut registry = SlabRegistry::new();
+        registry.add(slab);
+        let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(registry));
+        slow_reads.store(true, std::sync::atomic::Ordering::Release);
+        let task = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                VolumeManager::golden_slot_snapshot(&registry, &[(0, gem::Leg::new(slab_id, slot))]).await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !reading.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("snapshot did not reach slow table read");
+        let guard = tokio::time::timeout(std::time::Duration::from_millis(100), registry.read()).await
+            .expect("registry reader waited for golden slot-table read");
+        drop(guard);
+        assert_eq!(task.await.unwrap().unwrap()[0].2.as_ref().unwrap().volume_id, volume);
     }
 
     /// #476: a disk whose records name a slab that is not attached drops

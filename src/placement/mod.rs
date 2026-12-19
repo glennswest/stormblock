@@ -176,6 +176,27 @@ async fn cancel_unpublished_destinations(
     }
 }
 
+async fn source_owner_offlock(
+    registry: &crate::lockwatch::TrackedRwLock<SlabRegistry>,
+    source: Leg,
+) -> Result<Option<(VolumeId, u64)>, PlacementError> {
+    let Some(table) = registry.read().await.get(&source.slab_id).map(|s| s.table()) else {
+        return Ok(None);
+    };
+    for _ in 0..3 {
+        let pre = table.read_many(&[source.slot_idx]).await.map_err(|e| PlacementError::ReadFailed {
+            slab_id: source.slab_id, slot_idx: source.slot_idx, error: e.to_string(),
+        })?;
+        let r = registry.read().await;
+        let slot = r.get(&source.slab_id)
+            .and_then(|s| s.get_slot_preread(source.slot_idx, &pre));
+        if pre.epoch != table.epoch() || pre.epoch % 2 != 0 { continue; }
+        return Ok(slot.filter(|s| s.state.is_owned())
+            .map(|s| (s.volume_id, s.virtual_extent_idx)));
+    }
+    Err(PlacementError::Busy { slab_id: source.slab_id, slot_idx: source.slot_idx })
+}
+
 /// Where a window's time went (#490): reading its sources, writing its
 /// copies, reading them back. Reads overlap the writes, so the three can add
 /// up to more than the window took.
@@ -892,14 +913,7 @@ impl PlacementEngine {
 
         // The source slot's owner (#370): the moved slot is recorded as the
         // volume that wrote it, whichever map's extent asked for the move.
-        let owner = {
-            let r = registry.read().await;
-            match r.get(&old.slab_id) {
-                Some(s) => s.owner(old.slot_idx).await,
-                None => None,
-            }
-        }
-        .unwrap_or((volume_id, vext_idx));
+        let owner = source_owner_offlock(registry, old).await?.unwrap_or((volume_id, vext_idx));
 
         // 1. Allocate, briefly.
         let (dest_slot, dest_dev, dest_at) = {
