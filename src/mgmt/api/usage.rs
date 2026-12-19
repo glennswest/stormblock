@@ -22,7 +22,7 @@
 use crate::volume::catalog::VolumeView;
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::mgmt::AppState;
@@ -75,7 +75,7 @@ impl Attachment {
 }
 
 /// Who is using a volume.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Consumer {
     /// `PersistentVolumeClaim`, `VirtualMachineInstance`, … as the owner was
     /// set; `Mount` when all that is known is where it is mounted.

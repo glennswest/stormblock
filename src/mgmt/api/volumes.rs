@@ -1645,41 +1645,32 @@ pub struct UnownedClone {
 /// whoever made it (forge1: 113 of them, the node's own services and
 /// container roots).
 async fn unowned_clones(State(state): State<Arc<AppState>>) -> Response {
-    // What serves each volume, gathered before the manager is held (#571).
-    let ctx = super::usage::Context::gather(&state).await;
-    let mut found = {
-        let vm = state.volume_manager.lock().await;
-        let mut out = Vec::new();
-        for (id, name, vsize, allocated) in crate::volume::catalog::list_volumes(&*vm).await {
-            if vm.owner(&id).is_some() {
-                continue;
-            }
-            let Some(parent) = vm.parent(&id) else { continue };
-            let u = ctx.usage(&*vm, &id);
-            if u.kind != Some("volume") {
-                continue;
-            }
-            let parent_name = match vm.get_volume_handle(&parent) {
-                Some(h) => Some(h.name().await),
-                None => None,
-            };
-            out.push(UnownedClone {
-                id: id.0,
-                name,
-                namespace: vm.namespace(&id).to_string(),
-                parent: parent.0,
-                parent_name,
-                virtual_size_bytes: vsize,
-                allocated_bytes: allocated,
-                in_use: u.in_use.unwrap_or(false),
-                consumer: u.consumer,
-                created_at: None,
-                age_secs: None,
-                created_by: None,
-            });
-        }
-        out
+    let Some(table) = state.volume_read_table.wait_ready().await else {
+        return ApiError::internal("volume read table has not been published");
     };
+    let names: std::collections::HashMap<_, _> = table.rows.iter().filter_map(|row| {
+        Some((Uuid::parse_str(row["id"].as_str()?).ok()?, row["name"].as_str()?.to_string()))
+    }).collect();
+    let mut found = Vec::new();
+    for row in &table.rows {
+        if !row["owner"].is_null() || row["kind"].as_str() != Some("volume") { continue; }
+        let Some(id) = row["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else { continue };
+        let Some(parent) = row["parent"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else { continue };
+        found.push(UnownedClone {
+            id,
+            name: row["name"].as_str().unwrap_or_default().to_string(),
+            namespace: row["namespace"].as_str().unwrap_or_default().to_string(),
+            parent,
+            parent_name: names.get(&parent).cloned(),
+            virtual_size_bytes: row["virtual_size_bytes"].as_u64().unwrap_or_default(),
+            allocated_bytes: row["allocated_bytes"].as_u64().unwrap_or_default(),
+            in_use: row["in_use"].as_bool().unwrap_or(false),
+            consumer: row.get("consumer").and_then(|v| serde_json::from_value(v.clone()).ok()),
+            created_at: None,
+            age_secs: None,
+            created_by: None,
+        });
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     for f in &mut found {
         if let Some(c) = crate::mgmt::creators::of(&state, &crate::mgmt::creators::volume(&f.id)) {
@@ -2104,10 +2095,10 @@ async fn pallet_header(state: &Arc<AppState>, id: VolumeId) -> Result<(Arc<dyn c
 /// `GET /api/v1/volumes/{id}/pallet-signature` (#378): a pallet volume's
 /// signature state and the message (hex) a signer signs with Ed25519.
 async fn pallet_signature(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let id = match resolve_volume(&state, &id).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let row = match published_row(&state, &id) { Ok(row) => row, Err(r) => return r };
+    let id = VolumeId(Uuid::parse_str(row["id"].as_str().expect("published volume id"))
+        .expect("published volume UUID"));
     let (_, header) = match pallet_header(&state, id).await {
         Ok(h) => h,
         Err(r) => return r,

@@ -5,7 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-18
-- **fix:** #793, publish an in-memory volume API table asynchronously, with a bounded publish request after successful API writes. Volume list (including placement) and show use the published rows instead of waiting for the volume manager or extent map; health, access, secret status, lineage and digest metadata read the same table. File, content and pallet-signature routes resolve handles from the catalog. Placement, health, space-use, flush and parity resync aggregation release the extent map before walking a volume's legs; publication startup cannot miss a wakeup. Lockwatch reports holds from 50 ms.
+- **fix:** #793, publish an in-memory volume API table asynchronously, with a bounded publish request after successful API writes. Volume list (including placement and unowned clones) and show use the published rows instead of waiting for the volume manager or extent map; health, access, secret status, lineage and digest metadata read the same table. File, content and pallet-signature routes resolve handles from the catalog. Placement, health, space-use, flush and parity resync aggregation release the extent map before walking a volume's legs; publication startup cannot miss a wakeup. Lockwatch reports holds from 50 ms.
 
 ### 2026-12-18
 - **feat:** #819, `golden --tar` accepts `--uuid UUID` and `--time UNIX_SECONDS` to fix the ext4 identity, directory hash seed, format time and tar import mutation time before writing metadata. Omitted options keep the random UUID and current-time defaults. Two independent writable, journaled builds with fixed inputs are checked for equal SHA-256 and clean ext4 metadata.

@@ -2461,7 +2461,7 @@ GET /api/v1/volumes?kind=image                # the Images view
 ```
 
 The engine publishes the volume API's in-memory table in the background.
-`GET /api/v1/volumes` (including `?placement=true`) and volume show read its
+`GET /api/v1/volumes` (including `?placement=true`), `/volumes/unowned`, and volume show read its
 last complete generation without waiting for the volume manager or extent map.
 The listing's `generation` and ETag identify that published table; a caller
 that needs a later view can repeat the request with `?since=<generation>`.

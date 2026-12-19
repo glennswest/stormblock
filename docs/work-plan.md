@@ -4,7 +4,7 @@
 
 The owner observed `GET /api/v1/volumes` waiting 21 s on the extent map on
 pvetest2. Publish a complete volume API table from a background task, then
-serve list and show from its last complete generation. Include placement,
+serve list, unowned clones and show from its last complete generation. Include placement,
 usage, names, allocation, health, access, secret status and lineage. Resolve
 file, content and pallet-signature handles through the published catalog.
 Digest metadata comes from the read table. Placement, health and space-use
