@@ -974,7 +974,8 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   what is left under the locks, with a WARN.
 - Golden slot repair reads table entries before changing in-memory ownership,
   then syncs the corrected entries after releasing the extent map and slab
-  registry, retrying a changed table epoch. Migration reads source owners and
+  registry, retrying a changed table epoch. Its preflight count also reads slot
+  tables outside the registry guard. Migration reads source owners and
   shares before its write guards, retries a changed table epoch before changing
   the map, and discards rejected destinations while their reservations keep
   them unavailable. It finishes their slot state and any erase entry without
