@@ -967,7 +967,7 @@ impl StartupApi {
 fn startup_router(startup: Arc<StartupApi>) -> axum::Router {
     use axum::response::IntoResponse;
     use tower::ServiceExt;
-    axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+    axum::Router::new().fallback(move |req: axum::extract::Request| {
         let startup = startup.clone();
         async move {
             if let Some(full) = startup.full.get() {
@@ -990,7 +990,7 @@ fn startup_router(startup: Arc<StartupApi>) -> axum::Router {
             (axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 axum::Json(serde_json::json!({"error": "slabs are opening"}))).into_response()
         }
-    }))
+    })
 }
 
 #[cfg(test)]
