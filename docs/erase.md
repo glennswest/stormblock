@@ -219,7 +219,8 @@ erase:
   on a filesystem the node has mounted, so this is the route onto a running
   node. The engine writes only this word to `stormblock-state` before the
   202. A retry of the same pending id waits for any in-flight save and
-  returns the original durable word. A Kubernetes bearer review that takes
+  returns the original durable word. `GET` reports only the word on the
+  state volume, and `DELETE` serializes with PUT. A Kubernetes bearer review that takes
   over 8 seconds answers 503 without recording the word.
   - 400: the boot would refuse the word (another volume, no id, an id not of
     `A-Za-z0-9._-`, `appliance` other than `allowed`).

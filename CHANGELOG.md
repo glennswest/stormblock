@@ -11,7 +11,7 @@
 - **fix:** #793, release and golden content downloads, synonym target lists and the stormdist forge inventory resolve volume handles and names from the catalog or published table, without a volume-manager read in their GET path.
 - **fix:** #793, array GETs use published placement and catalog handles; StormFS extent-map GET copies only its volume's map under the global guard, then formats the report after releasing it.
 - **fix:** #793, namespace usage GETs aggregate from the published rows and answer while the volume manager is held by a writer.
-- **fix:** #820, persist only the erase-word record instead of copying the entire working state, bound Kubernetes bearer review to 8 seconds, and make retries return the original durable word after any in-flight save finishes.
+- **fix:** #820, persist only the erase-word record instead of copying the entire working state, bound Kubernetes bearer review to 8 seconds, and make retries return the original durable word after any in-flight save finishes. GET reports the state volume's durable word rather than a locally staged file; DELETE serializes with PUT and persists after client disconnect.
 - **chore:** #751 follows stormupdate#91 per the owner's swap routing; stormblock's boot-unit golden remains outside the stormd swap.
 
 ### 2026-12-18

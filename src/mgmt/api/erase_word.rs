@@ -69,11 +69,6 @@ async fn write_pending_unlocked(state: &AppState, p: &Pending) -> Result<(), Str
     ew::keep(std::path::Path::new(dir), store, p).await
 }
 
-async fn write_pending(state: &AppState, p: &Pending) -> Result<(), String> {
-    let _gate = write_gate().lock().await;
-    write_pending_unlocked(state, p).await
-}
-
 async fn persist_or_repeat(state: &AppState, p: Pending) -> Result<Pending, String> {
     let _gate = write_gate().lock().await;
     if let Some(existing) = read_json::<Pending>(state, ew::PENDING)
@@ -90,6 +85,16 @@ async fn persist_or_repeat(state: &AppState, p: Pending) -> Result<Pending, Stri
     Ok(p)
 }
 
+async fn cancel_pending(state: &AppState) -> Result<Option<Pending>, String> {
+    let _gate = write_gate().lock().await;
+    let Some(mut p) = read_json::<Pending>(state, ew::PENDING).filter(Pending::pending) else {
+        return Ok(None);
+    };
+    p.state = "cancelled".into();
+    write_pending_unlocked(state, &p).await?;
+    Ok(Some(p))
+}
+
 fn accepted(p: Pending, replaced: Option<String>) -> Response {
     (StatusCode::ACCEPTED,
         Json(json!({"word": p, "replaced": replaced, "runs": "at the next boot from this node's disk"})))
@@ -101,7 +106,13 @@ async fn appliance(state: &AppState) -> bool {
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> Response {
-    let word: Option<Pending> = read_json(&state, ew::PENDING);
+    // The local file is staged before the state-volume write. Only the
+    // latter is what the next boot will read and what GET may call pending.
+    let word: Option<Pending> = match state.state_store.get() {
+        Some(store) => store.get(ew::PENDING).await
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        None => None,
+    };
     let record: Record = read_json(&state, ew::RECORD).unwrap_or_default();
     let last: Option<Last> = read_json(&state, ew::LAST);
     Json(json!({
@@ -168,12 +179,12 @@ async fn ask(
 }
 
 async fn cancel(State(state): State<Arc<AppState>>) -> Response {
-    let Some(mut p) = read_json::<Pending>(&state, ew::PENDING).filter(Pending::pending) else {
-        return answer(StatusCode::NOT_FOUND, "no_word", "no erase word is waiting".into());
-    };
-    p.state = "cancelled".into();
-    match write_pending(&state, &p).await {
-        Ok(()) => Json(json!({"word": p})).into_response(),
+    let saving = state.clone();
+    let result = tokio::spawn(async move { cancel_pending(&saving).await }).await
+        .unwrap_or_else(|e| Err(format!("erase word cancel task: {e}")));
+    match result {
+        Ok(Some(p)) => Json(json!({"word": p})).into_response(),
+        Ok(None) => answer(StatusCode::NOT_FOUND, "no_word", "no erase word is waiting".into()),
         Err(e) => answer(StatusCode::INTERNAL_SERVER_ERROR, "word", e),
     }
 }
