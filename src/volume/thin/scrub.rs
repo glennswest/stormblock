@@ -9,6 +9,8 @@
 //!   down to two): reported and never guessed. An operator repairs it from a
 //!   leg of their choosing ([`ThinVolumeHandle::repair_extent_from`]).
 //! - **Parity:** reported, and rewritten from the data only when asked.
+//! A sealed volume is inspected but never repaired: its recorded content
+//! cannot be replaced by a vote or an operator-selected leg (#828).
 //!
 //! Each extent (or stripe) is checked under its lock and its slots' fence,
 //! as a write takes them, so a write in flight never reads as a mismatch.
@@ -157,6 +159,9 @@ impl ThinVolumeHandle {
     }
 
     async fn scrub_mirror_extent(&self, vext: u64, report: &mut ScrubReport) {
+        // A seal waits for this extent's possible repair to finish. Once it
+        // lands, no majority vote may rewrite a sealed leg behind its digest.
+        let _seal = self.snap_gate.read().await;
         let _e = self.shard(vext).lock().await;
         let (loc, _held) = self.fenced_lookup(vext).await;
         let Some(loc) = loc else { return };
@@ -206,7 +211,7 @@ impl ThinVolumeHandle {
         let named = |g: &Vec<usize>| g.iter().map(|&i| leg_name(&copies[i].0)).collect::<Vec<_>>().join(" ");
         let legs: Vec<String> = groups.iter().map(named).collect();
         let majority = groups[0].len() * 2 > n;
-        if n >= 3 && majority {
+        if n >= 3 && majority && !self.is_sealed() {
             let good = copies[groups[0][0]].1.clone();
             let mut wrote = 0;
             let mut errors = Vec::new();
@@ -241,22 +246,27 @@ impl ThinVolumeHandle {
             });
         } else {
             report.mirror_reported += 1;
-            tracing::warn!(volume = %self.id, vext, legs = n, "scrub: mirror legs disagree and no majority says which is right; reported, nothing written");
+            let why = if self.is_sealed() {
+                "the volume is sealed; unseal before repairing its legs".to_string()
+            } else {
+                format!("{n} legs in {} versions, no majority says which is right", groups.len())
+            };
+            tracing::warn!(volume = %self.id, vext, legs = n, "scrub: mirror legs disagree; {why}; reported, nothing written");
             report.find(ScrubFinding {
                 kind: "mirror".into(),
                 extent: Some(vext),
                 stripe: None,
                 legs,
                 action: format!(
-                    "reported: {n} legs in {} versions, no majority; nothing can say which is right \
-                     (repair from a chosen leg: POST …/scrub/repair {{extent, from}})",
-                    groups.len()
+                    "reported: {why}; nothing written \
+                     (repair from a chosen leg after unsealing: POST …/scrub/repair {{extent, from}})"
                 ),
             });
         }
     }
 
     async fn scrub_stripe(&self, stripe: u64, width: usize, parity: u8, repair: bool, report: &mut ScrubReport) {
+        let _seal = if repair { Some(self.snap_gate.read().await) } else { None };
         let _s = self.shard(stripe).lock().await;
         let _f = self.fenced_stripe(stripe, width).await;
         let group = { self.gem.read().await.lookup_parity(self.id, stripe).cloned() };
@@ -290,7 +300,9 @@ impl ThinVolumeHandle {
             }
             report.parity_mismatches += 1;
             let which = if i == 0 { "P" } else { "Q" };
-            let action = if repair {
+            let action = if repair && self.is_sealed() {
+                "reported: the volume is sealed; unseal before parity repair".to_string()
+            } else if repair {
                 match self.write_leg(*leg, 0, &want[i]).await {
                     Ok(()) => match self.flush_leg(*leg).await {
                         Ok(()) => {
@@ -316,6 +328,10 @@ impl ThinVolumeHandle {
             return Err("only a mirrored volume's extent is repaired from a leg".into());
         }
         self.resident().await.map_err(|e| e.to_string())?;
+        let _seal = self.snap_gate.read().await;
+        if self.is_sealed() {
+            return Err("the volume is sealed; unseal before repairing its legs".into());
+        }
         let _e = self.shard(vext).lock().await;
         let (loc, _held) = self.fenced_lookup(vext).await;
         let loc = loc.ok_or_else(|| format!("extent {vext} is not mapped"))?;
@@ -419,6 +435,28 @@ mod tests {
         assert!(scrub(&v, false).await.clean(), "the next pass is clean");
     }
 
+    /// Even a majority must not replace sealed bytes: the original seal may
+    /// have been taken from the minority leg, and no per-block checksum can
+    /// prove which copy was sealed.
+    #[tokio::test]
+    async fn a_sealed_mirror_reports_mismatch_without_rewriting_a_leg() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gem, reg) = slabs(3, &dir).await;
+        let v = volume(&gem, &reg, "mirror:3");
+        v.write(0, &pattern(7)).await.unwrap();
+        v.set_sealed(true);
+        let legs = legs_of(&gem, &v, 0).await;
+        spoil(&reg, legs[1], 0xEE).await;
+        let spoiled = leg_bytes(&reg, legs[1]).await;
+
+        let r = scrub(&v, false).await;
+        assert_eq!((r.mirror_mismatches, r.mirror_repaired, r.mirror_reported), (1, 0, 1), "{r:?}");
+        assert!(r.findings[0].action.contains("sealed"));
+        assert_eq!(leg_bytes(&reg, legs[1]).await, spoiled);
+        assert!(v.repair_extent_from(0, legs[0].slab_id).await.unwrap_err().contains("sealed"));
+        assert_eq!(leg_bytes(&reg, legs[1]).await, spoiled);
+    }
+
     /// #160 (a): two copies that disagree are reported and nothing is
     /// written; an operator's repair from a chosen leg settles it.
     #[tokio::test]
@@ -475,6 +513,17 @@ mod tests {
         let r = scrub(&v, false).await;
         assert_eq!((r.stripes, r.parity_mismatches, r.parity_rewritten), (1, 1, 0), "{r:?}");
         assert_eq!(leg_bytes(&reg, p).await, spoiled, "reported, not rewritten");
+
+        v.set_sealed(true);
+        let r = scrub(&v, true).await;
+        assert_eq!((r.parity_mismatches, r.parity_rewritten), (1, 0), "{r:?}");
+        assert!(r.findings[0].action.contains("sealed"));
+        assert_eq!(leg_bytes(&reg, p).await, spoiled, "sealed parity is reported, not rewritten");
+        let verified = v.verify_stripes(&[0]).await;
+        assert_eq!(verified.parity_verified, 0);
+        assert!(verified.errors[0].contains("sealed"));
+        assert_eq!(leg_bytes(&reg, p).await, spoiled, "dirty-stripe verification must not rewrite sealed parity");
+        v.set_sealed(false);
 
         let r = scrub(&v, true).await;
         assert_eq!((r.parity_mismatches, r.parity_rewritten), (1, 1), "{r:?}");

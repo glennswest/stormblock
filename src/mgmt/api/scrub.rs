@@ -104,13 +104,12 @@ async fn ask(state: &Arc<AppState>, id: &str, repair_parity: bool) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let redundant = state
+    let volume = state
         .volume_manager
         .lock()
         .await
-        .get_volume_handle(&vol)
-        .map(|h| !h.redundancy().is_none());
-    match redundant {
+        .get_volume_handle(&vol);
+    match volume.as_ref().map(|h| !h.redundancy().is_none()) {
         None => return ApiError::not_found(format!("volume {} not found", vol.0)),
         Some(false) => {
             return ApiError::conflict(format!(
@@ -119,6 +118,9 @@ async fn ask(state: &Arc<AppState>, id: &str, repair_parity: bool) -> Response {
             ))
         }
         Some(true) => {}
+    }
+    if repair_parity && volume.as_ref().is_some_and(|h| h.is_sealed()) {
+        return ApiError::conflict(format!("volume {} is sealed; unseal before parity repair", vol.0));
     }
     state.scrubber.ask(vol, repair_parity);
     (StatusCode::ACCEPTED, Json(json!({"volume": vol.0, "queued": true, "repair_parity": repair_parity}))).into_response()

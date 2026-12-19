@@ -417,6 +417,11 @@ which is right. What repairs it (owner's decision on #160, (c) with (a)):
 | `mirror:2`, or no majority (three versions), or legs failed down to two | reported, never guessed; an operator writes a chosen leg over the others: `POST /api/v1/volumes/{id}/scrub/repair {extent, from: <slab>}` (destructive) |
 | parity (`raid5`, `raid6`) | reported; rewritten from the data only when asked: `POST …/scrub/repair-parity` (destructive) |
 
+A sealed volume's scrub reports mismatches without rewriting any leg. Its
+mirror repair and parity repair endpoints refuse a sealed volume, and
+dirty-stripe verification leaves sealed parity unchanged. Unseal before a
+repair that would replace existing bytes. Rebuild can still add a missing leg.
+
 A leg that will not read is marked failed for the volume, as a read marks it,
 and reported; the rebuild queue takes it from there.
 

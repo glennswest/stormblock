@@ -1042,6 +1042,13 @@ impl ThinVolumeHandle {
         if let Some(why) = self.refused() {
             return ResyncReport { errors: vec![why.to_string()], ..Default::default() };
         }
+        let _seal = self.snap_gate.read().await;
+        if self.is_sealed() {
+            return ResyncReport {
+                errors: vec!["sealed volume: dirty parity must be inspected without rewriting it".into()],
+                ..Default::default()
+            };
+        }
         if let Err(e) = self.resident().await {
             tracing::error!("{e}");
         }
@@ -3326,6 +3333,7 @@ impl ThinVolumeHandle {
         if let Some(t) = &opts.throttle {
             t.take(self.slot_size * width as u64).await;
         }
+        let _seal = self.snap_gate.read().await;
         let _s = self.shard(stripe).lock().await;
         let _f = self.fenced_stripe(stripe, width).await;
         let members = match self.assemble_stripe(stripe, width).await {
@@ -3416,7 +3424,9 @@ impl ThinVolumeHandle {
                         reg.get(&leg.slab_id).is_some() && !self.is_failed(leg.slab_id)
                     };
                     if present {
-                        if opts.verify {
+                        if opts.verify && self.is_sealed() {
+                            out.errors.push(format!("stripe {stripe} parity {i}: sealed volume; verification cannot rewrite parity"));
+                        } else if opts.verify {
                             match self.write_leg(*leg, 0, &want[i]).await {
                                 Ok(()) => out.verified += 1,
                                 Err(e) => out.errors.push(format!("stripe {stripe} parity {i}: {e}")),
