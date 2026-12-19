@@ -1,5 +1,16 @@
 # stormblock — work plan
 
+## #793 — volume API read table (2026-12-18, P0)
+
+The owner observed `GET /api/v1/volumes` waiting 21 s on the extent map on
+pvetest2. Publish a complete volume API table from a background task, then
+serve list and show from its last complete generation. Include placement,
+usage, names, allocation, health, access, secret status and lineage. Resolve
+file and content handles through the published catalog. Set lockwatch's hold
+reporting threshold to 50 ms. The request path must not take the volume
+manager or extent-map lock. Keep the issue open for the asynchronous validation
+cycle's 10,000-volume/1,000-drive workload and pvetest2/forge1 measurements.
+
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 
 ## #822 — authenticated and encrypted NVMe/TCP attach (2026-12-18)
