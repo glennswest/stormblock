@@ -155,7 +155,10 @@ until #146, when every new leg was published at the end. A shared extent is
 never written in place (a write copies it away first), so those are published
 together at the end, and any that stopped being shared in the meantime is done
 again under its lock. The slots rebuilt legs replace are freed only after the
-map that stopped naming them is on disk.
+map that stopped naming them is on disk. A newly rebuilt shared leg carries
+the current map share count in memory until its slot entry is published;
+resync does not write one slot-table entry per clone while holding the slab
+registry.
 
 Changing a policy is applied in place only between `none` and `mirror:N`.
 Converting to or from parity would re-stripe every extent — that is a move,
@@ -164,7 +167,8 @@ not a setting, and is refused with 400.
 ## Where a volume lives (#136)
 
 `GET /api/v1/volumes/{id}` carries `placement`; the listing carries it with
-`?placement=true` (it walks the volume's extent map, so it is opt-in there):
+`?placement=true` (the background publisher computes it from the extent map,
+so this optional response uses the last published generation):
 
 ```json
 "placement": {

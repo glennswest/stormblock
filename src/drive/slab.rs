@@ -2022,6 +2022,26 @@ impl Slab {
         Ok(())
     }
 
+    /// Set a newly allocated, still unpublished slot's exact share count.
+    /// A rebuild can gain or lose sharers before its new leg is published;
+    /// the map's count is written with the slot at commit, with no table I/O
+    /// while the slab registry is held.
+    pub fn set_pending_shares(&mut self, slot_idx: u64, shares: u32) -> DriveResult<()> {
+        if shares == 0 {
+            return Err(DriveError::Other(anyhow::anyhow!("destination slot {slot_idx} has no sharers")));
+        }
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = p.entries.get_mut(&slot_idx).ok_or_else(||
+            DriveError::Other(anyhow::anyhow!("destination slot {slot_idx} has no pending entry"))
+        )?;
+        if !slot.state.is_owned() {
+            return Err(DriveError::Other(anyhow::anyhow!("destination slot {slot_idx} is free")));
+        }
+        slot.ref_count = shares;
+        p.ready.insert(slot_idx);
+        Ok(())
+    }
+
     /// Increment reference counts on many slots at once.
     ///
     /// Cloning a volume bumps every extent it shares with its source. The
@@ -3188,6 +3208,20 @@ mod tests {
 
     fn cleanup(path: &str) {
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn pending_rebuild_shares_can_follow_a_changed_map() {
+        let (dev, path) = create_slab_device(64 * 1024 * 1024).await;
+        let mut slab = Slab::format(dev, 64 * 1024, StorageTier::Hot).await.unwrap();
+        let slot = slab.allocate_deferred(VolumeId::new(), 0, 1).await.unwrap();
+        slab.carry_shares_pending(slot, 4).unwrap();
+        assert_eq!(slab.shares(slot).await, 4);
+        slab.set_pending_shares(slot, 2).unwrap();
+        assert_eq!(slab.shares(slot).await, 2);
+        assert!(slab.set_pending_shares(slot, 0).is_err());
+        assert_eq!(slab.shares(slot).await, 2);
+        cleanup(&path);
     }
 
     /// The batched refcount path must land on disk exactly like the per-slot

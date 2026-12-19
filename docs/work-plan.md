@@ -1,5 +1,16 @@
 # stormblock — work plan
 
+## #793 acceptance follow-up — 2026-12-19
+
+The published volume GET table and its scale regression are on main. This
+source pass removes per-share slot-table I/O from rebuild and parity resync
+while holding the slab-registry write guard: new legs carry their map share
+count in pending memory and publish it with the slot after the guard. The
+pending-count regression covers a count that changes before publication.
+Run one pushed-commit `check.sh` build and request one image boot and short
+test round. Keep #793 open until the concurrent workload meets the 10 ms p99
+target on pvetest2 and forge1, with no stormpump stall and no long global hold.
+
 ## Batch 2026-12-19: #793, #751, #820, #821
 
 - **#793:** The published list and detailed-read source is on main through `2393ee1e`. A direct registered-GET scan over `src/mgmt/api` found no remaining request-time manager or extent-map lock acquisitions; the pvetest2/forge1 workload proof remains open. Build VM provenance and test-machine release state are tracked in stormcentral#2230 and #2299.

@@ -3096,14 +3096,12 @@ impl ThinVolumeHandle {
                 continue;
             }
             out.bytes += self.slot_size;
-            // Carry the share count so the slot table agrees with the map.
-            if loc.ref_count > 1 {
-                let mut reg = self.registry.write().await;
-                if let Some(s) = reg.get_mut(&new.slab_id) {
-                    for _ in 1..loc.ref_count {
-                        let _ = s.inc_ref(new.slot_idx).await;
-                    }
-                }
+            // This leg is still unpublished: set its share count in memory,
+            // then let commit_legs write the table after all global guards.
+            if let Err(e) = self.carry_rebuilt_shares(new, loc.ref_count).await {
+                self.give_back(&[new]).await;
+                out.errors.push(format!("extent {vext}: rebuilt share count: {e}"));
+                continue;
             }
             let old = old_iter.next();
             if !exclusive {
@@ -3136,6 +3134,15 @@ impl ThinVolumeHandle {
         (out, Vec::new())
     }
 
+    async fn carry_rebuilt_shares(&self, leg: Leg, shares: u32) -> DriveResult<()> {
+        if shares <= 1 { return Ok(()); }
+        let mut reg = self.registry.write().await;
+        let slab = reg.get_mut(&leg.slab_id).ok_or_else(||
+            DriveError::Other(anyhow::anyhow!("destination slab {} left during rebuild", leg.slab_id.0))
+        )?;
+        slab.carry_shares_pending(leg.slot_idx, shares)
+    }
+
     /// Publish rebuilt legs of shared extents in one sweep of every map.
     /// Checked under the map lock: a location that is still shared cannot
     /// have been written in place, so the copy is current. One that became
@@ -3150,8 +3157,9 @@ impl ThinVolumeHandle {
         let mut back: Vec<Leg> = Vec::new();
         let mut redo: Vec<u64> = Vec::new();
         let mut raised: HashMap<Leg, u32> = HashMap::new();
-        // How far each published slot's count is from the maps naming it.
-        let mut off: Vec<(Leg, i64)> = Vec::new();
+        // The exact count each still-unpublished new slot needs after the
+        // map rewrite. It may be above or below the count at allocation.
+        let mut adjusted: Vec<(Leg, u32)> = Vec::new();
         {
             let mut gem = self.gem.write().await;
             for d in deferred {
@@ -3195,27 +3203,23 @@ impl ThinVolumeHandle {
             let new_legs: HashSet<Leg> = moves.values().copied().chain(adds.iter().map(|(_, n)| *n)).collect();
             let named = gem.count_naming(&new_legs);
             for leg in &new_legs {
-                let want = i64::from(named.get(leg).copied().unwrap_or(0));
-                let had = i64::from(raised.get(leg).copied().unwrap_or(1));
+                let want = named.get(leg).copied().unwrap_or(0);
+                let had = raised.get(leg).copied().unwrap_or(1);
                 if want > 0 && want != had {
-                    off.push((*leg, want - had));
+                    adjusted.push((*leg, want));
                 }
             }
         }
         let published: Vec<Leg> = moves.values().copied().chain(adds.iter().map(|(_, n)| *n)).collect();
-        if !off.is_empty() {
+        if !adjusted.is_empty() {
             let mut reg = self.registry.write().await;
-            for (leg, by) in &off {
+            for (leg, want) in &adjusted {
                 let Some(s) = reg.get_mut(&leg.slab_id) else { continue };
-                for _ in 0..by.unsigned_abs() {
-                    let r = if *by > 0 { s.inc_ref(leg.slot_idx).await } else { s.dec_ref(leg.slot_idx).await.map(|_| ()) };
-                    if let Err(e) = r {
-                        tracing::warn!(volume = %self.id, slab = %leg.slab_id, slot = leg.slot_idx, "a new leg's share count not set to its maps: {e}");
-                        break;
-                    }
+                if let Err(e) = s.set_pending_shares(leg.slot_idx, *want) {
+                    tracing::warn!(volume = %self.id, slab = %leg.slab_id, slot = leg.slot_idx, "a new leg's share count not set to its maps: {e}");
                 }
             }
-            tracing::info!(volume = %self.id, legs = off.len(), "resync: new legs' share counts set to the maps that name them (#760)");
+            tracing::info!(volume = %self.id, legs = adjusted.len(), "resync: new legs' share counts set to the maps that name them (#760)");
         }
         self.commit_legs(&published).await;
         self.give_back(&back).await;
@@ -3333,13 +3337,10 @@ impl ThinVolumeHandle {
             }
             out.bytes += self.slot_size;
             if loc.ref_count > 1 {
-                {
-                    let mut reg = self.registry.write().await;
-                    if let Some(s) = reg.get_mut(&new.slab_id) {
-                        for _ in 1..loc.ref_count {
-                            let _ = s.inc_ref(new.slot_idx).await;
-                        }
-                    }
+                if let Err(e) = self.carry_rebuilt_shares(new, loc.ref_count).await {
+                    self.give_back(&[new]).await;
+                    out.errors.push(format!("stripe {stripe} member {i}: rebuilt share count: {e}"));
+                    continue;
                 }
                 out.deferred.push(Deferred { unit: stripe, vext, parity: false, old: Some(loc.primary()), beside: loc.primary(), new, shares: loc.ref_count.max(1) });
                 continue;
@@ -3413,13 +3414,10 @@ impl ThinVolumeHandle {
                     }
                     out.bytes += self.slot_size;
                     if g.ref_count > 1 {
-                        {
-                            let mut reg = self.registry.write().await;
-                            if let Some(s) = reg.get_mut(&new.slab_id) {
-                                for _ in 1..g.ref_count {
-                                    let _ = s.inc_ref(new.slot_idx).await;
-                                }
-                            }
+                        if let Err(e) = self.carry_rebuilt_shares(new, g.ref_count).await {
+                            self.give_back(&[new]).await;
+                            out.errors.push(format!("stripe {stripe} parity {i}: rebuilt share count: {e}"));
+                            continue;
                         }
                         out.deferred.push(Deferred { unit: stripe, vext: stripe, parity: true, old: Some(*leg), beside: *leg, new, shares: g.ref_count.max(1) });
                         continue;
