@@ -263,11 +263,10 @@ impl Rebuilds {
         // Margin and name, read before the queue lock: health walks a
         // volume's map.
         let mut entries = Vec::new();
-        {
+        let handles = {
             let vm = self.volumes.lock().await;
-            let names: HashMap<VolumeId, String> =
-                vm.list_volumes().await.into_iter().map(|(id, name, ..)| (id, name)).collect();
             let mut seen = HashSet::new();
+            let mut handles = Vec::new();
             for id in volumes {
                 if !seen.insert(id) {
                     continue;
@@ -276,9 +275,12 @@ impl Rebuilds {
                 if h.redundancy().is_none() {
                     continue;
                 }
-                let margin = h.health().await.margin;
-                entries.push((id, names.get(&id).cloned().unwrap_or_default(), margin));
+                handles.push((id, h));
             }
+            handles
+        };
+        for (id, h) in handles {
+            entries.push((id, h.name().await, h.health().await.margin));
         }
         let id = {
             let mut g = self.inner.lock().unwrap();

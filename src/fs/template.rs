@@ -2297,7 +2297,7 @@ pub async fn orphans(
         let s = store.lock().await;
         s.templates.iter().flat_map(|t| t.volumes()).map(|v| v.0).collect()
     };
-    let volumes = vm.lock().await.list_volumes().await;
+    let volumes = crate::volume::catalog::current_inventory(vm).await;
     volumes
         .into_iter()
         .filter(|(id, name, _, _)| {

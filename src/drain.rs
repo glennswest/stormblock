@@ -219,8 +219,7 @@ async fn run(
             HashSet<crate::volume::VolumeId>,
         ) = {
             let vm = volumes.lock().await;
-            let ids: Vec<crate::volume::VolumeId> =
-                vm.list_volumes().await.into_iter().map(|(id, ..)| id).collect();
+            let ids = vm.volume_ids();
             (
                 ids.iter().filter_map(|id| vm.redundancy(id).map(|p| (*id, p.spread.clone()))).collect(),
                 // Kept on one drive (#153): its extents leave this one

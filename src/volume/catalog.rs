@@ -65,6 +65,20 @@ pub async fn list_volumes(v: &impl VolumeView) -> Vec<(VolumeId, String, u64, u6
     out
 }
 
+/// Current inventory for a writer or controller: hold the manager only while
+/// copying handles, then read names and allocations independently.
+pub async fn current_inventory(vm: &crate::lockwatch::TrackedMutex<super::VolumeManager>) -> Vec<(VolumeId, String, u64, u64)> {
+    let handles: Vec<_> = {
+        let manager = vm.lock().await;
+        manager.volume_ids().into_iter().filter_map(|id| manager.get_volume_handle(&id).map(|h| (id, h))).collect()
+    };
+    let mut rows = Vec::with_capacity(handles.len());
+    for (id, h) in handles {
+        rows.push((id, h.name().await, h.capacity_bytes(), h.allocated().await));
+    }
+    rows
+}
+
 struct Entry {
     /// Weak: a catalog is not a holder. A map is evicted only when nothing
     /// outside the manager holds its volume (#155), and a published catalog

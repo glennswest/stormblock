@@ -486,15 +486,7 @@ pub(crate) async fn published_rows(state: &Arc<AppState>) -> Option<Arc<Publishe
 /// A current inventory for writer decisions. Copy handles under the manager
 /// lock and perform every name/allocation read after releasing it.
 pub(crate) async fn current_inventory(state: &Arc<AppState>) -> Vec<(VolumeId, String, u64, u64)> {
-    let handles: Vec<_> = {
-        let vm = state.volume_manager.lock().await;
-        vm.volume_ids().into_iter().filter_map(|id| vm.get_volume_handle(&id).map(|h| (id, h))).collect()
-    };
-    let mut rows = Vec::with_capacity(handles.len());
-    for (id, h) in handles {
-        rows.push((id, h.name().await, h.capacity_bytes(), h.allocated().await));
-    }
-    rows
+    crate::volume::catalog::current_inventory(&state.volume_manager).await
 }
 
 impl ReadTable {

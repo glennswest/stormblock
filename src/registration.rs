@@ -143,8 +143,7 @@ impl Registration {
             .unwrap_or_else(|| "unknown".to_string());
 
         // Collect volume info
-        let vm = state.volume_manager.lock().await;
-        let vol_list = vm.list_volumes().await;
+        let vol_list = crate::volume::catalog::current_inventory(&state.volume_manager).await;
         let volumes: Vec<VolumeInfo> = vol_list.iter().map(|(id, name, capacity, allocated)| {
             #[allow(clippy::vec_init_then_push)]
             let protocols = {
@@ -162,7 +161,6 @@ impl Registration {
                 protocols,
             }
         }).collect();
-        drop(vm);
 
         let announcement = VolumeAnnouncement {
             node_addr: self.config.advertise_addr.clone(),
