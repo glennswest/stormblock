@@ -905,7 +905,7 @@ impl PlacementEngine {
             slot_idx: old.slot_idx,
             error: e,
         };
-        match src_dev.read(src_at, &mut data).await {
+        match src_dev.read_uncached(src_at, &mut data).await {
             Ok(n) if n == data.len() => {}
             Ok(n) => return Err(read_err(format!("read {n} of {} bytes", data.len()))),
             Err(e) => return Err(read_err(e.to_string())),
@@ -948,11 +948,13 @@ impl PlacementEngine {
         // The copy, with only the fence held, and read back before any map
         // names it (#239).
         let write_err = |e: String| PlacementError::WriteFailed { slab_id: dest_id, slot_idx: dest_slot, error: e };
-        if let Err(e) = dest_dev.write(dest_at, &data).await {
-            return give_back(write_err(e.to_string())).await;
+        match dest_dev.write(dest_at, &data).await {
+            Ok(n) if n == data.len() => {}
+            Ok(n) => return give_back(write_err(format!("wrote {n} of {} bytes", data.len()))).await,
+            Err(e) => return give_back(write_err(e.to_string())).await,
         }
         let mut check = vec![0u8; data.len()];
-        match dest_dev.read(dest_at, &mut check).await {
+        match dest_dev.read_uncached(dest_at, &mut check).await {
             Ok(n) if n == data.len() && check == data => {}
             Ok(n) if n != data.len() => {
                 return give_back(write_err(format!("the copy reads back {n} of {} bytes", data.len()))).await
@@ -1116,7 +1118,7 @@ impl PlacementEngine {
                         };
                         let mut buf = vec![0u8; size as usize];
                         let err = |e: String| PlacementError::ReadFailed { slab_id: old.slab_id, slot_idx: old.slot_idx, error: e };
-                        match dev.read(at, &mut buf).await {
+                        match dev.read_uncached(at, &mut buf).await {
                             Ok(got) if got == buf.len() => (i, Ok(buf)),
                             Ok(got) => (i, Err(err(format!("read {got} of {} bytes", buf.len())))),
                             Err(e) => (i, Err(err(e.to_string()))),
@@ -1403,12 +1405,12 @@ impl PlacementEngine {
             times.write += t.elapsed();
             let res = match wrote {
                 Err(e) => Err(err(e.to_string())),
-                // Checked by the validation instead (#490).
+                Ok(got) if got != buf.len() => Err(err(format!("wrote {got} of {} bytes", buf.len()))),
                 Ok(_) if !read_back => Ok(()),
                 Ok(_) => {
                     let mut check = vec![0u8; buf.len()];
                     let t = std::time::Instant::now();
-                    let back = dest_dev.read(at, &mut check).await;
+                    let back = dest_dev.read_uncached(at, &mut check).await;
                     times.check += t.elapsed();
                     match back {
                         Ok(got) if got == buf.len() && check == buf => Ok(()),

@@ -2,6 +2,9 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Slab migration's individual and bulk paths now copy uncached source bytes,
+  read back uncached when requested, and reject short writes even when bulk
+  readback is disabled. A migrated map cannot publish a partial slot write.
 - Cross-role copy and restripe were still copying sealed source bytes through
   the slot cache. They now read the current device fully, reject short I/O,
   and refuse to publish if the seal changes during the copy. Restriping holds
