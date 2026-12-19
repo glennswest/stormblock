@@ -6258,6 +6258,33 @@ mod redundancy_tests {
     }
 
     #[tokio::test]
+    async fn mirror_rebuild_waits_for_the_seal_gate() {
+        let d = dir();
+        let slot = 4096;
+        let mut mgr = VolumeManager::with_data_dir(slot, d.join("meta")).unwrap();
+        let (source, _) = file_slab(&d, "source", slot).await;
+        mgr.add_slab(source).await;
+        let id = mgr.create_volume_any("mirror", slot).await.unwrap();
+        mgr.get_volume(&id).unwrap().write(0, &[7; 4096]).await.unwrap();
+        let (target, _) = file_slab(&d, "target", slot).await;
+        mgr.add_slab(target).await;
+        mgr.set_redundancy(id, RedundancyPolicy::mirror(2)).await.unwrap();
+        let handle = mgr.get_volume_handle(&id).unwrap();
+        let seal = handle.hold_seal_writes().await;
+        let rebuild = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.resync_with(&crate::volume::thin::ResyncOptions::default()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(mgr.gem().read().await.lookup(id, 0).unwrap().leg_count(), 1);
+        assert!(!rebuild.is_finished(), "rebuild must wait until seal publishes its record");
+        drop(seal);
+        let report = rebuild.await.unwrap();
+        assert_eq!(report.legs_added, 1, "{report:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
     async fn sealed_mirror_rebuild_copies_current_device_bytes() {
         let d = dir();
         let slot = 4096;

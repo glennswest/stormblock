@@ -3075,6 +3075,9 @@ impl ThinVolumeHandle {
         if let Some(t) = &opts.throttle {
             t.take(self.slot_size).await;
         }
+        // Seal must see either the old placement or the fully published
+        // replacement when it flushes and persists the volume record.
+        let _seal = self.snap_gate.read().await;
         let _e = self.shard(vext).lock().await;
         let (loc, _held) = self.fenced_lookup(vext).await;
         let Some(loc) = loc else {
@@ -3200,6 +3203,9 @@ impl ThinVolumeHandle {
         if deferred.is_empty() {
             return Vec::new();
         }
+        // This sweep publishes shared replacement legs after their per-unit
+        // locks were released. Keep seal from persisting halfway through it.
+        let _seal = self.snap_gate.read().await;
         let mut moves: HashMap<Leg, Leg> = HashMap::new();
         let mut adds: Vec<(Leg, Leg)> = Vec::new();
         let mut back: Vec<Leg> = Vec::new();

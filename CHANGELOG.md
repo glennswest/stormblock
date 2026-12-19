@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828, mirror rebuild and deferred shared-leg publication now hold the volume seal gate while changing placement, so sealing persists a coherent map after all preceding replacement writes; a regression keeps rebuild queued until the gate opens.
 - **fix:** #828, sealed mirror and parity rebuilds and integrity scrubs read current lower-device bytes when creating replacement legs, parity or verdicts, avoiding stale read-cache content; regressions make ordinary and uncached device reads differ before resync and scrub.
 - **fix:** #820, periodic state capture no longer replays a stale local erase word over the durable cancelled or replaced record; a regression keeps the cancellation while ordinary state files still capture.
 - **fix:** #828, sealed release, golden and volume downloads hold the seal gate for each physical read, so deletion cannot reclaim a slot during a streamed chunk; a concurrent deletion regression verifies the stream refuses a removed volume.
