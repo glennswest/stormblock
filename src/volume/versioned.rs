@@ -34,9 +34,9 @@
 //! file, which [`crate::volume::MetadataStore`] writes whole, atomically, with
 //! a checksum. A commit mutates the in-memory map under one lock and the map
 //! is then persisted in one piece, so a crash finds either the whole swap or
-//! none of it — never half. The slot table is re-pointed to match
-//! ([`crate::drive::slab::Slab::reassign_slot`]) so the rebuild-from-slabs
-//! fallback agrees with it.
+//! none of it — never half. The slot table is queued to match after the map
+//! swap and synced without global guards, so the rebuild-from-slabs fallback
+//! agrees with the durable map.
 //!
 //! Versions live in their own file, and the **order the two are written in is
 //! load-bearing**: versions first, then the map. A crash between them leaves
@@ -52,10 +52,21 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::drive::slab::{FreeFinisher, SlabId, Slot};
+use crate::drive::slottable::Preread;
 use crate::drive::slab_registry::SlabRegistry;
 
 use super::extent::VolumeId;
-use super::gem::GlobalExtentMap;
+use super::gem::{ExtentLocation, GlobalExtentMap};
+
+fn same_location(a: Option<&ExtentLocation>, b: Option<&ExtentLocation>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.slab_id == b.slab_id && a.slot_idx == b.slot_idx
+            && a.generation == b.generation && a.ref_count == b.ref_count && a.mirrors == b.mirrors,
+        _ => false,
+    }
+}
 
 /// Version of every extent that has one. An extent with no entry is at
 /// version 0, which is also what a never-committed range reads as.
@@ -284,11 +295,6 @@ pub async fn commit(
     let first = req.offset / req.slot_size;
     let last = (req.offset + req.len) / req.slot_size;
 
-    // The version check and the swap have to see the same map, so one lock
-    // spans both. This is the only fence in the design, and it is local.
-    let mut g = gem.write().await;
-    let mut reg = registry.write().await;
-
     let (lo, hi) = versions.range_versions(req.volume, first, last);
     if lo != hi {
         return Err(CommitError::MixedVersions { low: lo, high: hi });
@@ -300,81 +306,133 @@ pub async fn commit(
         });
     }
 
-    // Resolve every staged extent before touching anything: a gap found
-    // half-way through would leave the range torn, which is the failure this
-    // primitive exists to remove.
-    let mut incoming = Vec::with_capacity((last - first) as usize);
-    if let Some(s) = &req.staged {
-        let staged_first = s.offset / req.slot_size;
-        for i in 0..(last - first) {
-            let src_vext = staged_first + i;
-            match g.lookup(s.volume, src_vext) {
-                Some(loc) => incoming.push((src_vext, loc.clone())),
-                None => {
-                    return Err(CommitError::StagedHole {
-                        offset: src_vext * req.slot_size,
-                    })
+    // Prepare the affected slot pages without either global write guard.
+    // A map or table epoch change makes us collect them again before the
+    // atomic version check and swap.
+    loop {
+        let (target, incoming) = {
+            let g = gem.read().await;
+            let target: Vec<_> = (first..last).map(|v| g.lookup(req.volume, v).cloned()).collect();
+            let incoming = if let Some(s) = &req.staged {
+                let staged_first = s.offset / req.slot_size;
+                let mut found = Vec::with_capacity((last - first) as usize);
+                for i in 0..(last - first) {
+                    let src_vext = staged_first + i;
+                    let Some(loc) = g.lookup(s.volume, src_vext) else {
+                        return Err(CommitError::StagedHole { offset: src_vext * req.slot_size });
+                    };
+                    found.push((src_vext, loc.clone()));
+                }
+                found
+            } else {
+                Vec::new()
+            };
+            (target, incoming)
+        };
+        let mut slots: HashMap<SlabId, Vec<u64>> = HashMap::new();
+        for (_, loc) in &incoming {
+            slots.entry(loc.slab_id).or_default().push(loc.slot_idx);
+        }
+        for loc in target.iter().flatten() {
+            for leg in loc.legs() {
+                slots.entry(leg.slab_id).or_default().push(leg.slot_idx);
+            }
+        }
+        let tables: Vec<_> = {
+            let reg = registry.read().await;
+            slots.iter().filter_map(|(id, idxs)| reg.get(id).map(|s| (*id, idxs.clone(), s.table()))).collect()
+        };
+        let mut preread: HashMap<SlabId, Preread> = HashMap::new();
+        for (id, idxs, table) in tables {
+            let pre = table.read_many(&idxs).await.map_err(|e| CommitError::Failed(e.to_string()))?;
+            preread.insert(id, pre);
+        }
+
+        let mut g = gem.write().await;
+        let mut reg = registry.write().await;
+        let unchanged = (first..last).zip(&target).all(|(v, loc)| same_location(g.lookup(req.volume, v), loc.as_ref()))
+            && req.staged.as_ref().is_none_or(|s| {
+                let start = s.offset / req.slot_size;
+                incoming.iter().enumerate().all(|(i, (_, loc))| same_location(g.lookup(s.volume, start + i as u64), Some(loc)))
+            });
+        if !unchanged {
+            continue;
+        }
+        let mut prepared: HashMap<SlabId, HashMap<u64, Slot>> = HashMap::new();
+        let mut fresh = true;
+        for (id, idxs) in &slots {
+            if let Some(slab) = reg.get(id) {
+                match slab.prepared_slots(idxs, preread.get(id)) {
+                    Ok(Some(entries)) => { prepared.insert(*id, entries); }
+                    Ok(None) => { fresh = false; break; }
+                    Err(e) => return Err(CommitError::Failed(e.to_string())),
                 }
             }
         }
-    }
-
-    // Everything below this line is bookkeeping that cannot fail in a way
-    // that leaves the range half-swapped: the map operations are infallible,
-    // and slot-table writes are reported but do not undo the map.
-    let mut out = CommitOutcome {
-        version: req.expected_version + 1,
-        extents_swapped: 0,
-        extents_released: 0,
-        failures: Vec::new(),
-    };
-
-    for (i, vext) in (first..last).enumerate() {
-        let displaced = g.remove(req.volume, vext);
-
-        if let Some((src_vext, loc)) = incoming.get(i).cloned() {
-            let staged_volume = req.staged.as_ref().map(|s| s.volume).unwrap_or(req.volume);
-            g.remove(staged_volume, src_vext);
-
-            // Re-point the slot itself, so the slot table names the address
-            // the data now lives at rather than the scratch one.
-            let mut moved = loc.clone();
-            if let Some(slab) = reg.get_mut(&loc.slab_id) {
-                match slab.reassign_slot(loc.slot_idx, req.volume, vext).await {
-                    Ok(()) => moved.generation = loc.generation + 1,
-                    Err(e) => out.failures.push(format!(
-                        "slab {} slot {}: {e}",
-                        loc.slab_id.0, loc.slot_idx
-                    )),
-                }
-            }
-            g.insert(req.volume, vext, moved);
-            out.extents_swapped += 1;
+        if !fresh {
+            continue;
         }
-
-        // The old extent goes last: a pin holds a reference to it, so this
-        // decrements rather than frees, and the pinned reader is untouched.
-        if let Some(old) = displaced {
-            out.extents_released += 1;
-            for leg in old.legs() {
-                if let Some(slab) = reg.get_mut(&leg.slab_id) {
-                    if let Err(e) = slab.dec_ref(leg.slot_idx).await {
-                        out.failures.push(format!(
-                            "slab {} slot {}: {e}",
-                            leg.slab_id.0, leg.slot_idx
-                        ));
+        let mut out = CommitOutcome {
+            version: req.expected_version + 1,
+            extents_swapped: 0,
+            extents_released: 0,
+            failures: Vec::new(),
+        };
+        let mut displaced: HashMap<SlabId, Vec<u64>> = HashMap::new();
+        for (i, vext) in (first..last).enumerate() {
+            let old = g.remove(req.volume, vext);
+            if let Some((src_vext, loc)) = incoming.get(i) {
+                let staged_volume = req.staged.as_ref().map(|s| s.volume).unwrap_or(req.volume);
+                g.remove(staged_volume, *src_vext);
+                let mut moved = loc.clone();
+                if let Some(slab) = reg.get(&loc.slab_id) {
+                    if let Some(entries) = prepared.get(&loc.slab_id) {
+                        match slab.reassign_slot_prepared(loc.slot_idx, req.volume, vext, entries) {
+                            Ok(()) => moved.generation += 1,
+                            Err(e) => out.failures.push(format!("slab {} slot {}: {e}", loc.slab_id.0, loc.slot_idx)),
+                        }
                     }
                 }
+                g.insert(req.volume, vext, moved);
+                out.extents_swapped += 1;
+            }
+            if let Some(old) = old {
+                out.extents_released += 1;
+                for leg in old.legs() {
+                    displaced.entry(leg.slab_id).or_default().push(leg.slot_idx);
+                }
             }
         }
+        let mut finishers: Vec<FreeFinisher> = Vec::new();
+        for (id, idxs) in displaced {
+            if let (Some(slab), Some(entries)) = (reg.get_mut(&id), prepared.get(&id)) {
+                match slab.dec_ref_batch_deferred_prepared(&idxs, entries) {
+                    Ok((outcome, finisher)) => {
+                        for (slot, why) in outcome.rejected {
+                            out.failures.push(format!("slab {} slot {slot}: {why}", id.0));
+                        }
+                        finishers.push(finisher);
+                    }
+                    Err(e) => out.failures.push(format!("slab {}: {e}", id.0)),
+                }
+            }
+        }
+        versions.set_range(req.volume, first, last, out.version);
+        drop(reg);
+        drop(g);
+        for finisher in finishers {
+            let slab = finisher.slab();
+            if let Err(e) = finisher.finish().await {
+                out.failures.push(format!("slab {slab}: {e}"));
+            }
+        }
+        for id in incoming.iter().map(|(_, loc)| loc.slab_id).collect::<std::collections::HashSet<_>>() {
+            if let Err(e) = crate::drive::slab::sync_registered(registry, id).await {
+                out.failures.push(format!("slab {}: {e}", id.0));
+            }
+        }
+        return Ok(out);
     }
-
-    // Including the punch-out case: a range with nothing mapped under it must
-    // not read back as version 0, or a writer that saw it at V would be told
-    // it is untouched and would commit over the truncate.
-    versions.set_range(req.volume, first, last, out.version);
-
-    Ok(out)
 }
 
 /// A reader's hold on a point-in-time image.
@@ -455,11 +513,118 @@ mod tests {
     use super::*;
     use crate::drive::filedev::FileDevice;
     use crate::drive::slab::Slab;
-    use crate::drive::BlockDevice;
+    use crate::drive::{BlockDevice, DeviceId, DriveResult, DriveType};
     use crate::placement::topology::StorageTier;
     use crate::volume::chunk::{self, AllocRequest, ChunkMap};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
 
     const SLOT: u64 = 4096;
+
+    struct SlowTableDevice {
+        inner: Arc<dyn BlockDevice>,
+        pause: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl BlockDevice for SlowTableDevice {
+        fn id(&self) -> &DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
+        fn device_type(&self) -> DriveType { self.inner.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> { self.inner.read(offset, buf).await }
+        async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+            if self.pause.load(Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.write(offset, buf).await
+        }
+        async fn flush(&self) -> DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> { self.inner.discard(offset, len).await }
+    }
+
+    #[tokio::test]
+    async fn slow_slot_table_writes_do_not_hold_global_guards() {
+        let dir = std::env::temp_dir().join(format!("stormblock-versioned-slow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slab.bin");
+        let inner: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_with_capacity(path.to_str().unwrap(), 8 << 20).await.unwrap());
+        let slow = Arc::new(SlowTableDevice {
+            inner, pause: AtomicBool::new(false), entered: Notify::new(), release: Notify::new(),
+        });
+        let slab = Slab::format(slow.clone(), SLOT, StorageTier::Hot).await.unwrap();
+        let mut reg = SlabRegistry::new();
+        reg.add(slab);
+        let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(reg));
+        let gem = Arc::new(crate::lockwatch::TrackedRwLock::new(GlobalExtentMap::new()));
+        let source = vol();
+        let target = vol();
+        let mut source_chunks = ChunkMap::new();
+        let request = |volume| AllocRequest {
+            volume, virtual_size: 16 * 1024 * 1024, slot_size: SLOT,
+            tier: StorageTier::Hot, chunk_len: SLOT, count: 1, zero: false,
+        };
+        chunk::allocate(&mut source_chunks, &gem, &registry, &request(source)).await.unwrap();
+
+        slow.pause.store(true, Ordering::SeqCst);
+        let alloc_reg = registry.clone();
+        let alloc_gem = gem.clone();
+        let allocation = tokio::spawn(async move {
+            let mut map = ChunkMap::new();
+            chunk::allocate(&mut map, &alloc_gem, &alloc_reg, &request(target)).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), slow.entered.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            drop(registry.read().await);
+            drop(gem.read().await);
+        }).await.expect("allocation holds no global guard across table I/O");
+        slow.pause.store(false, Ordering::SeqCst);
+        slow.release.notify_one();
+        allocation.await.unwrap().unwrap();
+
+        slow.pause.store(true, Ordering::SeqCst);
+        let commit_reg = registry.clone();
+        let commit_gem = gem.clone();
+        let committed = tokio::spawn(async move {
+            let mut versions = VersionMap::new();
+            commit(&mut versions, &commit_gem, &commit_reg, &CommitRequest {
+                volume: target, offset: 0, len: SLOT, slot_size: SLOT,
+                expected_version: 0, staged: Some(StagedRange { volume: source, offset: 0 }),
+            }).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), slow.entered.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            drop(registry.read().await);
+            drop(gem.read().await);
+        }).await.expect("commit holds no global guard across table I/O");
+        slow.pause.store(false, Ordering::SeqCst);
+        slow.release.notify_one();
+        committed.await.unwrap().unwrap();
+
+        slow.pause.store(true, Ordering::SeqCst);
+        let free_reg = registry.clone();
+        let free_gem = gem.clone();
+        let freed = tokio::spawn(async move {
+            let mut map = ChunkMap::new();
+            map.claim(target, 0, SLOT);
+            chunk::free(&mut map, &free_gem, &free_reg,
+                &[chunk::ChunkExtent { volume: target, offset: 0, len: SLOT }], SLOT, true).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), slow.entered.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            drop(registry.read().await);
+            drop(gem.read().await);
+        }).await.expect("free holds no global guard across table I/O");
+        slow.pause.store(false, Ordering::SeqCst);
+        slow.release.notify_one();
+        assert!(freed.await.unwrap().unwrap().failures.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn vol() -> VolumeId {
         VolumeId::new()

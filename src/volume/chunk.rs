@@ -371,22 +371,19 @@ pub async fn allocate(
         });
     }
 
-    // Take every slot up front, under one lock. Checking free space and then
-    // allocating in two steps would race another allocator into the same
-    // slots; this way the tier either has room for the whole request or the
-    // request never started.
+    // Take slots in memory under the registry guard. Capacity flushes and
+    // table publication run afterward, with the reservations protecting
+    // slots until the mappings are published.
     let mut taken: Vec<(u64, SlabId, u64)> = Vec::with_capacity(slots_needed as usize);
-    {
-        let mut reg = registry.write().await;
-        for &offset in &offsets {
-            for i in 0..slots_per_chunk {
-                let vext = offset / req.slot_size + i;
-                match take_slot_on_tier(&mut reg, req.tier, req.slot_size, req.volume, vext).await {
-                    Ok((slab_id, slot_idx)) => taken.push((vext, slab_id, slot_idx)),
-                    Err(e) => {
-                        rollback(&mut reg, &taken).await;
-                        return Err(e);
-                    }
+    for &offset in &offsets {
+        for i in 0..slots_per_chunk {
+            let vext = offset / req.slot_size + i;
+            let result = take_slot_on_tier(registry, req.tier, req.slot_size, req.volume, vext).await;
+            match result {
+                Ok((slab_id, slot_idx)) => taken.push((vext, slab_id, slot_idx)),
+                Err(e) => {
+                    rollback(registry, &taken).await;
+                    return Err(e);
                 }
             }
         }
@@ -410,10 +407,27 @@ pub async fn allocate(
                 ))),
             };
             if let Err(e) = outcome {
-                let mut reg = registry.write().await;
-                rollback(&mut reg, &taken).await;
+                rollback(registry, &taken).await;
                 return Err(ChunkError::Drive(e));
             }
+        }
+    }
+
+    let mut slabs: Vec<_> = taken.iter().map(|(_, id, _)| *id).collect();
+    slabs.sort_unstable();
+    slabs.dedup();
+    {
+        let reg = registry.read().await;
+        for (_, slab_id, slot_idx) in &taken {
+            if let Some(slab) = reg.get(slab_id) {
+                slab.confirm(*slot_idx);
+            }
+        }
+    }
+    for slab_id in slabs {
+        if let Err(e) = crate::drive::slab::sync_registered(registry, slab_id).await {
+            rollback(registry, &taken).await;
+            return Err(ChunkError::Drive(e));
         }
     }
 
@@ -450,49 +464,82 @@ pub async fn allocate(
 
 /// Take one slot on exactly `tier`.
 async fn take_slot_on_tier(
-    reg: &mut SlabRegistry,
+    registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
     tier: StorageTier,
     size: u64,
     volume: VolumeId,
     vext: u64,
 ) -> Result<(SlabId, u64), ChunkError> {
-    // `best_slab_for_tier` already skips slabs with no free slots, so one
-    // attempt is the whole story: a slab that reports room and then refuses
-    // to give any is inconsistent with itself, and retrying would spin.
-    // A slot of the volume's extent size (#156).
-    let Some(slab_id) = reg.best_slab_for_tier_sized(tier, size) else {
-        return Err(ChunkError::TierFull { tier, slots_needed: 1 });
-    };
-    let Some(slab) = reg.get_mut(&slab_id) else {
-        return Err(ChunkError::TierFull { tier, slots_needed: 1 });
-    };
-    match slab.allocate(volume, vext).await {
-        Ok(slot_idx) => {
-            reg.reserve(slab_id, slot_idx);
-            Ok((slab_id, slot_idx))
-        }
-        Err(e) => {
-            tracing::warn!(
-                "slab {} reported free slots and then refused an allocation: {e}",
-                slab_id.0
-            );
-            Err(ChunkError::TierFull { tier, slots_needed: 1 })
+    loop {
+        let (slab_id, result) = {
+            let mut reg = registry.write().await;
+            let Some(slab_id) = reg.best_slab_for_tier_sized(tier, size) else {
+                return Err(ChunkError::TierFull { tier, slots_needed: 1 });
+            };
+            let slab = reg.get_mut(&slab_id).expect("selected slab is registered");
+            match slab.allocate_pending(volume, vext)? {
+                Some(slot_idx) => {
+                    reg.reserve(slab_id, slot_idx);
+                    return Ok((slab_id, slot_idx));
+                }
+                None => (slab_id, slab.allocation_capacity()),
+            }
+        };
+        if !result.replenish().await? {
+            tracing::warn!("slab {} reported free slots without allocatable capacity", slab_id.0);
+            return Err(ChunkError::TierFull { tier, slots_needed: 1 });
         }
     }
 }
 
 /// Give back slots taken by an allocation that then failed.
-async fn rollback(reg: &mut SlabRegistry, taken: &[(u64, SlabId, u64)]) {
-    for (_, slab_id, slot_idx) in taken {
-        if let Some(slab) = reg.get_mut(slab_id) {
-            if let Err(e) = slab.free(*slot_idx) .await {
-                tracing::warn!(
-                    "could not give back slot {slot_idx} on slab {} after a failed allocation: {e}",
-                    slab_id.0
-                );
-            }
+async fn rollback(
+    registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
+    taken: &[(u64, SlabId, u64)],
+) {
+    let mut by_slab: HashMap<SlabId, Vec<u64>> = HashMap::new();
+    for (_, id, slot) in taken {
+        by_slab.entry(*id).or_default().push(*slot);
+    }
+    for (id, slots) in by_slab {
+        let discard = { registry.read().await.get(&id).map(|s| s.unpublished_discarder()) };
+        if let Some(discard) = discard {
+            discard.discard(&slots).await;
         }
-        reg.commit(*slab_id, *slot_idx);
+        loop {
+            let table = { registry.read().await.get(&id).map(|s| s.table()) };
+            let Some(table) = table else { break };
+            let pre = match table.read_many(&slots).await {
+                Ok(pre) => pre,
+                Err(e) => {
+                    tracing::warn!("could not preread rollback slots on slab {}: {e}", id.0);
+                    break;
+                }
+            };
+            let released = {
+                let mut reg = registry.write().await;
+                let Some(slab) = reg.get_mut(&id) else { break };
+                match slab.prepared_slots(&slots, Some(&pre)) {
+                    Ok(Some(entries)) => {
+                        let outcome = slab.dec_ref_batch_deferred_prepared(&slots, &entries);
+                        for slot in &slots { reg.commit(id, *slot); }
+                        Some(outcome)
+                    }
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                }
+            };
+            let Some(released) = released else { continue };
+            match released {
+                Ok((_, finisher)) => {
+                    if let Err(e) = finisher.finish().await {
+                        tracing::warn!("could not finish rollback on slab {}: {e}", id.0);
+                    }
+                }
+                Err(e) => tracing::warn!("could not give back slots on slab {}: {e}", id.0),
+            }
+            break;
+        }
     }
 }
 
@@ -668,24 +715,45 @@ pub async fn free(
                 by_slab.entry(leg.slab_id).or_default().push(leg.slot_idx);
             }
         }
-        {
-            let mut reg = registry.write().await;
-            for (slab_id, slots) in by_slab {
-                let Some(slab) = reg.get_mut(&slab_id) else {
-                    out.failures
-                        .push(format!("slab {} is not registered", slab_id.0));
-                    continue;
+        for (slab_id, slots) in by_slab {
+            loop {
+                let table = { registry.read().await.get(&slab_id).map(|s| s.table()) };
+                let Some(table) = table else {
+                    out.failures.push(format!("slab {} is not registered", slab_id.0));
+                    break;
                 };
-                match slab.dec_ref_batch(&slots).await {
-                    Ok(outcome) => {
+                let pre = match table.read_many(&slots).await {
+                    Ok(pre) => pre,
+                    Err(e) => {
+                        out.failures.push(format!("slab {}: {e}", slab_id.0));
+                        break;
+                    }
+                };
+                let prepared = {
+                    let mut reg = registry.write().await;
+                    match reg.get_mut(&slab_id) {
+                        Some(slab) => match slab.prepared_slots(&slots, Some(&pre)) {
+                            Ok(Some(entries)) => Some(slab.dec_ref_batch_deferred_prepared(&slots, &entries)),
+                            Ok(None) => None,
+                            Err(e) => Some(Err(e)),
+                        },
+                        None => Some(Err(DriveError::Other(anyhow::anyhow!("slab {} is not registered", slab_id.0)))),
+                    }
+                };
+                let Some(result) = prepared else { continue };
+                match result {
+                    Ok((outcome, finisher)) => {
                         out.bytes_freed += outcome.freed as u64 * slot_size;
                         for (slot, why) in outcome.rejected {
-                            out.failures
-                                .push(format!("slab {} slot {slot}: {why}", slab_id.0));
+                            out.failures.push(format!("slab {} slot {slot}: {why}", slab_id.0));
+                        }
+                        if let Err(e) = finisher.finish().await {
+                            out.failures.push(format!("slab {}: {e}", slab_id.0));
                         }
                     }
                     Err(e) => out.failures.push(format!("slab {}: {e}", slab_id.0)),
                 }
+                break;
             }
         }
 

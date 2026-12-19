@@ -183,7 +183,13 @@ impl SlotTable {
                 Some(b) => b,
                 None => {
                     let mut buf = vec![0u8; len];
-                    self.device.read(self.table_offset + page * PAGE, &mut buf).await?;
+                    let at = self.table_offset + page * PAGE;
+                    let n = self.device.read(at, &mut buf).await?;
+                    if n != len {
+                        return Err(super::DriveError::Other(anyhow::anyhow!(
+                            "short slot-table read at {at}: read {n} of {len} bytes"
+                        )));
+                    }
                     buf.into()
                 }
             };

@@ -28,6 +28,12 @@ same `(volume, offset, len)` the client then reads and writes over iSCSI or
 NVMe-oF. Whole slots, because a slot is the unit the volume can reclaim — it
 is already what `discard_granularity` reports.
 
+Chunk allocation reserves slots in memory, writes any requested zeros, then
+publishes their table entries before returning the mappings. Deallocation and
+trim prepare slot entries before changing counts and finish table writes and
+discards after releasing global map and registry guards. A slow device can
+delay that request without holding those guards against other volumes.
+
 ### Allocate
 
 ```http
@@ -170,6 +176,11 @@ Gating it on a version is the CAS: a writer that stalled long enough to lose
 its lease is harmless rather than dangerous, because its data went into
 extents nobody points at and its swap fails the check. No fencing round trip,
 and no correctness argument that depends on clocks.
+
+The commit prereads affected slot-table entries before taking global write
+guards, checks that the staged and target maps and table epochs still match,
+and swaps the whole range under the extent-map guard. It publishes changed
+slot entries and finishes releases after dropping those guards.
 
 A `409` carries `current_version`, so the writer retries without a second
 round trip to ask what it missed. Omitting `staged` punches the range out

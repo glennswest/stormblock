@@ -779,6 +779,34 @@ pub struct SlabSyncHandle {
     table: Arc<super::slottable::SlotTable>,
 }
 
+/// Slow capacity work for an allocation, detached from the slab registry.
+pub struct SlabAllocationCapacity {
+    device: Arc<dyn BlockDevice>,
+    pending: Arc<std::sync::Mutex<Pending>>,
+    commit: Arc<Commit>,
+    header: SlabHeader,
+}
+
+impl SlabAllocationCapacity {
+    pub async fn replenish(self) -> DriveResult<bool> {
+        let freeing = std::mem::take(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()).freeing);
+        let had_freeing = !freeing.is_empty();
+        if !freeing.is_empty() {
+            if let Err(e) = self.device.flush().await {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).freeing.extend(freeing);
+                return Err(e);
+            }
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).released.extend(freeing);
+        }
+        let committed = if !self.commit.whole() {
+            commit_step(&self.commit, &self.device, self.header).await?
+        } else {
+            false
+        };
+        Ok(had_freeing || committed)
+    }
+}
+
 impl SlabSyncHandle {
     /// Write entries [`Slab::ready_entries`] read, with no slab or registry
     /// lock held (#364). Under the table's page lock, before anything is
@@ -1091,10 +1119,9 @@ impl SlotDiscarder {
 /// [`Slab::sync`] for a slab in a registry, never holding the registry
 /// across a device flush (#269).
 ///
-/// The registry's read lock is taken only to publish the confirmed slots'
-/// table entries (a few sector writes, ordered against allocations as
-/// before); the two flushes around it hold nothing. On server3's spinning
-/// disk a flush took seconds, and a reader held across it let the first
+/// The registry's read lock is taken only to snapshot confirmed entries;
+/// table writes and the two surrounding flushes hold nothing. On server3's
+/// spinning disk a flush took seconds, and a reader held across it let the first
 /// allocation queue for the write lock, after which every read of every
 /// volume queued behind that: the node's I/O and its API stopped for as long
 /// as the flow-over kept flushing.
@@ -1116,9 +1143,9 @@ pub async fn sync_registered(
             // The entries are read under the registry and written with
             // nothing held (#364): a table write is device I/O, and a reader
             // held across it queues every allocation, then every reader.
-            // Something changed between the two: read them again; three
-            // times over, publish under the registry as before.
-            for _ in 0..3 {
+            // Something changed between the two: read them again without
+            // falling back to a device write under the registry read guard.
+            loop {
                 let entries = {
                     let r = registry.read().await;
                     match r.get(&id) {
@@ -1129,11 +1156,7 @@ pub async fn sync_registered(
                 if let Some(wrote) = publisher.publish_unlocked(entries).await? {
                     return Ok(wrote);
                 }
-            }
-            let r = registry.read().await;
-            match r.get(&id) {
-                Some(slab) => slab.publish_ready().await,
-                None => Ok(false),
+                tokio::task::yield_now().await;
             }
         })
         .await?;
@@ -1533,6 +1556,31 @@ impl Slab {
         let idx = self.take_slot_or_flush(volume_id, vext_idx, generation).await?;
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).unpublished.insert(idx);
         Ok(idx)
+    }
+
+    /// Take a slot entirely in memory for a caller that holds the registry
+    /// only across this step. Its table entry remains unpublished until the
+    /// caller writes data, confirms it and syncs outside the registry lock.
+    pub fn allocate_pending(&mut self, volume_id: VolumeId, vext_idx: u64) -> DriveResult<Option<u64>> {
+        self.take_committed();
+        self.absorb_released();
+        if self.free_count == 0 {
+            return Ok(None);
+        }
+        let idx = self.take_slot(volume_id, vext_idx, 1)?;
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).unpublished.insert(idx);
+        Ok(Some(idx))
+    }
+
+    /// What a full slab needs to free durable slots or commit its next
+    /// table step with no global registry guard held.
+    pub fn allocation_capacity(&self) -> SlabAllocationCapacity {
+        SlabAllocationCapacity {
+            device: self.device.clone(),
+            pending: self.pending.clone(),
+            commit: self.commit.clone(),
+            header: self.header_now(),
+        }
     }
 
     /// The slot's data is written: its entry may be published at the next
@@ -2479,6 +2527,31 @@ impl Slab {
         slot.generation += 1;
         self.set_slot(slot_idx, slot);
         self.persist_slot(slot_idx).await
+    }
+
+    /// Repoint an entry already prepared outside global guards. Its table
+    /// write is queued for a registered sync after the map swap releases
+    /// those guards.
+    pub fn reassign_slot_prepared(
+        &self,
+        slot_idx: u64,
+        volume_id: VolumeId,
+        vext_idx: u64,
+        slots: &HashMap<u64, Slot>,
+    ) -> DriveResult<()> {
+        self.in_range(slot_idx)?;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = pending.entries.get(&slot_idx).or_else(|| slots.get(&slot_idx))
+            .cloned().ok_or_else(|| DriveError::Other(anyhow::anyhow!("missing prepared slot {slot_idx}")))?;
+        if !slot.state.is_owned() {
+            return Err(DriveError::Other(anyhow::anyhow!("cannot reassign free slot {slot_idx}")));
+        }
+        slot.volume_id = volume_id;
+        slot.virtual_extent_idx = vext_idx;
+        slot.generation += 1;
+        pending.entries.insert(slot_idx, slot);
+        pending.ready.insert(slot_idx);
+        Ok(())
     }
 
     /// Restore a golden's slot owner or minimum share count using a slot

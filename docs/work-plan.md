@@ -1,5 +1,15 @@
 # stormblock — work plan
 
+## #832 — StormFS slot-table lock boundary (2026-12-19)
+
+- [x] Allocate slots in memory under the registry guard; replenish capacity,
+  zero data and sync table entries without that guard.
+- [x] Prepare chunk free and versioned-commit slots before global write guards;
+  validate map and table state, swap mappings and counts in memory, then
+  write tables and discard retired slots outside those guards.
+- [x] Cover allocation, free and commit with a slow-device lock regression.
+- [ ] Batch build and running-node test once the build VM is available.
+
 ## #830 and #831 — complete erase and thin-volume transfers (2026-12-19)
 
 - [x] Erase passes require full writes; verification reads bypass caches and require full bytes before a slot is freed.
