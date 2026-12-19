@@ -342,7 +342,7 @@ Every other command logs to stderr as before.
 | `clone` | import a golden into a slab and CoW-clone it, with no engine (`--slab … --golden <image or sealed volume> --name <clone> [--size]`, #87): see *A golden into a slab, offline* |
 | `attach` | attach a slab offline and export (and optionally mount) volumes in it; with no `--volume`, list them. A writable attach writes the volume records back to the slab when it is released |
 | `boot-claim` | ask an appliance which image this machine boots (`--boothost URL --tag <host name or alias>`; the SMBIOS serial by default), print the attach URI. One request is waited for up to `--timeout-secs` (a claim makes clones: seconds on a busy appliance), with a `still waiting` line every 10 s; a refused or dropped connection is retried every 3 s until then (#424) |
-| `boot-local` | attach local slabs non-destructively, export the boot volume as `/dev/ublkb0` (plus `--image-store`, `--writable`), optionally flow over to `--local-disk`; `--check` validates and exits |
+| `boot-local` | attach local slabs non-destructively, export the boot volume as `/dev/ublkb0` (plus `--image-store`, `--writable`), optionally flow over to `--local-disk`; `--derived NAME` checks a disposable clone against its sealed golden before export and reseeds a mismatch; `--check` validates and exits |
 | `adopt-ublk` | take over the ublk devices an earlier engine (the initramfs one) created; `--api` serves the management API too — what stormcos runs. With an `[nvmeof]` section in `--config` (`listen_addr`, `nqn`, the #210 host policy) it also serves the shared NVMe/TCP target, so boot claims get an attach (forge mode, #206); without one, what the node was told (`forge.json`: the settings of a `PUT /api/v1/forge`, #272, or off after a `DELETE`); with nothing kept, forge mode **on with the node's defaults** (`0.0.0.0:4420`, `nqn.2026-08.lo.storm:<node name>`, the #210 closed policy, #287). Never the slab's drive raw |
 | `must-gather` | collect what is needed to debug a node into one directory, read-only |
 | `boot-iscsi` | a partitioned disk on a remote iSCSI target, exported over ublk. A blank target is formatted (a slab with volume records); a slab already there is opened and every partition's volume kept by name; anything else is refused unless `--format`, which destroys it (#162, #366). The records are written at creation and at a stop |
@@ -635,6 +635,8 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
 - `GET /api/v1/health` — public, never waits on a lock, no I/O:
   `{"status":"ok","service":"stormblock","version":…,"commit":…,"auth":"required"|"none"}`
   (`commit`: the 12-hex commit the binary was built from, or `unknown`, #466),
+  `derived_reseeds {count,last}` counts automatic repairs this boot; the
+  initramfs and adopted engine share the count through `/run/stormblock`.
   `status` is `degraded` with `"durability"` (the reason) while volume
   records cannot be written; nothing new is made until they can (#428);
   plus `"raid"` (the worst RAID set's state) on a node that has sets, and

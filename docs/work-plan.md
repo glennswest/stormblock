@@ -1,5 +1,9 @@
 # stormblock — work plan
 
+## Batch 2026-12-18: #241
+
+- **#241:** `boot-local --derived NAME` and `rd.stormblock.derived=NAME[,NAME...]` identify only disposable clones. After install or flow-over selects the actual node volumes, before any ublk export, the engine verifies each golden against its sealed digest, checks the clone, resets a mismatch to the golden, persists and verifies the result. A damaged or unsealed golden is refused. Each reseed is logged and counted in `/api/v1/health` across the initramfs handoff. The source regression corrupts a clone, checks one reseed and no repeat, and refuses a bad golden. Stormcos#1766 marks cni-bin in its loader command line. Build and image verification are held by the current build VM lockdown.
+
 ## Batch 2026-12-18: #824, #825
 
 - **#824:** Source at `d1277edb` publishes the slab durability report from a detached refresh (at most once per five seconds). The protected durability GET and open health read its last complete report without a volume-manager lock; the fault stays live. A lock regression holds the manager while the durability response completes. The first protected GET returns `503` until the first report is ready.
