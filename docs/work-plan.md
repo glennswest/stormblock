@@ -4,6 +4,7 @@
 
 - **#793:** Re-read the P0 acceptance and earlier source claims. List and placement still read the asynchronous table, and the 10,000-volume/1,000-drive synthetic read test is in source. This batch bounds the detailed publisher's extent-map hold to one requested volume or comparison pair, so increasing the set of detailed readers cannot make one global guard grow with all of them. The 50 ms lockwatch threshold remains active. The P0 still requires a passing build, image boot, short test run, and pvetest2/forge1 concurrent-workload p99 proof before closure.
 - **#826 and #827:** Snapshot diff and legs GETs still use the prior batch's published detail views and lock-held regressions. The publisher now copies the compared pair consistently under one guard and publishes each independently requested legs map under its own guard. Both request handlers remain free of manager and extent-map locks. Runtime proof remains necessary before closure.
+- **Detail cache follow-up:** Inactive comparison groups expire after 60 seconds, preventing arbitrary `base` pairs from retaining map copies indefinitely. An active group continues refreshing and a newly requested expired group republishes. The unit regression checks expiration without affecting an active request.
 
 ## Follow-up 2026-12-19: #827, #751, #820, #270
 

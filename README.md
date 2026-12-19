@@ -1089,7 +1089,8 @@ generation. `start` and `limit` page mapped extents; the response retains
 failed or missing leg state, parity, and drive byte offsets while a map move
 is being published. The GET does not wait for the global extent-map lock. The
 publisher copies one requested volume per extent-map guard, independently of
-other detailed reads.
+other detailed reads. An idle detailed-read group expires after 60 seconds;
+the next request starts a fresh publication.
 
 ## Backups: a snapshot's changes, shipped (#399, #400)
 

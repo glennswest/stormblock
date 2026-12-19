@@ -468,11 +468,16 @@ pub struct ReadTable {
     queued: std::sync::atomic::AtomicBool,
     ready: tokio::sync::Notify,
     refresh: tokio::sync::Mutex<()>,
-    detail_interest: std::sync::Mutex<std::collections::HashSet<Vec<VolumeId>>>,
+    detail_interest: std::sync::Mutex<std::collections::HashMap<Vec<VolumeId>, std::time::Instant>>,
     detail: std::sync::RwLock<std::collections::HashMap<Vec<VolumeId>, Arc<PublishedDetails>>>,
     detail_ready: tokio::sync::Notify,
     detail_wake: tokio::sync::Notify,
 }
+
+// A detail GET activates a publisher group. Inactive comparison pairs must
+// leave the table, or arbitrary base/snapshot requests retain O(volumes²)
+// map copies indefinitely. Longer than a request's 30-second first publish.
+const DETAIL_INTEREST_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One complete generation for a requested volume or comparison pair. A
 /// diff's two maps are copied under the same guard, without extending that
@@ -490,8 +495,14 @@ pub(crate) async fn published_details(state: &Arc<AppState>, ids: &[VolumeId]) -
     key.dedup();
     let added = {
         let mut interest = state.volume_read_table.detail_interest.lock().unwrap_or_else(|e| e.into_inner());
-        interest.insert(key.clone())
+        interest.insert(key.clone(), std::time::Instant::now()).is_none()
     };
+    // An expired group may still be in the last published table while the
+    // publisher is refreshing. A new reader waits for a replacement of that
+    // old Arc, without dropping a potentially large map on the GET task.
+    let previous = if added {
+        state.volume_read_table.detail.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
+    } else { None };
     if added { state.volume_read_table.detail_wake.notify_one(); }
     let wait = async {
         loop {
@@ -499,7 +510,7 @@ pub(crate) async fn published_details(state: &Arc<AppState>, ids: &[VolumeId]) -
             tokio::pin!(notified);
             notified.as_mut().enable();
             let latest = state.volume_read_table.detail.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
-            if let Some(details) = latest {
+            if let Some(details) = latest.filter(|d| previous.as_ref().is_none_or(|old| !Arc::ptr_eq(d, old))) {
                 return details;
             }
             notified.await;
@@ -532,6 +543,13 @@ pub(crate) async fn current_inventory(state: &Arc<AppState>) -> Vec<(VolumeId, S
 }
 
 impl ReadTable {
+    fn active_detail_groups(&self) -> Vec<Vec<VolumeId>> {
+        let mut interest = self.detail_interest.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        interest.retain(|_, seen| now.saturating_duration_since(*seen) < DETAIL_INTEREST_TTL);
+        interest.keys().cloned().collect()
+    }
+
     fn latest(&self) -> Option<Arc<PublishedVolumes>> {
         self.latest.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -631,8 +649,7 @@ async fn refresh_read_table(state: &Arc<AppState>) -> Result<(), String> {
 }
 
 async fn refresh_details(state: &Arc<AppState>) -> Result<(), String> {
-    let groups: Vec<_> = state.volume_read_table.detail_interest.lock()
-        .unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    let groups = state.volume_read_table.active_detail_groups();
     let aliases = {
         let v1 = state.v1.lock().await;
         v1.volumes.iter().map(|(key, rec)| (key.clone(), rec.local_id.map(VolumeId)))
@@ -823,6 +840,20 @@ fn serve_read_table(table: &PublishedVolumes, q: &ListVolumesQuery, headers: &ax
 #[cfg(test)]
 mod read_table_tests {
     use super::*;
+
+    #[test]
+    fn idle_detail_pairs_leave_the_published_interest_set() {
+        let table = ReadTable::default();
+        let old = vec![VolumeId(Uuid::new_v4()), VolumeId(Uuid::new_v4())];
+        let current = vec![VolumeId(Uuid::new_v4())];
+        {
+            let mut interest = table.detail_interest.lock().unwrap();
+            interest.insert(old.clone(), std::time::Instant::now() - DETAIL_INTEREST_TTL);
+            interest.insert(current.clone(), std::time::Instant::now());
+        }
+        assert_eq!(table.active_detail_groups(), vec![current]);
+        assert!(!table.detail_interest.lock().unwrap().contains_key(&old));
+    }
 
     #[test]
     fn ten_thousand_volumes_on_a_thousand_drives_list_during_publication() {

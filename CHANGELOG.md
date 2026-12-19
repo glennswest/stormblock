@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #793, #826 and #827, retire idle detail-map comparison groups after 60 seconds so arbitrary snapshot `base` pairs do not retain map copies indefinitely; active pair and legs views continue refreshing.
 - **fix:** #793, #826 and #827, bound detailed-read publication to one requested volume or snapshot comparison pair per extent-map guard; unrelated detailed requests no longer extend one global hold. A snapshot diff still compares both maps from one consistent copy.
 - **fix:** #827, the legs GET reads the handle's failed-slab set directly; recomputing volume health still entered the global extent map after the detail-map publication. The lock-held regression now consumes and checks the response body.
 - **fix:** #826 and #827, publish requested per-volume extent maps and slab descriptions from the background volume reader. Snapshot changes and paged volume legs use the last complete detail generation without acquiring the volume manager or global extent-map lock. A regression holds both global locks during both GETs and checks subsequent writes and leg moves.
