@@ -888,19 +888,17 @@ impl VolumeManager {
         let _writes = handle.hold_seal_writes().await;
         handle.flush().await.map_err(VolumeError::Drive)?;
         handle.set_sealed(true);
-        let before = self.fs_info.get(&id).cloned();
         if let Some(fs) = fs {
             self.fs_info.insert(id, fs);
         }
-        // Sealed only once it is on disk (#366): a golden its clones are cut
-        // from must not read back unsealed after a restart.
-        if let Err(e) = self.persist_checked().await {
-            handle.set_sealed(false);
-            match before {
-                Some(f) => { self.fs_info.insert(id, f); }
-                None => { self.fs_info.remove(&id); }
-            }
-            return Err(persist_failed(id, "seal", e));
+        // A deferred persist is not a seal: the write gate may open after
+        // this method returns, so the sealed record must reach storage now.
+        // A failed write may have reached some metadata copies. Keep this
+        // handle sealed on failure so none of them can name changed bytes.
+        if let Err(e) = self.write_records_now().await {
+            return Err(VolumeError::Drive(DriveError::Io(std::io::Error::other(
+                format!("volume {}: seal record was not written to every metadata copy ({e}); volume remains write-protected", id.0),
+            ))));
         }
         // A digest of what was sealed (#384), taken in the background with
         // no lock held: only of what this node made. A release's volume (laid
@@ -6212,6 +6210,35 @@ mod redundancy_tests {
         assert_eq!(bytes, [2; 4096]);
         assert_eq!(crate::mgmt::goldens::digest_first(handle, slot).await.unwrap(),
             hex::encode(sha2::Sha256::digest([2; 4096])));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn failed_seal_persist_keeps_the_volume_write_protected() {
+        let d = dir();
+        let slot = 4096;
+        let metadata = d.join("meta");
+        let mut mgr = VolumeManager::with_data_dir(slot, metadata.clone()).unwrap();
+        let (slab, _) = file_slab(&d, "seal", slot).await;
+        mgr.add_slab(slab).await;
+        let id = mgr.create_volume_any("golden", slot).await.unwrap();
+        let handle = mgr.get_volume_handle(&id).unwrap();
+        handle.write(0, &[1; 4096]).await.unwrap();
+
+        // Another metadata sink may already have accepted the sealed record
+        // when one fails. The live handle must not allow a write after that.
+        let saved = d.join("meta-saved");
+        std::fs::rename(&metadata, &saved).unwrap();
+        std::fs::write(&metadata, b"blocked").unwrap();
+        assert!(mgr.seal_volume(id, None).await.is_err());
+        assert!(handle.is_sealed());
+        assert!(handle.write(0, &[2; 4096]).await.is_err());
+
+        std::fs::remove_file(&metadata).unwrap();
+        std::fs::rename(&saved, &metadata).unwrap();
+        mgr.seal_volume(id, None).await.unwrap();
+        let record = VolumeManager::load_data_dir(&metadata).await.unwrap().unwrap();
+        assert!(record.volumes.iter().find(|v| v.id == id).unwrap().sealed);
         let _ = std::fs::remove_dir_all(d);
     }
 

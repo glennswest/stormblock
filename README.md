@@ -3191,7 +3191,9 @@ release's, both *unchecked*. After a flow-over has passed its validation, or
 a stage, and at a start with no flow-over to wait for, the node reads every
 golden whose digest is unchecked once in the background, giving way to its
 own I/O, and records the verdict: `intact` or `mismatch` (an ERROR naming
-it). `slab holds` reads only the verdicts. An unseal forgets the digest.
+it). `slab holds` reads only the verdicts. A seal writes its record immediately;
+if any metadata copy fails, the live volume stays write-protected so a copy
+that accepted the seal cannot name later writes. An unseal forgets the digest.
 `GET /api/v1/volumes/{id}/digest` answers `seal` (`sha256`, `scheme`,
 `verdict`, `checked_at`) beside #271's whole-capacity `sha256`, and health
 `digests` counts `intact`, `mismatch` (with their ids), `unchecked` and the
