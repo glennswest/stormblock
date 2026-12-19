@@ -1283,7 +1283,7 @@ impl GoldenSource {
                 let mut done = 0usize;
                 while done < buf.len() {
                     let n = dev
-                        .read(offset + done as u64, &mut buf[done..])
+                        .read_uncached(offset + done as u64, &mut buf[done..])
                         .await
                         .map_err(|e| ImageError::Spec(format!("reading golden volume: {e}")))?;
                     if n == 0 {

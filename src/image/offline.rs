@@ -179,7 +179,10 @@ pub async fn export_volume(dev: &Arc<dyn BlockDevice>, out: &Path) -> Result<u64
         let want = STEP.min(size - off);
         let span = want.div_ceil(bs) * bs;
         let mut buf = crate::drive::dma::DmaBuf::zeroed(span as usize);
-        dev.read(off, &mut buf).await.map_err(|e| format!("read at {off}: {e}"))?;
+        let got = dev.read_uncached(off, &mut buf).await.map_err(|e| format!("read at {off}: {e}"))?;
+        if got < want as usize {
+            return Err(format!("short export read at {off}: wanted {want} bytes, got {got}"));
+        }
         let data = &buf[..want as usize];
         if data.iter().any(|&b| b != 0) {
             f.seek(std::io::SeekFrom::Start(off)).await.map_err(|e| e.to_string())?;

@@ -2,6 +2,9 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Release staging and offline image export now read current uncached device
+  bytes and reject short reads; staging rejects short destination writes.
+  A short-I/O regression covers the stage copy before it can seal a volume.
 - Slab migration's individual and bulk paths now copy uncached source bytes,
   read back uncached when requested, and reject short writes even when bulk
   readback is disabled. A migrated map cannot publish a partial slot write.

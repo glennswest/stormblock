@@ -384,7 +384,8 @@ pub async fn delete_generation(vm: &crate::lockwatch::TrackedMutex<VolumeManager
 }
 
 /// Copy `extents` of `src` into `dst` (offsets in `extent_size`), and
-/// discard on `dst` the extents in `clear`.
+/// discard on `dst` the extents in `clear`. A staged golden must come from
+/// current source bytes and a complete write before it can be sealed.
 async fn copy_extents(
     src: &Arc<dyn BlockDevice>,
     dst: &Arc<dyn BlockDevice>,
@@ -402,8 +403,10 @@ async fn copy_extents(
             continue;
         }
         let n = extent_size.min(size - off) as usize;
-        src.read(off, &mut buf[..n]).await?;
-        dst.write(off, &buf[..n]).await?;
+        let got = src.read_uncached(off, &mut buf[..n]).await?;
+        anyhow::ensure!(got == n, "stage source short read at {off}: wanted {n}, got {got}");
+        let wrote = dst.write(off, &buf[..n]).await?;
+        anyhow::ensure!(wrote == n, "stage destination short write at {off}: wanted {n}, wrote {wrote}");
         progress.bytes_copied.fetch_add(n as u64, Ordering::Relaxed);
     }
     for e in clear {
@@ -651,6 +654,59 @@ pub fn unhex(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ShortIo {
+        inner: Arc<dyn BlockDevice>,
+        short_read: bool,
+        short_write: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockDevice for ShortIo {
+        fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
+        fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
+        async fn read(&self, off: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            self.inner.read(off, buf).await
+        }
+        async fn read_uncached(&self, off: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            let n = self.inner.read_uncached(off, buf).await?;
+            Ok(if self.short_read { n.saturating_sub(1) } else { n })
+        }
+        async fn write(&self, off: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> {
+            let n = self.inner.write(off, buf).await?;
+            Ok(if self.short_write { n.saturating_sub(1) } else { n })
+        }
+        async fn flush(&self) -> crate::drive::DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, off: u64, len: u64) -> crate::drive::DriveResult<()> {
+            self.inner.discard(off, len).await
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_rejects_short_source_and_destination_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let source: Arc<dyn BlockDevice> = Arc::new(crate::drive::filedev::FileDevice::open_with_capacity(
+            dir.path().join("source.bin").to_str().unwrap(), 8192,
+        ).await.unwrap());
+        let dest: Arc<dyn BlockDevice> = Arc::new(crate::drive::filedev::FileDevice::open_with_capacity(
+            dir.path().join("dest.bin").to_str().unwrap(), 8192,
+        ).await.unwrap());
+        source.write(0, &[0xA5; 4096]).await.unwrap();
+        let short_source: Arc<dyn BlockDevice> = Arc::new(ShortIo {
+            inner: source.clone(), short_read: true, short_write: false,
+        });
+        let short_dest: Arc<dyn BlockDevice> = Arc::new(ShortIo {
+            inner: dest.clone(), short_read: false, short_write: true,
+        });
+        let progress = Progress::default();
+        let read_error = copy_extents(&short_source, &dest, 4096, 4096, &[0], &[], &progress).await.unwrap_err();
+        assert!(read_error.to_string().contains("short read"), "{read_error}");
+        let write_error = copy_extents(&source, &short_dest, 4096, 4096, &[0], &[], &progress).await.unwrap_err();
+        assert!(write_error.to_string().contains("short write"), "{write_error}");
+    }
 
     #[test]
     fn a_policy_file_parses_and_refuses_what_it_does_not_know() {
