@@ -121,6 +121,24 @@ pub async fn usage(vm: &impl VolumeView) -> BTreeMap<String, Usage> {
     out
 }
 
+async fn published_usage(state: &Arc<AppState>) -> BTreeMap<String, Usage> {
+    let Some(table) = super::api::volumes::published_rows(state).await else { return BTreeMap::new() };
+    let mut out = BTreeMap::new();
+    for row in &table.rows {
+        let Some(ns) = row["namespace"].as_str() else { continue };
+        let u: &mut Usage = out.entry(ns.to_string()).or_default();
+        u.volumes += 1;
+        let allocated = row["allocated_bytes"].as_u64().unwrap_or(0);
+        if row["sealed"].as_bool() == Some(true) {
+            u.goldens += 1;
+            u.bytes += allocated;
+        } else {
+            u.bytes += allocated.saturating_sub(row["shared_bytes"].as_u64().unwrap_or(0));
+        }
+    }
+    out
+}
+
 /// A view of the volumes as they are now: the published catalog when it is
 /// current, else the manager publishes one (held only for that).
 pub async fn current_view(state: &AppState) -> Option<Arc<crate::volume::catalog::Catalog>> {
@@ -332,10 +350,7 @@ pub async fn for_review(state: &AppState, path: &str, query: Option<&str>, body:
 /// `GET /api/v1/namespaces`: every namespace that holds a volume or has a
 /// quota, with its usage and quota.
 pub async fn list(axum::extract::State(state): axum::extract::State<Arc<AppState>>) -> Response {
-    let usage = match current_view(&state).await {
-        Some(v) => usage(&*v).await,
-        None => BTreeMap::new(),
-    };
+    let usage = published_usage(&state).await;
     let quotas = state.quotas.lock().unwrap_or_else(|e| e.into_inner()).all().clone();
     let mut names: Vec<&String> = usage.keys().chain(quotas.keys()).collect();
     names.sort();
@@ -355,10 +370,7 @@ pub async fn get(
     if let Err(r) = asked(Some(&ns)) {
         return r;
     }
-    let u = match current_view(&state).await {
-        Some(v) => usage(&*v).await.get(&ns).copied().unwrap_or_default(),
-        None => Usage::default(),
-    };
+    let u = published_usage(&state).await.get(&ns).copied().unwrap_or_default();
     let q = state.quotas.lock().unwrap_or_else(|e| e.into_inner()).get(&ns);
     Json(serde_json::json!({ "name": ns, "usage": u, "quota": q })).into_response()
 }

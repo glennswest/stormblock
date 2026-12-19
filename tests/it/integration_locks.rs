@@ -126,6 +126,7 @@ async fn listings_keep_their_time_while_builds_and_creates_flush_a_slow_disk() {
             "/api/v1/volumes".to_string(),
             "/api/v1/volumes?placement=true".to_string(),
             format!("/api/v1/volumes/{source_id}"),
+            "/api/v1/namespaces".to_string(),
         ] {
             let r = tokio::time::timeout(Duration::from_millis(200), c.get(format!("{base}{path}")).send())
                 .await.unwrap_or_else(|_| panic!("{path} waited for {held}"))
