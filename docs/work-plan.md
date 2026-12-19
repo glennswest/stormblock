@@ -13,6 +13,9 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- The surplus-leg audit found a gap between choosing an extra leg and the
+  later global map removal. Resync now removes it under the same extent lock
+  and slot fence, before another writer can change its ownership.
 - A shared-leg resync can change several volume maps while another sharer
   seals. Seal now fences these global rewrites, and surplus legs remain
   allocated until the updated records are durable. A regression holds one

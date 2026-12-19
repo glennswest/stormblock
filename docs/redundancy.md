@@ -156,7 +156,9 @@ never written in place (a write copies it away first), so those are published
 together at the end, and any that stopped being shared in the meantime is done
 again under its lock. A shared-leg rewrite waits for seals on other volumes
 before changing their maps. Slots replaced or dropped from every sharer are
-freed only after the maps that stopped naming them are on disk. A newly rebuilt shared leg carries
+freed only after the maps that stopped naming them are on disk. A surplus leg
+is removed while the extent lock and slot fence still protect its owner from
+concurrent writes and reuse. A newly rebuilt shared leg carries
 the current map share count in memory until its slot entry is published;
 resync does not write one slot-table entry per clone while holding the slab
 registry.

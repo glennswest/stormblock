@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828, resync now removes surplus legs while holding the extent lock and slot fence used to select them, closing a writer/reuse race before the global map rewrite.
 - **fix:** #828, shared-leg resync publication and surplus-leg removal now wait for seals of other volumes whose maps they can rewrite. Dropped slots remain owed until all updated volume records are durable; a cross-volume seal and policy-drop regression checks the fence and deferred release.
 - **fix:** #828, uncached integrity reads now propagate through partition and transport retry wrappers and bypass volatile emulated, HTTP range and ISO chunk caches; parity fallback preserves the caller's cache choice. Regressions exercise wrapped physical reads and a remote range changing beneath a cached read.
 - **fix:** #820, boot erase-word recovery now refuses unreadable pending, outcome and appliance records instead of treating them as absent; a refusal cannot overwrite an unreadable outcome record. Regression tests cover malformed and unreadable records.

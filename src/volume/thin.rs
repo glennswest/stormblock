@@ -470,6 +470,7 @@ struct Deferred {
 struct UnitOutcome {
     rebuilt: usize,
     added: usize,
+    dropped: usize,
     verified: usize,
     unrecoverable: usize,
     bytes: u64,
@@ -2989,6 +2990,7 @@ impl ThinVolumeHandle {
     async fn absorb(&self, report: &mut ResyncReport, deferred: &mut Vec<Deferred>, out: UnitOutcome, opts: &ResyncOptions) {
         report.legs_rebuilt += out.rebuilt;
         report.legs_added += out.added;
+        report.legs_dropped += out.dropped;
         report.parity_verified += out.verified;
         report.unrecoverable += out.unrecoverable;
         report.bytes_copied += out.bytes;
@@ -3031,13 +3033,11 @@ impl ThinVolumeHandle {
         };
         report.units_considered += todo.len();
         let mut deferred: Vec<Deferred> = Vec::new();
-        let mut drops: Vec<Leg> = Vec::new();
         {
             let mut outs = futures_util::stream::iter(todo)
                 .map(|vext| self.mirror_extent(vext, copies, policy, opts))
                 .buffer_unordered(opts.in_flight.max(1));
-            while let Some((out, d)) = outs.next().await {
-                drops.extend(d);
+            while let Some(out) = outs.next().await {
                 self.absorb(report, &mut deferred, out, opts).await;
             }
         }
@@ -3046,8 +3046,7 @@ impl ThinVolumeHandle {
         // stopped being shared meanwhile is done again, under its lock.
         let redo = self.publish_deferred(deferred, report).await;
         for vext in redo {
-            let (out, d) = self.mirror_extent(vext, copies, policy, opts).await;
-            drops.extend(d);
+            let out = self.mirror_extent(vext, copies, policy, opts).await;
             let mut none = Vec::new();
             self.absorb(report, &mut none, out, opts).await;
             // Shared again already — leave it for the next resync.
@@ -3056,38 +3055,13 @@ impl ThinVolumeHandle {
             }
         }
 
-        if !drops.is_empty() {
-            // A seal record must not capture one of these legs between map
-            // removal and slot release, then reboot into a freed slot. The
-            // rewrite touches every sharer, not just this volume.
-            let _seal = self.snap_gate.read().await;
-            let _shared = shared_map_seal_gate().read().await;
-            {
-                let mut gem = self.gem.write().await;
-                let mut removed = Vec::new();
-                for leg in &drops {
-                    if gem.drop_leg_everywhere(*leg) > 0 {
-                        report.legs_dropped += 1;
-                        removed.push(*leg);
-                    }
-                }
-                // `free` retires the whole slot regardless of its recorded
-                // share count. A map left with this as its only leg still
-                // owns it, even if another map dropped a surplus copy.
-                let named = gem.count_naming(&removed.iter().copied().collect());
-                report.owed.extend(removed.into_iter().filter(|leg| !named.contains_key(leg)));
-            }
-            // The caller writes all volume records before releasing owed
-            // slots, including a sealed sharer's old mapping after a reboot.
-        }
     }
 
     /// One extent of a mirrored (or unreplicated) volume, under its lock.
-    /// Returns what it did and any surplus legs to drop.
-    async fn mirror_extent(&self, vext: u64, copies: usize, policy: &RedundancyPolicy, opts: &ResyncOptions) -> (UnitOutcome, Vec<Leg>) {
+    async fn mirror_extent(&self, vext: u64, copies: usize, policy: &RedundancyPolicy, opts: &ResyncOptions) -> UnitOutcome {
         let mut out = UnitOutcome::default();
         if Self::cancelled(opts) {
-            return (out, Vec::new());
+            return out;
         }
         // Paid before the lock: a rebuild waiting for its budget must not
         // hold the extent away from the writes it is yielding to.
@@ -3100,7 +3074,7 @@ impl ThinVolumeHandle {
         let _e = self.shard(vext).lock().await;
         let (loc, _held) = self.fenced_lookup(vext).await;
         let Some(loc) = loc else {
-            return (out, Vec::new());
+            return out;
         };
         let (healthy, missing): (Vec<Leg>, Vec<Leg>) = {
             let reg = self.registry.read().await;
@@ -3109,7 +3083,7 @@ impl ThinVolumeHandle {
         if healthy.is_empty() {
             out.unrecoverable += 1;
             out.errors.push(format!("extent {vext}: no readable leg"));
-            return (out, Vec::new());
+            return out;
         }
         let want_new = copies.saturating_sub(healthy.len());
         if want_new == 0 {
@@ -3119,7 +3093,25 @@ impl ThinVolumeHandle {
             while hs.len() > copies {
                 extra.push(hs.pop().unwrap());
             }
-            return (out, extra);
+            if !extra.is_empty() {
+                // Keep the extent's shard and slot fences until the global
+                // rewrite is published. Otherwise a writer can COW or reuse
+                // an extra slot before drop_leg_everywhere visits it.
+                let _shared = shared_map_seal_gate().read().await;
+                let mut gem = self.gem.write().await;
+                let mut removed = Vec::new();
+                for leg in extra {
+                    if gem.drop_leg_everywhere(leg) > 0 {
+                        out.dropped += 1;
+                        removed.push(leg);
+                    }
+                }
+                // `free` retires the entire slot. A map that still needs
+                // it as its only leg keeps ownership after this drop.
+                let named = gem.count_naming(&removed.iter().copied().collect());
+                out.owed.extend(removed.into_iter().filter(|leg| !named.contains_key(leg)));
+            }
+            return out;
         }
         let mut data = vec![0u8; self.slot_size as usize];
         let mut got = false;
@@ -3134,7 +3126,7 @@ impl ThinVolumeHandle {
         if !got {
             out.unrecoverable += 1;
             out.errors.push(format!("extent {vext}: every leg failed to read"));
-            return (out, Vec::new());
+            return out;
         }
         let mut taken: Vec<FailureDomain> = {
             let reg = self.registry.read().await;
@@ -3201,7 +3193,7 @@ impl ThinVolumeHandle {
         }
         // Extras still missing but not replaced (allocation failed) stay
         // listed; the volume remains degraded and says so.
-        (out, Vec::new())
+        out
     }
 
     async fn carry_rebuilt_shares(&self, leg: Leg, shares: u32) -> DriveResult<()> {
