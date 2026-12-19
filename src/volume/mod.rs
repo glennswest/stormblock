@@ -708,45 +708,47 @@ impl VolumeManager {
         lineage: &HashSet<VolumeId>,
     ) -> Result<usize, String> {
         let _pin = gem::pin_resident(gem).await.map_err(|e| format!("the maps do not load: {e}"))?;
-        let g = gem.write().await;
-        let mut reg = registry.write().await;
-        let legs: Vec<(u64, gem::Leg)> = match g.volume_extents(&id) {
-            Some(it) => it.flat_map(|(v, loc)| loc.legs().map(move |l| (v, l)).collect::<Vec<_>>()).collect(),
-            None => return Ok(0),
+        let legs: Vec<(u64, gem::Leg)> = {
+            let g = gem.read().await;
+            match g.volume_extents(&id) {
+                Some(it) => it.flat_map(|(v, loc)| loc.legs().map(move |l| (v, l)).collect::<Vec<_>>()).collect(),
+                None => return Ok(0),
+            }
         };
-        let mut bad: Vec<(u64, gem::Leg, u32)> = Vec::new();
-        for (vext, leg) in legs {
-            let Some(slab) = reg.get(&leg.slab_id) else { continue };
-            if let Some(s) = slab.get_slot(leg.slot_idx).await {
-                if s.state.is_owned() && !(lineage.contains(&s.volume_id) || s.ref_count >= 2) {
-                    bad.push((vext, leg, s.ref_count));
+        let mut bad: Vec<(u64, gem::Leg, crate::drive::slab::Slot, u64)> = Vec::new();
+        {
+            let reg = registry.read().await;
+            for (vext, leg) in legs {
+                let Some(slab) = reg.get(&leg.slab_id) else { continue };
+                let epoch = slab.table().epoch();
+                if let Some(s) = slab.get_slot(leg.slot_idx).await {
+                    if slab.table().epoch() == epoch && s.state.is_owned()
+                        && !(lineage.contains(&s.volume_id) || s.ref_count >= 2) {
+                        bad.push((vext, leg, s, epoch));
+                    }
                 }
             }
         }
-        let named = g.count_naming(&bad.iter().map(|(_, l, _)| *l).collect());
+        let named = {
+            let g = gem.read().await;
+            g.count_naming(&bad.iter().map(|(_, l, _, _)| *l).collect())
+        };
+        let reg = registry.write().await;
         let mut done = 0usize;
-        for (vext, leg, refs) in bad {
+        let mut changed = HashSet::new();
+        for (vext, leg, slot, epoch) in bad {
             let n = named.get(&leg).copied().unwrap_or(0);
-            let Some(slab) = reg.get_mut(&leg.slab_id) else { continue };
-            let r = if n >= 2 {
-                let mut r = Ok(());
-                for _ in refs..n {
-                    r = slab.inc_ref(leg.slot_idx).await;
-                    if r.is_err() {
-                        break;
-                    }
-                }
-                r
-            } else {
-                slab.reassign_slot(leg.slot_idx, id, vext).await
-            };
-            match r {
-                Ok(()) => done += 1,
-                Err(e) => tracing::warn!(
-                    "volume {id} extent {vext}: slot {}:{} not set right: {e}",
-                    leg.slab_id.0, leg.slot_idx
-                ),
+            let Some(slab) = reg.get(&leg.slab_id) else { continue };
+            let owner = (n < 2).then_some((id, vext));
+            if slab.repair_golden_slot_pending(leg.slot_idx, &slot, epoch, owner, n.max(slot.ref_count)) {
+                done += 1;
+                changed.insert(leg.slab_id);
             }
+        }
+        drop(reg);
+        for slab_id in changed {
+            crate::drive::slab::sync_registered(registry, slab_id).await
+                .map_err(|e| format!("golden {id}: slot repair on slab {}: {e}", slab_id.0))?;
         }
         Ok(done)
     }
@@ -5171,6 +5173,81 @@ async fn raise_shares(reg: &mut SlabRegistry, view: &gem::SlotView, rebuilt: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SlowRepairWrites {
+        inner: Arc<dyn crate::drive::BlockDevice>,
+        slow: Arc<std::sync::atomic::AtomicBool>,
+        writing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::drive::BlockDevice for SlowRepairWrites {
+        fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
+        fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            self.inner.read(offset, buf).await
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> {
+            if self.slow.load(std::sync::atomic::Ordering::Acquire) {
+                self.writing.store(true, std::sync::atomic::Ordering::Release);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            self.inner.write(offset, buf).await
+        }
+        async fn flush(&self) -> crate::drive::DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> crate::drive::DriveResult<()> {
+            self.inner.discard(offset, len).await
+        }
+    }
+
+    #[tokio::test]
+    async fn golden_repair_table_write_does_not_hold_extent_map() {
+        use crate::drive::slab::Slab;
+        use crate::drive::filedev::FileDevice;
+        use crate::placement::topology::StorageTier;
+        let dir = tempfile::tempdir().unwrap();
+        let file: Arc<dyn crate::drive::BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(dir.path().join("slab.bin").to_str().unwrap(), 64 << 20)
+                .await.unwrap(),
+        );
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dev: Arc<dyn crate::drive::BlockDevice> = Arc::new(SlowRepairWrites {
+            inner: file, slow: slow.clone(), writing: writing.clone(),
+        });
+        let mut slab = Slab::format(dev, 4096, StorageTier::Hot).await.unwrap();
+        let golden = VolumeId::new();
+        let other = VolumeId::new();
+        let slot = slab.allocate(other, 0).await.unwrap();
+        let slab_id = slab.slab_id();
+        let mut registry = SlabRegistry::new();
+        registry.add(slab);
+        let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(registry));
+        crate::drive::slab::sync_registered(&registry, slab_id).await.unwrap();
+        let mut map = GlobalExtentMap::new();
+        map.insert(golden, 0, gem::ExtentLocation::new(slab_id, slot));
+        let gem = Arc::new(crate::lockwatch::TrackedRwLock::new(map));
+        slow.store(true, std::sync::atomic::Ordering::Release);
+        let task = {
+            let (gem, registry) = (gem.clone(), registry.clone());
+            tokio::spawn(async move {
+                VolumeManager::repair_golden_slots(&gem, &registry, golden, &HashSet::from([golden])).await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !writing.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("repair did not reach slow table write");
+        let read = tokio::time::timeout(std::time::Duration::from_millis(100), gem.read()).await;
+        assert!(read.is_ok(), "extent map reader waited for slot-table I/O");
+        assert_eq!(task.await.unwrap().unwrap(), 1);
+        let reg = registry.read().await;
+        assert_eq!(reg.get(&slab_id).unwrap().get_slot(slot).await.unwrap().volume_id, golden);
+    }
 
     /// #476: a disk whose records name a slab that is not attached drops
     /// thousands of mappings; that is said once for the slab (with its

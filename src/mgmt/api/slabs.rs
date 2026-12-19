@@ -610,12 +610,13 @@ pub async fn durability(State(state): State<Arc<AppState>>) -> Response {
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "slabs", "method" => "durability")
         .increment(1);
 
-    let mgr = state.volume_manager.lock().await;
-    let fault = mgr.durability_fault();
-    let slabs = mgr.metadata_pressure().await;
-    drop(mgr);
+    refresh_durability_report(&state);
+    let report = state.durability_report.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some((_, slabs)) = report else {
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "durability report is initializing").into_response();
+    };
+    let fault = state.durability.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let sum = summarize(fault.as_deref(), &slabs);
-    remember(&sum);
     let short = &sum.short;
     let stale = &sum.stale;
     Json(serde_json::json!({
@@ -663,26 +664,36 @@ pub fn summarize(fault: Option<&str>, slabs: &[crate::volume::MetadataPressure])
     DurabilitySummary { ok: fault.is_none() && short.is_empty(), stale, short }
 }
 
-static LAST_SUMMARY: std::sync::Mutex<Option<DurabilitySummary>> = std::sync::Mutex::new(None);
-
-fn remember(s: &DurabilitySummary) {
-    *LAST_SUMMARY.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+/// Only the publisher scans metadata. HTTP readers clone a complete report
+/// and never wait for either the manager or the registry (#824).
+pub(crate) fn refresh_durability_report(state: &Arc<AppState>) {
+    use std::sync::atomic::Ordering;
+    if state.durability_refreshed_at.lock().unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+        return;
+    }
+    if state.durability_refreshing.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let report = {
+            let mgr = state.volume_manager.lock().await;
+            (mgr.durability_fault(), mgr.metadata_pressure().await)
+        };
+        *state.durability_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        *state.durability_refreshed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        state.durability_refreshing.store(false, Ordering::Release);
+    });
 }
 
 /// For the open health (#587): read without waiting on the volume manager
 /// (#571); while it is busy, the last reading, or nothing before the first.
-pub async fn summary_for_health(state: &AppState) -> Option<DurabilitySummary> {
-    match state.volume_manager.try_lock() {
-        Ok(mgr) => {
-            let fault = mgr.durability_fault();
-            let slabs = mgr.metadata_pressure().await;
-            drop(mgr);
-            let s = summarize(fault.as_deref(), &slabs);
-            remember(&s);
-            Some(s)
-        }
-        Err(_) => LAST_SUMMARY.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    }
+pub async fn summary_for_health(state: &Arc<AppState>) -> Option<DurabilitySummary> {
+    refresh_durability_report(state);
+    let fault = state.durability.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    state.durability_report.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .map(|(_, slabs)| summarize(fault.as_deref(), slabs))
 }
 
 /// `POST /api/v1/slabs/{id}/upgrade` (#158): migrate a metadata slab to
@@ -841,5 +852,27 @@ mod durability_summary_tests {
         assert!(!s.ok);
         assert_eq!(s.short, ["a"]);
         assert!(!summarize(Some("persist failed"), &[slab("a", true, false)]).ok);
+    }
+
+    #[tokio::test]
+    async fn durability_answers_from_last_report_while_manager_is_held() {
+        let vm = crate::volume::VolumeManager::new(4096);
+        let registry = vm.registry().clone();
+        let gem = vm.gem().clone();
+        let state = Arc::new(AppState::new(
+            crate::mgmt::config::StormBlockConfig::default(),
+            vm,
+            registry,
+            gem,
+        ));
+        *state.durability_report.lock().unwrap() = Some((None, vec![slab("a", true, false)]));
+        let guard = state.volume_manager.lock().await;
+        let response = tokio::time::timeout(std::time::Duration::from_millis(100), durability(State(state.clone())))
+            .await.expect("GET waited for the manager");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["slabs"][0]["slab_id"], "a");
+        drop(guard);
     }
 }

@@ -108,7 +108,14 @@ async fn probes_stay_public_and_health_reports_the_mode() {
 
     let health = c.get(format!("{base}/api/v1/health")).send().await.unwrap();
     assert_eq!(health.status().as_u16(), 200);
-    let body: serde_json::Value = health.json().await.unwrap();
+    let mut body: serde_json::Value = health.json().await.unwrap();
+    for _ in 0..50 {
+        if body["metadata"].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        body = c.get(format!("{base}/api/v1/health")).send().await.unwrap().json().await.unwrap();
+    }
     assert_eq!(body["auth"], "required");
     assert_eq!(body["service"], "stormblock");
     // #322: a node on its own drives is not diskless, and says so openly.
@@ -121,15 +128,8 @@ async fn probes_stay_public_and_health_reports_the_mode() {
     assert_eq!(body["metadata"]["stale"], serde_json::json!([]), "{body}");
     assert_eq!(body["metadata"]["short"], serde_json::json!([]), "{body}");
     assert_eq!(c.get(format!("{base}/api/v1/slabs/durability")).send().await.unwrap().status().as_u16(), 401);
-    let d: serde_json::Value = c
-        .get(format!("{base}/api/v1/slabs/durability"))
-        .bearer_auth("sekrit")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let d: serde_json::Value = c.get(format!("{base}/api/v1/slabs/durability"))
+        .bearer_auth("sekrit").send().await.unwrap().json().await.unwrap();
     assert_eq!(d["ok"], body["metadata"]["ok"], "{d}");
 
     server.abort();

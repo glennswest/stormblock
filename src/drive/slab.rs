@@ -1956,6 +1956,22 @@ impl Slab {
         self.inc_ref_batch(&extra).await
     }
 
+    /// Carry shares onto a destination allocated by this writer. Its entry
+    /// is already in `pending`, so publication needs no table read or write
+    /// while the extent map is locked (#825).
+    pub fn carry_shares_pending(&mut self, slot_idx: u64, shares: u32) -> DriveResult<()> {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = p.entries.get_mut(&slot_idx).ok_or_else(||
+            DriveError::Other(anyhow::anyhow!("destination slot {slot_idx} has no pending entry"))
+        )?;
+        if !slot.state.is_owned() {
+            return Err(DriveError::Other(anyhow::anyhow!("destination slot {slot_idx} is free")));
+        }
+        slot.ref_count = slot.ref_count.max(shares);
+        p.ready.insert(slot_idx);
+        Ok(())
+    }
+
     /// Increment reference counts on many slots at once.
     ///
     /// Cloning a volume bumps every extent it shares with its source. The
@@ -2313,6 +2329,42 @@ impl Slab {
         self.persist_slot(slot_idx).await
     }
 
+    /// Restore a golden's slot owner or minimum share count using a slot
+    /// entry read before the registry guard. The next registered sync writes
+    /// it with no global lock held (#825).
+    pub fn repair_golden_slot_pending(
+        &self,
+        slot_idx: u64,
+        expected: &Slot,
+        table_epoch: u64,
+        owner: Option<(VolumeId, u64)>,
+        minimum_refs: u32,
+    ) -> bool {
+        if self.table.epoch() != table_epoch {
+            return false;
+        }
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let current = p.entries.get(&slot_idx).unwrap_or(expected);
+        if !current.state.is_owned()
+            || current.volume_id != expected.volume_id
+            || current.virtual_extent_idx != expected.virtual_extent_idx
+            || current.ref_count != expected.ref_count
+            || current.generation != expected.generation
+        {
+            return false;
+        }
+        let mut updated = current.clone();
+        if let Some((volume_id, vext_idx)) = owner {
+            updated.volume_id = volume_id;
+            updated.virtual_extent_idx = vext_idx;
+            updated.generation += 1;
+        }
+        updated.ref_count = updated.ref_count.max(minimum_refs);
+        p.entries.insert(slot_idx, updated);
+        p.ready.insert(slot_idx);
+        true
+    }
+
     /// The (volume, recorded virtual extent) that owns an allocated slot,
     /// as its slot entry says: the owner a share count belongs to (#155).
     pub async fn owner(&self, slot_idx: u64) -> Option<(VolumeId, u64)> {
@@ -2340,6 +2392,18 @@ impl Slab {
     pub async fn get_slot(&self, slot_idx: u64) -> Option<Slot> {
         self.in_range(slot_idx).ok()?;
         self.slot_now(slot_idx).await.ok()
+    }
+
+    /// The current slot without device I/O, using a table entry read before
+    /// the caller took its publish locks. `None` asks the caller to read and
+    /// retry after a concurrent table write (#825).
+    pub fn get_slot_preread(&self, slot_idx: u64, pre: &super::slottable::Preread) -> Option<Slot> {
+        self.in_range(slot_idx).ok()?;
+        if let Some(slot) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&slot_idx) {
+            return Some(slot.clone());
+        }
+        (pre.epoch == self.table.epoch() && pre.epoch % 2 == 0)
+            .then(|| pre.entries.get(&slot_idx).cloned()).flatten()
     }
 
     /// Slab UUID.

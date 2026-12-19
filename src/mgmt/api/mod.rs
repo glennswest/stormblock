@@ -1050,6 +1050,7 @@ async fn version() -> Response {
 /// Build the complete API router.
 pub fn router(state: Arc<AppState>) -> Router {
     volumes::spawn_read_table_if_needed(state.clone());
+    slabs::refresh_durability_report(&state);
     let r = Router::new()
         .route("/api/v1/health", axum::routing::get(health).with_state(state.clone()))
         .route("/api/v1/version", axum::routing::get(version))

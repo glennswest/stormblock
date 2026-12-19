@@ -444,6 +444,11 @@ pub struct AppState {
     /// (#428): health reads it with no manager lock, the collector pauses on
     /// it.
     pub durability: Arc<std::sync::Mutex<Option<String>>>,
+    /// Last complete metadata durability report. HTTP reads only this copy;
+    /// a detached refresh may wait for the manager without delaying a reader.
+    pub durability_report: std::sync::Mutex<Option<(Option<String>, Vec<crate::volume::MetadataPressure>)>>,
+    pub durability_refreshing: std::sync::atomic::AtomicBool,
+    pub durability_refreshed_at: std::sync::Mutex<Option<std::time::Instant>>,
     #[cfg(feature = "iscsi")]
     pub iscsi_target: tokio::sync::RwLock<Option<Arc<IscsiTarget>>>,
     /// Live NVMe-oF target, so exports can add namespaces at runtime (#26).
@@ -756,6 +761,9 @@ impl AppState {
             discovery: None,
             last_gc: None,
             durability,
+            durability_report: std::sync::Mutex::new(None),
+            durability_refreshing: std::sync::atomic::AtomicBool::new(false),
+            durability_refreshed_at: std::sync::Mutex::new(None),
             #[cfg(feature = "iscsi")]
             iscsi_target: tokio::sync::RwLock::new(None),
             nvmeof_target: tokio::sync::RwLock::new(None),

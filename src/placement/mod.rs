@@ -920,51 +920,52 @@ impl PlacementEngine {
             Err(e) => return give_back(write_err(format!("reading the copy back: {e}"))).await,
         }
 
-        // 2. Publish, briefly — if the extent still names the source. Its
-        // table page read first, with no lock held (#155, #269).
-        let table = registry.read().await.get(&old.slab_id).map(|s| s.table());
-        if let Some(t) = table {
-            t.prefetch([old.slot_idx]).await;
-        }
-        let mut g = gem.write().await;
-        let mut r = registry.write().await;
-        r.commit(dest_id, dest_slot);
-        let still = g.lookup(volume_id, vext_idx).and_then(|l| l.leg_on(old.slab_id)) == Some(old);
-        let shares = match r.get(&old.slab_id) {
-            Some(s) => s.get_slot(old.slot_idx).await.filter(|s| s.state.is_owned()).map(|s| s.ref_count),
-            None => None,
+        // 2. Publish, briefly. A table read is made before the guards, and
+        // an epoch change retries outside them (#825).
+        let Some(table) = registry.read().await.get(&old.slab_id).map(|s| s.table()) else {
+            return give_back(PlacementError::SlabNotFound(old.slab_id)).await;
         };
-        let Some(shares) = shares.filter(|_| still) else {
-            if let Some(slab) = r.get_mut(&dest_id) {
-                let _ = slab.free(dest_slot).await;
+        for _ in 0..3 {
+            let pre = match table.read_many(&[old.slot_idx]).await {
+                Ok(pre) => pre,
+                Err(e) => return give_back(read_err(e.to_string())).await,
+            };
+            let mut g = gem.write().await;
+            let mut r = registry.write().await;
+            if pre.epoch != table.epoch() || pre.epoch % 2 != 0 {
+                drop(r);
+                drop(g);
+                continue;
             }
-            return Err(PlacementError::ExtentNotFound { volume_id, vext_idx });
-        };
-        let Some(slab) = r.get_mut(&dest_id) else {
-            return Err(PlacementError::SlabNotFound(dest_id));
-        };
-        // Its entry is published at the destination's next flush, after the
-        // data it names (#171).
-        slab.confirm(dest_slot);
-        // The share count with it, not a table write for each share (#723).
-        if let Err(e) = slab.carry_shares(dest_slot, shares).await {
-            tracing::warn!(
-                volume = %volume_id, slab = %dest_id, slot = dest_slot,
-                "could not carry the share count to the moved slot: {e}"
-            );
+            let still = g.lookup(volume_id, vext_idx).and_then(|l| l.leg_on(old.slab_id)) == Some(old);
+            let shares = r.get(&old.slab_id)
+                .and_then(|s| s.get_slot_preread(old.slot_idx, &pre))
+                .filter(|s| s.state.is_owned()).map(|s| s.ref_count);
+            if !still || shares.is_none() {
+                drop(r);
+                drop(g);
+                return give_back(PlacementError::ExtentNotFound { volume_id, vext_idx }).await;
+            }
+            r.commit(dest_id, dest_slot);
+            let Some(slab) = r.get_mut(&dest_id) else {
+                drop(r);
+                drop(g);
+                return give_back(PlacementError::SlabNotFound(dest_id)).await;
+            };
+            slab.confirm(dest_slot);
+            if let Err(e) = slab.carry_shares_pending(dest_slot, shares.unwrap()) {
+                tracing::warn!(volume = %volume_id, slab = %dest_id, slot = dest_slot,
+                    "could not carry the share count to the moved slot: {e}");
+            }
+            let mut moves = HashMap::new();
+            moves.insert(old, Leg::new(dest_id, dest_slot));
+            g.rewrite_legs(&moves);
+            self.owed.lock().unwrap().push((old.slab_id, old.slot_idx));
+            return Ok(MigrateExtentResult {
+                volume_id, vext_idx, source_slab: old.slab_id, dest_slab: dest_id, dest_slot,
+            });
         }
-        let new = Leg::new(dest_id, dest_slot);
-        let mut moves = HashMap::new();
-        moves.insert(old, new);
-        g.rewrite_legs(&moves);
-        self.owed.lock().unwrap().push((old.slab_id, old.slot_idx));
-        Ok(MigrateExtentResult {
-            volume_id,
-            vext_idx,
-            source_slab: old.slab_id,
-            dest_slab: dest_id,
-            dest_slot,
-        })
+        give_back(PlacementError::Busy { slab_id: old.slab_id, slot_idx: old.slot_idx }).await
     }
 
     /// Move a window of legs to `dest` the way a slow disk wants them (#401,
@@ -1127,57 +1128,96 @@ impl PlacementEngine {
         let (read_took, ()) = futures_util::join!(reader, writer);
         times.read = read_took;
 
-        // Publish, briefly: one sweep for the window. Table pages first, with
-        // no lock held (#155, #269).
-        let tables: Vec<_> = {
+        // Publish the window from table entries read before either publish
+        // guard. If a table changed, read again off-lock (#825).
+        let tables: HashMap<SlabId, (Arc<crate::drive::slottable::SlotTable>, Vec<u64>)> = {
             let r = registry.read().await;
-            written.iter().filter_map(|(i, _)| r.get(&items[*i].2.slab_id).map(|s| (s.table(), items[*i].2.slot_idx))).collect()
+            let mut tables = HashMap::new();
+            for (i, _) in &written {
+                let old = items[*i].2;
+                if let Some(slab) = r.get(&old.slab_id) {
+                    tables.entry(old.slab_id).or_insert_with(|| (slab.table(), Vec::new())).1.push(old.slot_idx);
+                }
+            }
+            tables
         };
-        for (t, slot) in tables {
-            t.prefetch([slot]).await;
+        for _ in 0..3 {
+            let mut preread = HashMap::with_capacity(tables.len());
+            for (id, (table, slots)) in &tables {
+                match table.read_many(slots).await {
+                    Ok(pre) => { preread.insert(*id, pre); }
+                    Err(e) => { tracing::warn!(slab = %id.0, "migration table read: {e}"); }
+                }
+            }
+            if preread.len() != tables.len() {
+                continue;
+            }
+            let mut g = gem.write().await;
+            let mut r = registry.write().await;
+            if preread.iter().any(|(id, pre)| r.get(id).is_none_or(|s|
+                pre.epoch != s.table().epoch() || pre.epoch % 2 != 0)) {
+                drop(r);
+                drop(g);
+                continue;
+            }
+            let mut to_free = failed_slots.clone();
+            for slot in &to_free {
+                r.commit(dest_id, *slot);
+            }
+            let mut moves = HashMap::new();
+            for &(i, slot) in &written {
+                let (vol, vext, old, _) = items[i];
+                r.commit(dest_id, slot);
+                let still = g.lookup(vol, vext).and_then(|l| l.leg_on(old.slab_id)) == Some(old);
+                let shares = r.get(&old.slab_id)
+                    .and_then(|s| preread.get(&old.slab_id).and_then(|pre| s.get_slot_preread(old.slot_idx, pre)))
+                    .filter(|s| s.state.is_owned()).map(|s| s.ref_count);
+                let Some(slab) = r.get_mut(&dest_id) else {
+                    out[i] = Some(Err(PlacementError::SlabNotFound(dest_id)));
+                    continue;
+                };
+                let Some(shares) = shares.filter(|_| still) else {
+                    to_free.push(slot);
+                    out[i] = Some(Err(PlacementError::ExtentNotFound { volume_id: vol, vext_idx: vext }));
+                    continue;
+                };
+                slab.confirm(slot);
+                if let Err(e) = slab.carry_shares_pending(slot, shares) {
+                    tracing::warn!(volume = %vol, slab = %dest_id, slot, "could not carry the share count to the moved slot: {e}");
+                }
+                moves.insert(old, Leg::new(dest_id, slot));
+                out[i] = Some(Ok(WindowMove::Moved { dest_slot: slot }));
+            }
+            g.rewrite_legs(&moves);
+            drop(r);
+            drop(g);
+            if !to_free.is_empty() {
+                let mut r = registry.write().await;
+                if let Some(slab) = r.get_mut(&dest_id) {
+                    for slot in to_free {
+                        let _ = slab.free(slot).await;
+                    }
+                }
+            }
+            self.owed.lock().unwrap().extend(moves.keys().map(|l| (l.slab_id, l.slot_idx)));
+            return (out.into_iter().map(|o| o.unwrap_or(Err(PlacementError::NoDestination))).collect(), times);
         }
-        let mut g = gem.write().await;
-        let mut r = registry.write().await;
-        for slot in failed_slots {
-            r.commit(dest_id, slot);
+        // A hot table did not give us a stable publish epoch. Nothing was
+        // mapped to the destinations, so return their reservations.
+        {
+            let mut r = registry.write().await;
+            for (_, slot) in &written { r.commit(dest_id, *slot); }
+            for slot in &failed_slots { r.commit(dest_id, *slot); }
             if let Some(slab) = r.get_mut(&dest_id) {
-                let _ = slab.free(slot).await;
+                for slot in written.iter().map(|(_, slot)| *slot).chain(failed_slots) {
+                    let _ = slab.free(slot).await;
+                }
             }
         }
-        let mut moves = HashMap::new();
-        for (i, slot) in written {
-            let (vol, vext, old, _) = items[i];
-            r.commit(dest_id, slot);
-            let still = g.lookup(vol, vext).and_then(|l| l.leg_on(old.slab_id)) == Some(old);
-            let shares = match r.get(&old.slab_id) {
-                Some(s) => s.get_slot(old.slot_idx).await.filter(|s| s.state.is_owned()).map(|s| s.ref_count),
-                None => None,
-            };
-            let Some(slab) = r.get_mut(&dest_id) else {
-                out[i] = Some(Err(PlacementError::SlabNotFound(dest_id)));
-                continue;
-            };
-            let Some(shares) = shares.filter(|_| still) else {
-                let _ = slab.free(slot).await;
-                out[i] = Some(Err(PlacementError::ExtentNotFound { volume_id: vol, vext_idx: vext }));
-                continue;
-            };
-            // Its entry is published at the destination's next flush, after
-            // the data it names (#171).
-            slab.confirm(slot);
-            // The share count with it, not a table write for each share:
-            // on a drive-managed SMR disk those scattered writes are what a
-            // stream of runs is slowed by (#723).
-            if let Err(e) = slab.carry_shares(slot, shares).await {
-                tracing::warn!(volume = %vol, slab = %dest_id, slot, "could not carry the share count to the moved slot: {e}");
-            }
-            moves.insert(old, Leg::new(dest_id, slot));
-            out[i] = Some(Ok(WindowMove::Moved { dest_slot: slot }));
+        for (i, _) in written {
+            let old = items[i].2;
+            out[i] = Some(Err(PlacementError::Busy { slab_id: old.slab_id, slot_idx: old.slot_idx }));
         }
-        g.rewrite_legs(&moves);
-        drop(r);
-        drop(g);
-        self.owed.lock().unwrap().extend(moves.keys().map(|l| (l.slab_id, l.slot_idx)));
         (out.into_iter().map(|o| o.unwrap_or(Err(PlacementError::NoDestination))).collect(), times)
     }
 
