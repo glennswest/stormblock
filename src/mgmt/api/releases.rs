@@ -739,13 +739,18 @@ pub(crate) fn serve_device(
             let skip = (offset - aligned_start) as usize;
             let span = ((skip + len) as u64).div_ceil(bs) * bs;
             let mut buf = crate::drive::dma::DmaBuf::zeroed(span as usize);
-            match dev.read(aligned_start, &mut buf).await {
-                Ok(_) => Some((
+            match dev.read_uncached(aligned_start, &mut buf).await {
+                Ok(n) if n >= skip + len => Some((
                     Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(
                         &buf[skip..skip + len],
                     )),
                     (dev, offset + len as u64),
                 )),
+                Ok(n) => {
+                    let error = format!("short download read at {aligned_start}: wanted {} bytes, got {n}", skip + len);
+                    tracing::error!(what = %label, offset, "{error}");
+                    Some((Err(std::io::Error::other(error)), (dev, end + 1)))
+                }
                 Err(e) => {
                     // Ending the body early is the only signal available
                     // mid-stream; say why on the way out so it is not a silent

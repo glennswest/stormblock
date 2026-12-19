@@ -1881,11 +1881,11 @@ impl ThinVolumeHandle {
     }
 
     /// Read a range of an extent from whichever leg answers.
-    async fn read_extent(&self, vext: u64, loc: &ExtentLocation, off: u64, buf: &mut [u8]) -> DriveResult<()> {
+    async fn read_extent(&self, vext: u64, loc: &ExtentLocation, off: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<()> {
         let mut last: Option<DriveError> = None;
-        // A sealed volume's extents, and those a clone shares, are never
-        // written in place: their bytes go through the read cache (#673).
-        let cache = self.is_sealed() || loc.ref_count > 1;
+        // Ordinary reads of sealed or shared extents use the slot cache;
+        // integrity reads take the underlying leg (#828).
+        let cache = use_cache && (self.is_sealed() || loc.ref_count > 1);
         for leg in self.usable_legs(loc, vext) {
             let r = if cache { self.read_leg_cached(leg, off, buf).await } else { self.read_leg(leg, off, buf).await };
             match r {
@@ -3674,7 +3674,7 @@ impl ThinVolumeHandle {
 
 
     /// Whole blocks only, which is what everything below this expects.
-    async fn read_blocks(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+    async fn read_blocks(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
         let buf_len = buf.len() as u64;
         let mut bytes_read = 0u64;
         let mut pos = offset;
@@ -3704,7 +3704,7 @@ impl ThinVolumeHandle {
                 Some(loc) => {
                     // Still read from the appliance: moved first (#411).
                     crate::flowhot::note(&loc);
-                    self.read_extent(vext_idx, &loc, off_in_slot, &mut buf[buf_start..buf_end]).await?;
+                    self.read_extent(vext_idx, &loc, off_in_slot, &mut buf[buf_start..buf_end], use_cache).await?;
                 }
                 None => {
                     // Unallocated — return zeros
@@ -3737,7 +3737,7 @@ impl ThinVolumeHandle {
     /// Cheap for the same reason: an unmapped extent is answered with zeros
     /// and no device I/O, so widening a read on a volume being formatted costs
     /// a slightly larger `memset` and nothing else.
-    async fn read_padded_to_block(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+    async fn read_padded_to_block(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -3746,7 +3746,7 @@ impl ThinVolumeHandle {
         let span_end = (offset + buf.len() as u64).div_ceil(bs) * bs;
 
         let mut block = vec![0u8; (span_end - first) as usize];
-        self.read_blocks(first, &mut block).await?;
+        self.read_blocks(first, &mut block, use_cache).await?;
 
         let at = (offset - first) as usize;
         buf.copy_from_slice(&block[at..at + buf.len()]);
@@ -3754,6 +3754,19 @@ impl ThinVolumeHandle {
         // The caller's length. It asked for this many bytes and it has them;
         // the widening is this layer's business, not the caller's.
         Ok(buf.len())
+    }
+
+    async fn read_with_cache(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
+        self.refuse_if_unknown_scheme()?;
+        self.resident().await?;
+        FOREGROUND_IO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _took = crate::fglat::Timer::new(crate::fglat::Class::Io);
+        let bs = u64::from(self.block_size());
+        if offset % bs == 0 && (buf.len() as u64) % bs == 0 {
+            self.read_blocks(offset, buf, use_cache).await
+        } else {
+            self.read_padded_to_block(offset, buf, use_cache).await
+        }
     }
 
 }
@@ -3830,16 +3843,11 @@ impl BlockDevice for ThinVolumeHandle {
     }
 
     async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
-        self.refuse_if_unknown_scheme()?;
-        self.resident().await?;
-        FOREGROUND_IO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // What the node waits for, which a flow-over paces itself by (#410).
-        let _took = crate::fglat::Timer::new(crate::fglat::Class::Io);
-        let bs = u64::from(self.block_size());
-        if offset % bs == 0 && (buf.len() as u64) % bs == 0 {
-            return self.read_blocks(offset, buf).await;
-        }
-        self.read_padded_to_block(offset, buf).await
+        self.read_with_cache(offset, buf, true).await
+    }
+
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.read_with_cache(offset, buf, false).await
     }
 
     /// Write, taking the per-volume lock only when the mapping must change.

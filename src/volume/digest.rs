@@ -309,7 +309,8 @@ async fn compute_parts(
             let mut reads = futures::stream::iter(ranges)
                 .map(|(off, len)| async move {
                     let mut buf = vec![0u8; len];
-                    dev.read(off, &mut buf).await.map_err(|err| anyhow::anyhow!("reading at {off}: {err}"))?;
+                    let n = dev.read_uncached(off, &mut buf).await.map_err(|err| anyhow::anyhow!("reading at {off}: {err}"))?;
+                    anyhow::ensure!(n == len, "short seal-digest read at {off}: wanted {len}, got {n}");
                     Ok::<_, anyhow::Error>((off, buf))
                 })
                 .buffered(READ_AHEAD);
@@ -325,7 +326,8 @@ async fn compute_parts(
                 out.yielded += bgio::wait_clear(rotational).await;
                 let before = crate::volume::thin::FOREGROUND_IO.load(Relaxed);
                 let t = std::time::Instant::now();
-                dev.read(off, &mut buf[..len]).await.map_err(|err| anyhow::anyhow!("reading at {off}: {err}"))?;
+                let n = dev.read_uncached(off, &mut buf[..len]).await.map_err(|err| anyhow::anyhow!("reading at {off}: {err}"))?;
+                anyhow::ensure!(n == len, "short seal-digest read at {off}: wanted {len}, got {n}");
                 let took = t.elapsed();
                 out.reading += took;
                 take(off, &buf[..len], &mut out);

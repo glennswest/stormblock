@@ -168,7 +168,7 @@ pub async fn digest_first(dev: Arc<dyn BlockDevice>, size: u64) -> Result<String
         let want = step.min(size - off);
         let span = want.div_ceil(bs) * bs;
         let mut buf = crate::drive::dma::DmaBuf::zeroed(span as usize);
-        let read = dev.read(off, &mut buf).await.map_err(|e| format!("read at {off}: {e}"))?;
+        let read = dev.read_uncached(off, &mut buf).await.map_err(|e| format!("read at {off}: {e}"))?;
         if read < want as usize {
             return Err(format!("short read at {off}: wanted {want} bytes, got {read}"));
         }

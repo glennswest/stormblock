@@ -5880,6 +5880,7 @@ mod tests {
 mod redundancy_tests {
     use super::*;
     use crate::drive::filedev::FileDevice;
+    use sha2::Digest as _;
 
     async fn file_slab(dir: &std::path::Path, tag: &str, slot: u64) -> (Slab, String) {
         let path = dir.join(format!("{tag}.bin"));
@@ -6056,6 +6057,51 @@ mod redundancy_tests {
         let mut actual = [0u8; 4096];
         handle.read(0, &mut actual).await.unwrap();
         assert_eq!(actual, [1; 4096]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn integrity_read_bypasses_a_sealed_slots_cached_bytes() {
+        let d = dir();
+        let slot = 4096;
+        let mut mgr = VolumeManager::with_data_dir(slot, d.join("meta")).unwrap();
+        let (slab, _) = file_slab(&d, "digest", slot).await;
+        mgr.add_slab(slab).await;
+        let id = mgr.create_volume_any("golden", slot).await.unwrap();
+        let handle = mgr.get_volume_handle(&id).unwrap();
+        handle.write(0, &[1; 4096]).await.unwrap();
+        handle.flush().await.unwrap();
+        mgr.seal_volume(id, None).await.unwrap();
+
+        crate::volume::read_cache::global().configure(1 << 20);
+        let mut cached = [0u8; 4096];
+        handle.read(0, &mut cached).await.unwrap();
+        assert_eq!(cached, [1; 4096]);
+
+        // Model a changed physical leg without passing through this volume's
+        // write path. An ordinary sealed read may still see its slot cache;
+        // a verification read must see the leg's current bytes.
+        let leg = mgr.gem().read().await.lookup(id, 0).unwrap().primary();
+        let (device, at) = mgr.registry().read().await.get(&leg.slab_id).unwrap()
+            .slot_device_and_offset(leg.slot_idx, 0).unwrap();
+        device.write(at, &[2; 4096]).await.unwrap();
+        device.flush().await.unwrap();
+        handle.read(0, &mut cached).await.unwrap();
+        assert_eq!(cached, [1; 4096], "ordinary reads still use the prior slot cache");
+        let mut fresh = [0u8; 4096];
+        handle.read_uncached(0, &mut fresh).await.unwrap();
+        assert_eq!(fresh, [2; 4096]);
+        assert_eq!(crate::mgmt::goldens::digest_first(handle.clone(), slot).await.unwrap(),
+            hex::encode(sha2::Sha256::digest([2; 4096])));
+        let mut seal_hash = sha2::Sha256::new();
+        seal_hash.update(crate::volume::digest::SCHEME.as_bytes());
+        seal_hash.update(b"\n");
+        seal_hash.update(0u64.to_le_bytes());
+        seal_hash.update([2; 4096]);
+        let expected_seal: [u8; 32] = seal_hash.finalize().into();
+        assert_eq!(crate::volume::digest::compute_at_boot(&mgr, id).await.unwrap().sha256,
+            expected_seal);
+        crate::volume::read_cache::global().configure(0);
         let _ = std::fs::remove_dir_all(d);
     }
 

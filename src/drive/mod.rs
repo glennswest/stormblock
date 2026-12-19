@@ -416,6 +416,12 @@ pub trait BlockDevice: Send + Sync {
     /// `offset` must be aligned to `block_size()`.
     async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize>;
 
+    /// Read for an integrity check, bypassing an in-memory content cache when
+    /// the device has one. Plain drives have no such cache and use `read`.
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+        self.read(offset, buf).await
+    }
+
     /// Write `buf.len()` bytes from `buf` to `offset`.
     /// `offset` must be aligned to `block_size()`.
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize>;
