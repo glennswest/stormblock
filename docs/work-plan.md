@@ -1,5 +1,20 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #793, #828 — fresh digest reads
+
+- **#793:** The published in-memory table, lock-held GET regressions and
+  10,000-volume/1,000-drive source test remain on main. The last build retry
+  still has no completed result. The pvetest2/forge1 10 ms p99, no `STALLED`
+  and 50 ms lockwatch proof remains open.
+- **#828:** A fresh plain or seal-scheme digest previously read sealed slots
+  through the ordinary RAM cache. Both paths and sealed content downloads
+  now bypass it and fail on short reads. A regression mutates a physical slot
+  under a cached sealed read and verifies both digests reflect the new
+  physical bytes. The older seal/write gate fix remains on main. The two
+  preserved suspect volumes still need
+  independent device reads to distinguish media change from digest-path
+  error; this test models the difference but is not that forensic read.
+
 ## Batch 2026-12-19: #793, #828
 
 - **#793:** Re-read the owner acceptance. The published volume table and its
