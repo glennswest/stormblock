@@ -256,6 +256,22 @@ async fn a_kubernetes_bearer_is_reviewed_and_named_in_the_audit_log() {
     assert_eq!(call(&n, M::DELETE, &format!("/volumes/{g1}"), Some("alice-k8s"), None).await, 204);
     // A reviewed bearer reads too (#382): `list` on volumes.
     assert_eq!(call(&n, M::GET, "/volumes", Some("alice-k8s"), None).await, 200);
+    // Neither the review's namespace lookup nor the list may wait for a
+    // writer holding the manager (#793).
+    let guard = n.state.volume_manager.lock().await;
+    let listed = tokio::time::timeout(std::time::Duration::from_millis(500),
+        call(&n, M::GET, "/volumes", Some("alice-k8s"), None)).await;
+    assert_eq!(listed.expect("bearer list waited for the manager"), 200);
+    drop(guard);
+    for _ in 0..30 {
+        if call(&n, M::GET, &format!("/volumes/{g2}"), Some(ADMIN), None).await == 200 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let guard = n.state.volume_manager.lock().await;
+    let shown = tokio::time::timeout(std::time::Duration::from_millis(500),
+        call(&n, M::GET, &format!("/volumes/{g2}"), Some("alice-k8s"), None)).await;
+    assert_eq!(shown.expect("bearer show waited for the manager"), 200);
+    drop(guard);
 
     let sar: Vec<Value> = asked.lock().unwrap().iter().filter(|b| b["kind"] == "SubjectAccessReview").cloned().collect();
     let attrs = &sar.iter().rev().find(|b| b["spec"]["resourceAttributes"]["verb"] == "destroy").unwrap()["spec"]["resourceAttributes"];

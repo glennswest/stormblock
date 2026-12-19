@@ -662,10 +662,10 @@ pub async fn require_token(
             // the Kubernetes surface's list, denied, stays denied.
             let listing = method == axum::http::Method::GET && path.trim_end_matches('/') == "/api/v1/volumes";
             if let (Review::Denied(..), true) = (&review, resource == "volumes" && ns.is_none() && verb == "list" && listing) {
-                let names: Vec<String> = match super::namespaces::current_view(&state).await {
-                    Some(v) => super::namespaces::usage(&*v).await.into_keys().collect(),
-                    None => Vec::new(),
-                };
+                let names: Vec<String> = crate::mgmt::api::volumes::published_rows(&state).await
+                    .map(|table| table.rows.iter().filter_map(|row| row["namespace"].as_str().map(str::to_string))
+                        .collect::<std::collections::BTreeSet<_>>().into_iter().collect())
+                    .unwrap_or_default();
                 let mut may = Vec::new();
                 let mut first = None;
                 for n in names {
@@ -910,10 +910,11 @@ async fn review_namespace(
     if *method == axum::http::Method::POST && len.is_some_and(|l| l <= 1 << 20) {
         let (parts, body) = req.into_parts();
         let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
-        let ns = super::namespaces::for_review(state, path, query.as_deref(), Some(&bytes)).await;
+        let ns = super::namespaces::for_review(state, path, query.as_deref(), Some(&bytes), false).await;
         return (Request::from_parts(parts, axum::body::Body::from(bytes)), ns);
     }
-    let ns = super::namespaces::for_review(state, path, query.as_deref(), None).await;
+    let ns = super::namespaces::for_review(state, path, query.as_deref(), None,
+        method == &axum::http::Method::GET || method == &axum::http::Method::HEAD).await;
     (req, ns)
 }
 

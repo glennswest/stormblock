@@ -1016,6 +1016,28 @@ pub(crate) async fn published_volume_id(state: &Arc<AppState>, key: &str) -> Res
         .map(VolumeId).ok_or_else(|| ApiError::internal("published volume id is invalid"))
 }
 
+/// The authorization layer runs before the volume router's namespace scope.
+/// Resolve a GET's review namespace from the same immutable table it reads.
+pub(crate) async fn published_namespace_for_review(state: &AppState, key: &str, asked: Option<&str>) -> Option<String> {
+    let table = state.volume_read_table.wait_ready().await?;
+    if let Some(row) = table.rows.iter().find(|row| row["id"].as_str() == Some(key)) {
+        return row["namespace"].as_str().map(str::to_string);
+    }
+    let mut matching = table.rows.iter().filter(|row| {
+        row["name"].as_str() == Some(key)
+            && asked.is_none_or(|ns| row["namespace"].as_str() == Some(ns))
+    });
+    if let Some(row) = matching.next() {
+        if matching.next().is_some() { return None; }
+        return row["namespace"].as_str().map(str::to_string);
+    }
+    let id = super::synonyms::volume_for(state, key).await?;
+    let id = id.0.to_string();
+    table.rows.iter().find(|row| row["id"].as_str() == Some(id.as_str())
+        && asked.is_none_or(|ns| row["namespace"].as_str() == Some(ns)))?
+        ["namespace"].as_str().map(str::to_string)
+}
+
 fn published_handle(state: &AppState, id: &str) -> Result<(VolumeId, serde_json::Value, Arc<crate::volume::thin::ThinVolumeHandle>), Response> {
     let row = published_row(state, id)?;
     let uuid = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok())

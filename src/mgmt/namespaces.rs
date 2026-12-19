@@ -263,7 +263,7 @@ pub fn asked(ns: Option<&str>) -> Result<Option<&str>, Response> {
 /// `namespace`; else the default. `None` for anything that is not a volume
 /// (slabs, drives, …: node-wide, reviewed cluster-wide) and for the list,
 /// which the auth layer reviews per namespace.
-pub async fn for_review(state: &AppState, path: &str, query: Option<&str>, body: Option<&[u8]>) -> Option<String> {
+pub async fn for_review(state: &AppState, path: &str, query: Option<&str>, body: Option<&[u8]>, read_only: bool) -> Option<String> {
     let rest = path.trim_end_matches('/').strip_prefix("/api/v1/volumes")?;
     let asked = query
         .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("namespace=")))
@@ -277,35 +277,41 @@ pub async fn for_review(state: &AppState, path: &str, query: Option<&str>, body:
     // synonym. A selector that disagrees with a UUID's volume is refused by
     // the handler (`volume_key`), never reviewed in its place.
     if !collection {
-        if let Some(view) = current_view(state).await {
-            let id = match key.parse::<uuid::Uuid>() {
-                Ok(u) => Some(VolumeId(u)),
-                Err(_) => {
-                    let mut hit = None;
-                    let mut many = false;
-                    for id in view.volume_ids() {
-                        if asked.as_deref().is_some_and(|n| n != view.namespace(&id)) {
-                            continue;
-                        }
-                        if let Some(h) = view.get_volume_handle(&id) {
-                            if h.name().await == key {
-                                many = hit.is_some();
-                                hit = Some(id);
-                                if many {
-                                    break;
+        if read_only {
+            if let Some(ns) = super::api::volumes::published_namespace_for_review(state, key, asked.as_deref()).await {
+                return Some(ns);
+            }
+        } else {
+            if let Some(view) = current_view(state).await {
+                let id = match key.parse::<uuid::Uuid>() {
+                    Ok(u) => Some(VolumeId(u)),
+                    Err(_) => {
+                        let mut hit = None;
+                        let mut many = false;
+                        for id in view.volume_ids() {
+                            if asked.as_deref().is_some_and(|n| n != view.namespace(&id)) {
+                                continue;
+                            }
+                            if let Some(h) = view.get_volume_handle(&id) {
+                                if h.name().await == key {
+                                    many = hit.is_some();
+                                    hit = Some(id);
+                                    if many {
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        match (hit, many) {
+                            (Some(id), false) => Some(id),
+                            (Some(_), true) => None,
+                            (None, _) => crate::mgmt::api::synonyms::volume_for(state, key).await,
+                        }
                     }
-                    match (hit, many) {
-                        (Some(id), false) => Some(id),
-                        (Some(_), true) => None,
-                        (None, _) => crate::mgmt::api::synonyms::volume_for(state, key).await,
-                    }
+                };
+                if let Some(id) = id.filter(|id| view.get_volume_handle(id).is_some()) {
+                    return Some(view.namespace(&id).to_string());
                 }
-            };
-            if let Some(id) = id.filter(|id| view.get_volume_handle(id).is_some()) {
-                return Some(view.namespace(&id).to_string());
             }
         }
     }
