@@ -1,5 +1,17 @@
 # stormblock — work plan
 
+## #821 acceptance follow-up — 2026-12-19
+
+The open, redacted erase-word outcome GET is complete on main at `fa252510`,
+with unreadable durable-state handling at `8a830ad0`; its apiserver-down and
+access regressions are in source. The requested `check.sh` build of main
+`08f0ff17` stopped before compilation at job `4a216a0ba4` because build VM
+template 3899 lacks complete buildbox2 provenance (stormcentral#2230); retry
+`20261219-072057-08f0ff17` was detached. The short-test request was refused
+before a run existed because no test machine has a known passed release
+(stormcentral#2299). Keep #821 open until the build, image boot and short test
+verify this source; the issue has no remaining source gap.
+
 ## #793 acceptance follow-up — 2026-12-19
 
 The published volume GET table and its scale regression are on main. This
