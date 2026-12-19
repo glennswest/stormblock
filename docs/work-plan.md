@@ -1,5 +1,9 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #826, #827
+
+- **#826 and #827:** The detailed volume publisher now captures requested maps together and copies the slab descriptions used by the leg response. Snapshot changes resolve names from published aliases and rows, then compare maps from one generation; paged legs use that same generation. Neither GET acquires the manager or extent-map lock. The integration regression holds both global guards during the GETs and checks later writes and leg moves. Source and docs are ready for the single batch build and test round.
+
 ## Batch 2026-12-19: #793, #751, #820
 
 - **#793:** The volume list, placement and show read-table source remains on main through `cff90a43`. This pass found and removed manager waits from synonym target summaries, release availability, template-orphan GETs and the export presence guard. Release-erase planning now drops the manager before awaiting volume names. Regressions hold the manager while those GETs answer. Detailed snapshot-diff and volume-leg GETs still read global maps; those distinct findings are filed and queued as #826 and #827. Build and live load proof remain blocked by stormcentral#2230 and test machines without a known passed release.
