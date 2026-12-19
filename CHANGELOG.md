@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828 rejects short metadata v2 superblock, log and tree writes before publishing a durable seal record; recovery skips short superblock and log reads, and tree reads fail on partial pages.
 - **fix:** #828 fences StormFS allocate, trim, deallocate and versioned commits against sealing, rejecting direct extent-map changes to sealed or read-only volumes; commit protects its staged source too. Chunk zeroing rejects short device writes before publishing a mapping.
 - **fix:** #793 and #829 move the `/v1` plain-clone slot-table preread ahead of the volume-manager lock and make filesystem-template clones fail on preread errors instead of silently repeating device I/O while holding the manager.
 - **fix:** #829 removes legacy direct clone/reset helpers from production and requires prepared slot entries for reset, so no production clone/reset path can fall back to slot-table I/O under global write guards. #828 and #793 still await independent media and live latency verification.

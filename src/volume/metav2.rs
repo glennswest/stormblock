@@ -191,6 +191,20 @@ fn dev_err(e: crate::drive::DriveError) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+async fn read_full(dev: &dyn BlockDevice, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let n = dev.read(offset, buf).await.map_err(dev_err)?;
+    if n != buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!(
+            "short metadata read at {offset}: read {n} of {} bytes", buf.len()
+        )));
+    }
+    Ok(())
+}
+
+async fn write_full(dev: &dyn BlockDevice, offset: u64, buf: &[u8]) -> io::Result<()> {
+    crate::drive::write_exact(dev, offset, buf).await.map_err(dev_err)
+}
+
 /// Where the region's parts are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
@@ -263,7 +277,7 @@ impl Superblock {
 pub async fn is_formatted(dev: &Arc<dyn BlockDevice>, base: u64) -> bool {
     let mut b = vec![0u8; PAGE as usize];
     for i in 0..2 {
-        if dev.read(base + i * PAGE, &mut b).await.is_ok() && Superblock::from_bytes(&b).is_some() {
+        if read_full(dev.as_ref(), base + i * PAGE, &mut b).await.is_ok() && Superblock::from_bytes(&b).is_some() {
             return true;
         }
     }
@@ -550,9 +564,9 @@ impl MetaV2 {
         let nonce = rand::random::<u64>() | 1;
         let sb = Superblock { gen: 1, root: EMPTY, log_start: 0, log_seq: 1, layout, nonce };
         let zero = vec![0u8; PAGE as usize];
-        dev.write(base + PAGE, &zero).await.map_err(dev_err)?;
-        dev.write(base + layout.log_off, &zero).await.map_err(dev_err)?;
-        dev.write(base, &sb.to_bytes()).await.map_err(dev_err)?;
+        write_full(dev.as_ref(), base + PAGE, &zero).await?;
+        write_full(dev.as_ref(), base + layout.log_off, &zero).await?;
+        write_full(dev.as_ref(), base, &sb.to_bytes()).await?;
         dev.flush().await.map_err(dev_err)?;
         Ok(MetaV2 {
             dev,
@@ -584,7 +598,7 @@ impl MetaV2 {
         let mut other: Option<Superblock> = None;
         let mut b = vec![0u8; PAGE as usize];
         for i in 0..2 {
-            if dev.read(base + i * PAGE, &mut b).await.is_err() {
+            if read_full(dev.as_ref(), base + i * PAGE, &mut b).await.is_err() {
                 continue;
             }
             if let Some(sb) = Superblock::from_bytes(&b) {
@@ -762,7 +776,7 @@ impl MetaV2 {
             return Err(err(format!("metadata page {p} is past the region ({} pages)", self.layout.page_count)));
         }
         let mut b = vec![0u8; PAGE as usize];
-        self.dev.read(self.base + self.layout.page_off + p * PAGE, &mut b).await.map_err(dev_err)?;
+        read_full(self.dev.as_ref(), self.base + self.layout.page_off + p * PAGE, &mut b).await?;
         Node::decode(p, &b)
     }
 
@@ -780,7 +794,7 @@ impl MetaV2 {
     async fn write_node(&mut self, node: Node) -> io::Result<u64> {
         let p = self.alloc_page()?;
         let b = node.encode();
-        self.dev.write(self.base + self.layout.page_off + p * PAGE, &b).await.map_err(dev_err)?;
+        write_full(self.dev.as_ref(), self.base + self.layout.page_off + p * PAGE, &b).await?;
         if matches!(node, Node::Internal { .. }) {
             self.internal.insert(p, Arc::new(node));
         }
@@ -939,7 +953,7 @@ impl MetaV2 {
             if used >= self.layout.log_len {
                 break;
             }
-            if self.dev.read(self.base + self.layout.log_off + pos, &mut b).await.is_err() {
+            if read_full(self.dev.as_ref(), self.base + self.layout.log_off + pos, &mut b).await.is_err() {
                 break;
             }
             if b[0..8] != LOG_MAGIC
@@ -956,7 +970,7 @@ impl MetaV2 {
             let mut rec = b.clone();
             if size > PAGE {
                 rec = vec![0u8; size as usize];
-                if self.dev.read(self.base + self.layout.log_off + pos, &mut rec).await.is_err() {
+                if read_full(self.dev.as_ref(), self.base + self.layout.log_off + pos, &mut rec).await.is_err() {
                     break;
                 }
             }
@@ -1033,7 +1047,7 @@ impl MetaV2 {
         }
         writes.push((tail, self.record(seq, 0, &payload)));
         for (at, b) in &writes {
-            self.dev.write(self.base + self.layout.log_off + at, b).await.map_err(dev_err)?;
+            write_full(self.dev.as_ref(), self.base + self.layout.log_off + at, b).await?;
         }
         self.dev.flush().await.map_err(dev_err)?;
         self.log_tail = tail + size;
@@ -1077,7 +1091,7 @@ impl MetaV2 {
                 let at = self.base + (sb.gen % 2) * PAGE;
                 let r = async {
                     self.dev.flush().await.map_err(dev_err)?;
-                    self.dev.write(at, &sb.to_bytes()).await.map_err(dev_err)?;
+                    write_full(self.dev.as_ref(), at, &sb.to_bytes()).await?;
                     self.dev.flush().await.map_err(dev_err)
                 }
                 .await;
@@ -1155,7 +1169,7 @@ impl MetaV2 {
         let at = self.base + (sb.gen % 2) * PAGE;
         let r = async {
             self.dev.flush().await.map_err(dev_err)?;
-            self.dev.write(at, &sb.to_bytes()).await.map_err(dev_err)?;
+            write_full(self.dev.as_ref(), at, &sb.to_bytes()).await?;
             self.dev.flush().await.map_err(dev_err)
         }
         .await;
@@ -1595,7 +1609,7 @@ pub async fn salvage_slab(slab: &crate::drive::slab::Slab) -> io::Result<Vec<Sal
     let mut sbs = Vec::new();
     let mut b = vec![0u8; PAGE as usize];
     for (i, which) in ['A', 'B'].into_iter().enumerate() {
-        if dev.read(base + i as u64 * PAGE, &mut b).await.is_err() {
+        if read_full(dev.as_ref(), base + i as u64 * PAGE, &mut b).await.is_err() {
             continue;
         }
         if let Some(sb) = Superblock::from_bytes(&b).filter(|sb| sb.layout == layout) {
@@ -2106,6 +2120,68 @@ pub(crate) async fn name_a_page_twice(dev: Arc<dyn BlockDevice>, base: u64, size
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drive::{DeviceId, DriveResult, DriveType};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct ShortTransfer {
+        inner: Arc<dyn BlockDevice>,
+        short_write_at: AtomicU64,
+        short_read_at: AtomicU64,
+    }
+
+    #[async_trait]
+    impl BlockDevice for ShortTransfer {
+        fn id(&self) -> &DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
+        fn device_type(&self) -> DriveType { self.inner.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            if self.short_read_at.load(Ordering::Relaxed) == offset {
+                return Ok(buf.len() - 1);
+            }
+            self.inner.read(offset, buf).await
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+            if self.short_write_at.load(Ordering::Relaxed) == offset {
+                return Ok(buf.len() - 1);
+            }
+            self.inner.write(offset, buf).await
+        }
+        async fn flush(&self) -> DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> {
+            self.inner.discard(offset, len).await
+        }
+    }
+
+    #[tokio::test]
+    async fn short_metadata_writes_never_publish_a_store_or_log_record() {
+        let size = 4 << 20;
+        let inner = mem(size).await;
+        let dev = Arc::new(ShortTransfer {
+            inner,
+            short_write_at: AtomicU64::new(0),
+            short_read_at: AtomicU64::new(u64::MAX),
+        });
+        let failure = MetaV2::format(dev.clone(), 0, size).await.err().expect("short superblock write fails");
+        assert!(failure.to_string().contains("short write"));
+        dev.short_write_at.store(u64::MAX, Ordering::Relaxed);
+        let mut store = MetaV2::format(dev.clone(), 0, size).await.unwrap();
+        dev.short_read_at.store(0, Ordering::Relaxed);
+        let block_dev: Arc<dyn BlockDevice> = dev.clone();
+        assert!(!is_formatted(&block_dev, 0).await);
+        assert!(MetaV2::open(dev.clone(), 0, size).await.unwrap().is_none());
+        dev.short_read_at.store(u64::MAX, Ordering::Relaxed);
+        dev.short_write_at.store(store.layout.log_off, Ordering::Relaxed);
+        assert!(store.append(vec![Op::Put(k(1, 1), vec![1])]).await.unwrap_err().to_string().contains("short write"));
+        assert!(store.overlay.is_empty(), "failed log append cannot become visible");
+        dev.short_write_at.store(u64::MAX, Ordering::Relaxed);
+        store.append(vec![Op::Put(k(1, 1), vec![1])]).await.unwrap();
+        dev.short_write_at.store(PAGE, Ordering::Relaxed);
+        assert!(store.checkpoint().await.unwrap_err().to_string().contains("short write"));
+        assert!(!store.overlay.is_empty(), "failed checkpoint keeps its pending record");
+    }
 
     /// #245, step 1: a key kind a newer engine writes (a sealed volume's
     /// digest) is skipped, beside a volume's own keys and on its own (left by
