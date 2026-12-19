@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-18
+- **fix:** #814, the automatic template reaper and explicit orphan reclaim keep volumes named by pull jobs, including mirrored sealed `fstemplate-img-*` goldens; the reaper checks again before deleting. A pull integration regression exercises the explicit list and reclaim endpoints.
 - **fix:** #821, expose the last durable erase-word outcome and time through an open read-only GET so recovery status remains readable when the apiserver is down; word contents and write verbs stay protected.
 - **fix:** #241, boot-local verifies explicitly marked disposable clones against their sealed golden before export and reseeds a mismatch. It checks the golden first, persists and rechecks a repair, logs every reseed, and carries a health count across the initramfs handoff. The initramfs accepts `rd.stormblock.derived=`; stormcos#1766 supplies the marker for cni-bin.
 - **fix:** #824, publish a complete per-node slab durability report in the background. Durability and health GETs read the report without taking the volume manager; the current durability fault is read independently. A new node reports temporary unavailability for the protected durability GET until its first report is ready.

@@ -2604,9 +2604,11 @@ left unless asked not to (`?purge=false`). A create that fails anywhere, at
 format, at seed or at seal, leaves nothing behind, so retrying a name does not
 cost two more volumes each time. For a node that already accumulated debris,
 `GET /api/v1/fstemplates/orphans` lists volumes named like a template's that no
-template claims **and nothing on this node is serving**, and `DELETE` on the
-same path reclaims them; clones are named by their consumer, so they are never
-in that set.
+template claims, nothing on this node is serving, and no pull job owns;
+`DELETE` on the same path reclaims them. The automatic template reaper applies
+the same pull protection, so a mirrored image golden named `fstemplate-img-*`
+stays on the target (#814). Clones are named by their consumer, so they are
+never in that set.
 
 **A template is its sealed volume; there is no `broken`** (#663, after
 #281). A template is `formatting` or `ready`. One whose sealed volume is gone

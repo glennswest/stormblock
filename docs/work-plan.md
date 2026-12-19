@@ -1,5 +1,9 @@
 # stormblock — work plan
 
+## Batch 2026-12-18: #814
+
+- **#814:** `71170542` protects pull-job volume IDs in both the automatic template reaper and the explicit `/fstemplates/orphans` list/reclaim path. The automatic sweep checks the pull record again immediately before deletion. A unit regression keeps a pulled `fstemplate-img-*-root-raw` out of the candidate set; the existing pull integration test now calls both orphan API verbs and confirms the pulled golden survives. Build and runtime verification are held by the build VM lockdown.
+
 ## Batch 2026-12-18: #823, #821
 
 - **#823:** The reported concurrent `exports.tmp` ENOENT is fixed on current main by `44dfba9a` (unique per-write temporary file and serialized export persists), with concurrent writer regression `7b34470b`. The registry run used an older pinned engine; its issue has source proof and awaits a run with this engine.
