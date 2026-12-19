@@ -9,6 +9,7 @@
 - **fix:** #793, scratch cleanup reads slot entries before taking the extent map and registry, then finishes slab table writes and discards after releasing both; volume deletion rereads a changed table off-lock instead of falling back to I/O under the locks.
 - **fix:** #793, Kubernetes bearer review of volume lists and show resolves namespaces from the published table, so authorization cannot reintroduce a volume-manager wait ahead of an otherwise lock-free GET.
 - **fix:** #793, release and golden content downloads, synonym target lists and the stormdist forge inventory resolve volume handles and names from the catalog or published table, without a volume-manager read in their GET path.
+- **fix:** #793, array GETs use published placement and catalog handles; StormFS extent-map GET copies only its volume's map under the global guard, then formats the report after releasing it.
 - **fix:** #820, persist only the erase-word record instead of copying the entire working state, bound Kubernetes bearer review to 8 seconds, and make retries return the original durable word after any in-flight save finishes.
 - **chore:** #751 follows stormupdate#91 per the owner's swap routing; stormblock's boot-unit golden remains outside the stormd swap.
 

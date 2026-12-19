@@ -736,11 +736,14 @@ pub async fn extent_map(
     slot_size: u64,
     virtual_size: u64,
 ) -> ExtentMapReport {
-    let g = gem.read().await;
-    let mut extents: Vec<MappedExtent> = g
-        .volume_extents(&volume)
+    let volume_map = {
+        let g = gem.read().await;
+        g.get_volume_map(&volume).cloned()
+    };
+    let mut extents: Vec<MappedExtent> = volume_map
+        .as_ref()
         .map(|iter| {
-            iter.map(|(vext, loc)| {
+            iter.extents.iter().map(|(vext, loc)| {
                 let offset = vext * slot_size;
                 MappedExtent {
                     offset,

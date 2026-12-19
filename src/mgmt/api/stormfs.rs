@@ -123,6 +123,14 @@ async fn volume_geometry(state: &AppState, volume: VolumeId) -> Result<(u64, u64
     Ok((slot_size, virtual_size))
 }
 
+async fn published_volume_geometry(state: &AppState, volume: VolumeId) -> Result<(u64, u64), Response> {
+    use crate::volume::catalog::VolumeView;
+    let Some(handle) = state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&volume)) else {
+        return Err(ApiError::not_found(format!("volume {} not found", volume.0)));
+    };
+    Ok((handle.lock().await.slot_size(), handle.capacity_bytes()))
+}
+
 // ---- allocate -----------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -445,11 +453,11 @@ async fn extent_map(State(state): State<Arc<AppState>>, Path(vol): Path<String>)
     let volume = VolumeId(uuid);
 
     let st = state.stormfs.lock().await;
-    let (slot_size, virtual_size) = match volume_geometry(&state, volume).await {
+    let (slot_size, virtual_size) = match published_volume_geometry(&state, volume).await {
         Ok(g) => g,
         Err(r) => return r,
     };
-    let gem = state.volume_manager.lock().await.gem().clone();
+    let gem = state.gem.clone();
 
     let mut report = chunk::extent_map(&st.chunks, &gem, volume, slot_size, virtual_size).await;
     // Versions belong in the same answer: fsck reconciling a chunk map wants

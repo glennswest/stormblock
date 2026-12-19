@@ -483,6 +483,10 @@ pub(crate) async fn published_rows(state: &Arc<AppState>) -> Option<Arc<Publishe
     state.volume_read_table.wait_ready().await
 }
 
+pub(crate) async fn published_rows_in(state: &AppState) -> Option<Arc<PublishedVolumes>> {
+    state.volume_read_table.wait_ready().await
+}
+
 /// A current inventory for writer decisions. Copy handles under the manager
 /// lock and perform every name/allocation read after releasing it.
 pub(crate) async fn current_inventory(state: &Arc<AppState>) -> Vec<(VolumeId, String, u64, u64)> {

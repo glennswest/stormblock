@@ -138,8 +138,9 @@ fn default_stripe_kb() -> u64 {
 
 /// The array's slab and the volumes on it, as the volume manager knows them.
 async fn slab_view(state: &AppState, id: RaidArrayId) -> (Option<ArraySlab>, Vec<ArrayVolume>) {
-    let vm = state.volume_manager.lock().await;
-    let Some(slab_id) = vm.array_slab(&id) else { return (None, Vec::new()) };
+    use crate::volume::catalog::VolumeView;
+    let Some(catalog) = state.volume_catalog.latest() else { return (None, Vec::new()) };
+    let Some(slab_id) = catalog.slab_of_array(&id) else { return (None, Vec::new()) };
     let slab = {
         let reg = state.slab_registry.read().await;
         reg.get(&slab_id).map(|s| ArraySlab {
@@ -152,12 +153,19 @@ async fn slab_view(state: &AppState, id: RaidArrayId) -> (Option<ArraySlab>, Vec
             domain: reg.domain_of(&slab_id).to_string(),
         })
     };
-    let volumes = vm
-        .volumes_on_slab(slab_id)
-        .await
-        .into_iter()
-        .map(|(v, name, pinned)| ArrayVolume { id: v.0, name, pinned })
-        .collect();
+    let slab_name = slab_id.0.to_string();
+    let mut volumes: Vec<ArrayVolume> = super::volumes::published_rows_in(state).await
+        .map(|table| table.rows.iter().filter_map(|row| {
+            let id = row["id"].as_str()?.parse::<Uuid>().ok()?;
+            let name = row["name"].as_str()?.to_string();
+            let pinned = catalog.get_volume_handle(&crate::volume::VolumeId(id))?
+                .pinned_slab() == Some(slab_id);
+            let on = row["placement"]["slabs"].as_array()
+                .is_some_and(|slabs| slabs.iter().any(|slab| slab["id"].as_str() == Some(slab_name.as_str())));
+            (pinned || on).then_some(ArrayVolume { id, name, pinned })
+        }).collect())
+        .unwrap_or_default();
+    volumes.sort_by(|a, b| a.name.cmp(&b.name));
     (slab, volumes)
 }
 

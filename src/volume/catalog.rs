@@ -106,6 +106,10 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub fn slab_of_array(&self, id: &RaidArrayId) -> Option<SlabId> {
+        self.array_slabs.iter().find(|(array, _)| array == id).map(|(_, slab)| *slab)
+    }
+
     pub(super) fn of(m: &super::VolumeManager) -> Catalog {
         let entries = m
             .volume_ids()
