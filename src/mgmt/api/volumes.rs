@@ -3911,7 +3911,18 @@ async fn fsck_snapshot(state: &Arc<AppState>, uuid: Uuid, dev: Arc<dyn BlockDevi
     drop(snap_dev);
     // Let go of the snapshot whatever the check said: it is nobody's.
     let pre = crate::volume::VolumeManager::preread_unlocked(&state.volume_manager, snap).await.ok();
-    if let Err(e) = state.volume_manager.lock().await.delete_volume_preread(snap, None, pre).await {
+    let (deleted, persist_owed) = {
+        let mut vm = state.volume_manager.lock().await;
+        let defer = vm.defer_persists();
+        let deleted = vm.delete_volume_preread(snap, None, pre).await;
+        (deleted, defer.owed())
+    };
+    if persist_owed {
+        if let Err(e) = crate::volume::VolumeManager::persist_detached_checked(&state.volume_manager).await {
+            tracing::warn!(volume = %uuid, snapshot = %snap.0, "fsck: persisting the snapshot deletion failed: {e}");
+        }
+    }
+    if let Err(e) = deleted {
         tracing::warn!("fsck: the check's snapshot {} ({name}) of volume {uuid} was not deleted: {e}", snap.0);
     }
     state.eraser.kick();

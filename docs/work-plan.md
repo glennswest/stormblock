@@ -8,7 +8,8 @@
   then chooses moves on the detached view; each move still rechecks live
   placement. Published list source and its scale regression remain on main.
   The list also returns immediately with 503 if its first table is still
-  initializing. Runtime latency acceptance remains on the issue.
+  initializing. Fsck snapshot cleanup now persists after releasing the manager.
+  Runtime latency acceptance remains on the issue.
 - **#828:** Unseal persistence and recursive uncached reads are on main at
   `f5355f50`. The sealed-source path now uses uncached complete reads, and
   content streams reject a changed seal. A seal writes its record immediately

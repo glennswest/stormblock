@@ -2604,6 +2604,8 @@ journal replayed, its orphans released and its superblock's free counts
 summed from the group descriptors on the snapshot, as a mount does, then the
 read-only check (`e2fsck -fn` after a mount and unmount); the snapshot is
 deleted after. The reply says `"view": "snapshot"` and what was `replayed`.
+The temporary snapshot's final metadata persist runs after the manager mutex
+is released, so a slow device flush does not hold up other volume operations.
 Read live (`?live=true`), a mounted filesystem's blocks come from different
 moments and its journal holds the newer copies, so a check reports bitmaps,
 counts and checksums no mount would see. A sealed volume is read as it is

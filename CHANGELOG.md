@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #793, fsck snapshot cleanup now persists its deletion after releasing the volume-manager mutex, so metadata device flushes do not hold clone requests behind the fsck handler.
 - **fix:** #828, a seal record now bypasses deferred persistence and a failed metadata write leaves the live volume sealed, preventing a partially written sealed record from naming later writes. A regression blocks the record write and verifies write refusal and durable retry.
 - **fix:** #828, sealed volume sources for image and pallet composition now bypass read caches and reject short reads; release and golden content streams stop if the volume's seal changes while downloading.
 - **fix:** #793, the volume list returns 503 immediately while its first published table is initializing instead of waiting up to 30 seconds for the publisher.
