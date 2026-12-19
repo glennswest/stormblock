@@ -10,9 +10,14 @@ is logged. The normal management listener binds before discovery and answers
 startup health with the paths being scanned, while non-health routes return
 503 until adoption and serving have completed. The startup-router regression
 checks the health list, route gate and full-router switch; the open-view
-regression checks an epoch change before restore. This is source work pending
-the batch's single `check.sh` and test round; the under-one-minute 160-drive
-target still requires a measured run.
+regression checks an epoch change before restore. Source is on main at
+`96c4e61a` with fallback wiring fixed at `552d26b7`. `check.sh` job
+`5190fe33cf` and follow-up `3d8720172a` both stopped before compilation:
+build VM template 3899 lacks complete buildbox2 provenance (stormcentral#2230).
+The latest detached retry is `20261219-073424-552d26b7`. The short test
+request was refused before a run existed because no test machine has a known
+passed release (stormcentral#2299). The under-one-minute 160-drive target
+still requires a measured run; neither build nor runtime proof exists yet.
 
 ## #821 acceptance follow-up — 2026-12-19
 
