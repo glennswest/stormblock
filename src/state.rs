@@ -280,7 +280,9 @@ impl StateStore {
     ///
     /// Only what has changed is written: the volume is read back and compared
     /// first. A node whose state is not moving writes nothing at all, which is
-    /// what makes running this on a short timer reasonable.
+    /// what makes running this on a short timer reasonable. The erase word is
+    /// written directly to this store before its API acknowledgement; its
+    /// local copy must never replay an older pending word over a cancellation.
     pub async fn capture_from(&self, dir: &std::path::Path) -> Result<usize, StateError> {
         let mut n = 0;
         let entries = match std::fs::read_dir(dir) {
@@ -292,6 +294,9 @@ impl StateStore {
         };
         for entry in entries.flatten() {
             let Some(key) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if key == crate::erase_word::PENDING {
+                continue;
+            }
             // A temporary from a write that is still in flight, or was
             // interrupted. Not state, and copying it would make it look like
             // state on the next boot.
@@ -330,6 +335,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[tokio::test]
+    async fn capture_cannot_restore_a_cancelled_erase_word() {
+        let dir = temp("erase-word-capture");
+        let work = dir.join("work");
+        let durable = dir.join("durable");
+        std::fs::create_dir_all(&work).unwrap();
+        let store = StateStore::in_dir(&durable);
+        store.put(crate::erase_word::PENDING, b"cancelled".to_vec()).await.unwrap();
+        // Capture may have read this old local file before DELETE durably
+        // cancelled the word. It must not make the next boot run the word.
+        std::fs::write(work.join(crate::erase_word::PENDING), b"pending").unwrap();
+        std::fs::write(work.join("exports.json"), b"[]").unwrap();
+        assert_eq!(store.capture_from(&work).await.unwrap(), 1);
+        assert_eq!(store.get(crate::erase_word::PENDING).await.unwrap(), b"cancelled");
+        assert_eq!(store.get("exports.json").await.unwrap(), b"[]");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

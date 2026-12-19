@@ -1,5 +1,12 @@
 # stormblock — work plan
 
+## #820 — durable erase-word capture (2026-12-19)
+
+- Periodic state capture skips `erase-word.json`. PUT, retry and DELETE use
+  the state-volume record directly; an older local copy cannot overwrite a
+  cancelled or replaced word after the API has acknowledged it. A regression
+  preserves the durable cancellation while capturing an ordinary state file.
+
 ## #828 — fresh digest decisions (2026-12-19)
 
 - Release, golden and volume content streams now hold the seal gate around

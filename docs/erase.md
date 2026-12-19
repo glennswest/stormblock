@@ -223,7 +223,9 @@ erase:
   The same id with different fields answers 409 `id_conflict` and leaves the
   original word intact; use a new id to replace it.
   `GET`, retries and `DELETE` read the state-volume word; `DELETE` serializes
-  with PUT. A Kubernetes bearer review that takes
+  with PUT. Periodic working-directory capture skips this word, so an older
+  local copy cannot restore a pending word after durable cancellation.
+  A Kubernetes bearer review that takes
   over 8 seconds answers 503 without recording the word.
   - 400: the boot would refuse the word (another volume, no id, an id not of
     `A-Za-z0-9._-`, `appliance` other than `allowed`).
