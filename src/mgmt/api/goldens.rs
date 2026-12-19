@@ -15,6 +15,7 @@ use super::ApiError;
 use crate::mgmt::auth::Caller;
 use crate::mgmt::goldens::{self, GoldenRecord, MakeRequest};
 use crate::mgmt::AppState;
+use crate::volume::catalog::VolumeView;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -159,9 +160,9 @@ async fn content(
         return ApiError::not_found(format!("no golden {name} here"));
     };
     let id = crate::volume::VolumeId(r.volume_id);
-    let (dev, sealed) = {
-        let vm = state.volume_manager.lock().await;
-        (vm.get_volume(&id), vm.is_sealed(&id))
+    let (dev, sealed) = match state.volume_catalog.latest() {
+        Some(c) => (c.get_volume_handle(&id), c.is_sealed(&id)),
+        None => (None, false),
     };
     let Some(dev) = dev else {
         return ApiError::not_found(format!("golden {name}'s volume is gone"));

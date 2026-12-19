@@ -27,6 +27,7 @@ use super::ApiError;
 use crate::mgmt::config::human_size;
 use crate::mgmt::AppState;
 use crate::volume::VolumeId;
+use crate::volume::catalog::VolumeView;
 
 pub use super::release_stage::StageJob;
 
@@ -655,10 +656,8 @@ async fn download(
         return ApiError::not_found(format!("no release {version}"));
     };
 
-    let device = {
-        let vm = state.volume_manager.lock().await;
-        vm.get_volume(&VolumeId(release.volume_id))
-    };
+    let device = state.volume_catalog.latest()
+        .and_then(|c| c.get_volume_handle(&VolumeId(release.volume_id)));
     let Some(device) = device else {
         // **410, not 404.** The release exists — its manifest, notes and
         // digests are right here — and what is gone is the image. A 404 says

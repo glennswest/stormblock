@@ -224,14 +224,14 @@ async fn target_of(
 }
 
 async fn list(State(state): State<Arc<AppState>>, Query(q): Query<ListQuery>) -> Response {
-    let store = state.synonyms.read().await;
     let target = match &q.target {
-        Some(t) => match state.volume_manager.lock().await.find_volume(t).await {
-            Some(id) => Some(id),
-            None => return ApiError::not_found(format!("no volume {t}")),
+        Some(t) => match super::volumes::published_volume_id(&state, t).await {
+            Ok(id) => Some(id),
+            Err(r) => return r,
         },
         None => None,
     };
+    let store = state.synonyms.read().await;
     let picked: Vec<Synonym> = match target {
         Some(id) => store.pointing_at(&id).into_iter().cloned().collect(),
         None => store.list(q.namespace.as_deref()).into_iter().cloned().collect(),

@@ -33,6 +33,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::volume::catalog::VolumeView;
+
 use crate::drive::BlockDevice;
 use crate::mgmt::AppState;
 use crate::volume::VolumeId;
@@ -128,7 +130,7 @@ pub async fn find(state: &AppState, name: &str, namespace: Option<&str>) -> Opti
             None => return None,
         },
     };
-    state.volume_manager.lock().await.get_volume_handle(&VolumeId(r.volume_id))?;
+    state.volume_catalog.latest()?.get_volume_handle(&VolumeId(r.volume_id))?;
     Some(r)
 }
 

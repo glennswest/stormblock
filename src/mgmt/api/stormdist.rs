@@ -55,14 +55,15 @@ async fn forge(State(state): State<Arc<AppState>>) -> Response {
     match sd::load_inventory(&state) {
         Ok(inv) => {
             // A root that is no longer a volume here is said, not dropped.
-            let vm = state.volume_manager.lock().await;
+            let names: std::collections::HashSet<String> = crate::mgmt::api::volumes::published_rows(&state).await
+                .map(|table| table.rows.iter().filter_map(|row| row["name"].as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
             let mut missing = Vec::new();
             for r in &inv.roots {
-                if vm.find_volume(r).await.is_none() {
+                if !names.contains(r) {
                     missing.push(r.clone());
                 }
             }
-            drop(vm);
             Json(json!({ "forge": inv.forge(), "missing_roots": missing })).into_response()
         }
         Err(e) => ApiError::internal(format!("{e:#}")),
