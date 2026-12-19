@@ -485,11 +485,13 @@ pub(crate) struct PublishedDetails {
 
 pub(crate) async fn published_details(state: &Arc<AppState>, ids: &[VolumeId]) -> Option<Arc<PublishedDetails>> {
     spawn_read_table_if_needed(state.clone());
-    {
+    let added = {
         let mut interest = state.volume_read_table.detail_interest.lock().unwrap_or_else(|e| e.into_inner());
-        interest.extend(ids.iter().copied());
-    }
-    state.volume_read_table.detail_wake.notify_one();
+        let mut added = false;
+        for id in ids { added |= interest.insert(*id); }
+        added
+    };
+    if added { state.volume_read_table.detail_wake.notify_one(); }
     let wait = async {
         loop {
             let notified = state.volume_read_table.detail_ready.notified();
