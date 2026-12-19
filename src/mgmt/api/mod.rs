@@ -1194,6 +1194,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         state.clone(),
         crate::mgmt::auth::require_token,
     ))
+    .layer(axum::middleware::from_fn_with_state(state.clone(), volumes::publish_after_write))
     // Outermost: every request is registered for the stall watchdog (#269),
     // from the moment it arrives, the credential check included.
     .layer(axum::middleware::from_fn_with_state(state.clone(), crate::mgmt::debug::track))

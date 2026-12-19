@@ -42,6 +42,27 @@ async fn serve(dir: &TempDir, vm: VolumeManager) -> (Arc<AppState>, String, toki
     (state, format!("http://{addr}"), h)
 }
 
+async fn wait_volume(c: &reqwest::Client, url: String, want: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let row: serde_json::Value = c.get(&url).send().await.unwrap().json().await.unwrap();
+            if want(&row) { return row; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("volume publisher did not advance")
+}
+
+async fn wait_changed(c: &reqwest::Client, base: &str, since: u64) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let r = c.get(format!("{base}/api/v1/volumes?since={since}")).send().await.unwrap();
+            if r.status().is_success() { return r.json().await.unwrap(); }
+            assert_eq!(r.status(), reqwest::StatusCode::NOT_MODIFIED);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("volume publisher did not advance")
+}
+
 /// A mirrored volume says which slabs and drives hold it, how many legs
 /// each, and the state of each — and a failed or quarantined slab shows.
 #[tokio::test]
@@ -96,9 +117,9 @@ async fn a_mirrored_volume_says_where_its_legs_are() {
         let vm = state.volume_manager.lock().await;
         vm.get_volume_handle(&id).unwrap().set_failed_slabs([a_id]);
     }
-    let got: serde_json::Value = c
-        .get(format!("{base}/api/v1/volumes/{}", id.0))
-        .send().await.unwrap().json().await.unwrap();
+    let got = wait_volume(&c, format!("{base}/api/v1/volumes/{}", id.0), |row| {
+        row["placement"]["slabs"].as_array().is_some_and(|slabs| slabs.iter().any(|s| s["state"] == "failed"))
+    }).await;
     let p = &got["placement"];
     let failed = p["slabs"].as_array().unwrap().iter().find(|s| s["id"] == a).unwrap();
     assert_eq!(failed["state"], "failed");
@@ -111,9 +132,9 @@ async fn a_mirrored_volume_says_where_its_legs_are() {
         stormblock::drive::slab::SlabId(uuid::Uuid::parse_str(slabs[1]["id"].as_str().unwrap()).unwrap()),
         true,
     );
-    let got: serde_json::Value = c
-        .get(format!("{base}/api/v1/volumes/{}", id.0))
-        .send().await.unwrap().json().await.unwrap();
+    let got = wait_volume(&c, format!("{base}/api/v1/volumes/{}", id.0), |row| {
+        row["placement"]["slabs"].as_array().is_some_and(|slabs| slabs.iter().any(|s| s["state"] == "quarantined"))
+    }).await;
     let q = got["placement"]["slabs"].as_array().unwrap().iter().find(|s| s["id"] == slabs[1]["id"]).unwrap().clone();
     assert_eq!(q["state"], "quarantined");
     server.abort();
@@ -141,9 +162,7 @@ async fn the_listing_has_a_generation_to_ask_changed_of() {
     assert_eq!(same.status(), 304);
 
     state.volume_manager.lock().await.create_volume_any("new", 1 << 20).await.unwrap();
-    let after = c.get(format!("{base}/api/v1/volumes?since={g}")).send().await.unwrap();
-    assert_eq!(after.status(), 200, "a new volume is a change");
-    let body: serde_json::Value = after.json().await.unwrap();
+    let body = wait_changed(&c, &base, g).await;
     assert!(body["generation"].as_u64().unwrap() > g);
     assert_eq!(body["count"], 1);
     server.abort();
@@ -166,7 +185,7 @@ async fn a_limited_listing_counts_every_volume_and_gives_n() {
         let (c, base) = (c.clone(), base.clone());
         async move { c.get(format!("{base}/api/v1/volumes{q}")).send().await.unwrap().json::<serde_json::Value>().await.unwrap() }
     };
-    let all = get("").await;
+    let all = wait_volume(&c, format!("{base}/api/v1/volumes"), |row| row["count"] == 3).await;
     assert_eq!((all["items"].as_array().unwrap().len(), all["count"].as_u64()), (3, Some(3)));
     let one = get("?limit=1").await;
     assert_eq!((one["items"].as_array().unwrap().len(), one["count"].as_u64()), (1, Some(3)));
@@ -244,16 +263,14 @@ async fn the_generation_moves_on_attach_detach_and_slab_state() {
     let slabs: Vec<stormblock::drive::slab::SlabId> =
         state.slab_registry.read().await.iter().map(|(id, _)| *id).collect();
     state.volume_manager.lock().await.get_volume_handle(&id).unwrap().set_failed_slabs([slabs[0]]);
-    let (st, body) = get(g).await;
-    assert_eq!(st, 200, "a failed slab is a change");
+    let body = wait_changed(&c, &base, g).await;
     assert!(gen0(&body) > g);
     g = gen0(&body);
     assert_eq!(get(g).await.0, 304, "and then nothing changed");
 
     // A slab a health report quarantined.
     state.slab_registry.write().await.set_quarantined(slabs[1], true);
-    let (st, body) = get(g).await;
-    assert_eq!(st, 200, "a quarantine is a change");
+    let body = wait_changed(&c, &base, g).await;
     g = gen0(&body);
     assert_eq!(get(g).await.0, 304);
 
@@ -266,8 +283,7 @@ async fn the_generation_moves_on_attach_detach_and_slab_state() {
     }))
     .unwrap();
     state.nvme_hosts.lock().await.subsystems.insert(sub.nqn.clone(), sub);
-    let (st, body) = get(g).await;
-    assert_eq!(st, 200, "an attach is a change");
+    let body = wait_changed(&c, &base, g).await;
     let item = &body["items"][0];
     assert_eq!(item["in_use"], true, "{item}");
     assert_eq!(item["attachments"][0]["target"], "nqn.test:host:h1", "{item}");
@@ -276,8 +292,7 @@ async fn the_generation_moves_on_attach_detach_and_slab_state() {
 
     // The detach.
     state.nvme_hosts.lock().await.subsystems.clear();
-    let (st, body) = get(g).await;
-    assert_eq!(st, 200, "a detach is a change");
+    let body = wait_changed(&c, &base, g).await;
     assert_eq!(body["items"][0]["in_use"], false);
     assert!(gen0(&body) > g);
     server.abort();

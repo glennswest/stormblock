@@ -737,7 +737,13 @@ async fn the_hosts_connected_to_a_volume_are_listed_while_they_are_connected() {
     let mut buf = vec![0u8; 4096];
     dev.read(0, &mut buf).await.unwrap();
 
-    let v = get(format!("{}/api/v1/volumes/{}", n.api, n.clone_a)).await;
+    let v = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let v = get(format!("{}/api/v1/volumes/{}", n.api, n.clone_a)).await;
+            if !remote_of(v.clone()).is_empty() { break v; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("published remote host");
     let remote = remote_of(v.clone());
     assert_eq!(remote.len(), 1, "one host, its queues counted together: {v}");
     assert_eq!(remote[0]["host"], H1);
@@ -769,6 +775,12 @@ async fn the_hosts_connected_to_a_volume_are_listed_while_they_are_connected() {
         assert!(tokio::time::Instant::now() < deadline, "still listed after the host went: {all}");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let v = get(format!("{}/api/v1/volumes/{}", n.api, n.clone_a)).await;
+    let v = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let v = get(format!("{}/api/v1/volumes/{}", n.api, n.clone_a)).await;
+            if remote_of(v.clone()).is_empty() { break v; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("published remote disconnect");
     assert!(remote_of(v.clone()).is_empty(), "{v}");
 }

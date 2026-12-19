@@ -461,7 +461,9 @@ struct VolumeList {
 pub struct ReadTable {
     latest: std::sync::RwLock<Option<Arc<PublishedVolumes>>>,
     started: std::sync::atomic::AtomicBool,
+    queued: std::sync::atomic::AtomicBool,
     ready: tokio::sync::Notify,
+    refresh: tokio::sync::Mutex<()>,
 }
 
 struct PublishedVolumes {
@@ -524,6 +526,7 @@ async fn run_read_table(state: Arc<AppState>) {
 }
 
 async fn refresh_read_table(state: &Arc<AppState>) -> Result<(), String> {
+    let _refresh = state.volume_read_table.refresh.lock().await;
     let catalog = state.volume_catalog.latest().ok_or("no volume catalog")?;
     let ctx = super::usage::Context::gather(state).await;
     let q = ListVolumesQuery { placement: true, since: None, kind: None, in_use: None,
@@ -559,6 +562,29 @@ async fn refresh_read_table(state: &Arc<AppState>) -> Result<(), String> {
         rows, health, plain: plain_bytes, placed: placed_bytes, generation,
     });
     Ok(())
+}
+
+/// API mutations request a fresh table after their engine critical section.
+/// The publisher continues if the bounded wait expires; a list still reads
+/// the last complete version while that work is in flight.
+pub(crate) async fn publish_after_write(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let write = request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD;
+    let response = next.run(request).await;
+    if write && response.status().is_success()
+        && !state.volume_read_table.queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = refresh_read_table(&state).await;
+            state.volume_read_table.queued.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = done.send(());
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), wait).await;
+    }
+    response
 }
 
 /// What the listing reports that a persist does not move (#218), hashed.

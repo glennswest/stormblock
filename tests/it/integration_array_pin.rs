@@ -53,17 +53,22 @@ async fn open_drive(c: &reqwest::Client, api: &str, dir: &TempDir, name: &str) -
 
 /// Slab ids every leg of a volume sits on.
 async fn slabs_of(c: &reqwest::Client, api: &str, id: &str) -> Vec<String> {
-    let (_, v) = call(c, reqwest::Method::GET, format!("{api}/volumes/{id}"), None).await;
-    let mut out: Vec<String> = v["placement"]["slabs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|s| s["legs"].as_u64().unwrap_or(0) > 0)
-        .map(|s| s["id"].as_str().unwrap().to_string())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, v) = call(c, reqwest::Method::GET, format!("{api}/volumes/{id}"), None).await;
+            let mut out: Vec<String> = v["placement"]["slabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["legs"].as_u64().unwrap_or(0) > 0)
+                .map(|s| s["id"].as_str().unwrap().to_string())
+                .collect();
+            out.sort();
+            out.dedup();
+            if !out.is_empty() { return out; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("published volume placement")
 }
 
 async fn fill(state: &AppState, id: &str, extents: u64, seed: u8) {
