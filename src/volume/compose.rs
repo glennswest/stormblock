@@ -238,7 +238,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::drive::filedev::FileDevice;
-    use crate::drive::slab::Slab;
+    use crate::drive::slab::{Slab, SlabFormat, SlabRole};
     use crate::placement::topology::StorageTier;
     use crate::drive::BlockDevice;
     use crate::volume::VolumeManager;
@@ -337,12 +337,16 @@ mod tests {
         let mut paths = Vec::new();
         let mut ids = Vec::new();
         let mut reg = SlabRegistry::new();
-        for tier in [StorageTier::Hot, StorageTier::Cool] {
+        for (tier, role) in [
+            (StorageTier::Hot, SlabRole::System),
+            (StorageTier::Cool, SlabRole::System),
+            (StorageTier::Hot, SlabRole::Data),
+        ] {
             let path = dir.join(format!("{}.bin", uuid::Uuid::new_v4().simple()));
             let ps = path.to_str().unwrap().to_string();
             let dev = FileDevice::open_with_capacity(&ps, 64 * 1024 * 1024).await.unwrap();
             let dev: Arc<dyn BlockDevice> = Arc::new(dev);
-            let slab = Slab::format(dev, SLOT, tier).await.unwrap();
+            let slab = Slab::format_with(dev, SlabFormat::new(SLOT, tier).with_role(role)).await.unwrap();
             ids.push(slab.slab_id());
             reg.add(slab);
             paths.push(ps);
@@ -372,6 +376,11 @@ mod tests {
             slab.write_slot(source.slot_idx, 4096, &vec![0xEE; 512]).await.unwrap();
             slab.device().flush().await.unwrap();
         }
+
+        let copied = vm.copy_volume(id, "copy", crate::drive::slab::SlabRole::Data).await.unwrap();
+        let mut copied_bytes = vec![0u8; 512];
+        vm.get_volume_handle(&copied).unwrap().read_uncached(4096, &mut copied_bytes).await.unwrap();
+        assert!(copied_bytes.iter().all(|&b| b == 0xEE), "copy published stale cached bytes");
 
         let report = vm.retier_volume(id, StorageTier::Cool).await.unwrap();
         assert_eq!(report.destination, cool);

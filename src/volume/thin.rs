@@ -875,6 +875,12 @@ impl ThinVolumeHandle {
         self.snap_gate.clone().write_owned().await
     }
 
+    /// Keep the seal generation stable while a placement copy is prepared
+    /// and its replacement mapping is published.
+    pub(crate) async fn hold_seal_stable(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.snap_gate.clone().read_owned().await
+    }
+
     /// Drain both ordinary and mirrored writes before a seal. Writers take
     /// the mirror gate before the snapshot gate; a mirror copy can continue
     /// after the inner write has released the snapshot gate.

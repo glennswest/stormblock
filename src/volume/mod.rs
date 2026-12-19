@@ -467,6 +467,30 @@ pub struct Scrubbed {
     pub bytes: u64,
 }
 
+/// Copy placement from current device bytes, not a sealed slot's read cache.
+/// A partial read must not be published as a full extent with an old tail.
+async fn read_copy_extent(source: &ThinVolumeHandle, off: u64, buf: &mut [u8]) -> Result<(), DriveError> {
+    let got = source.read_uncached(off, buf).await?;
+    if got != buf.len() {
+        return Err(DriveError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("copy read at {off}: expected {} bytes, got {got}", buf.len()),
+        )));
+    }
+    Ok(())
+}
+
+async fn write_copy_extent(dest: &ThinVolumeHandle, off: u64, buf: &[u8]) -> Result<(), DriveError> {
+    let wrote = dest.write(off, buf).await?;
+    if wrote != buf.len() {
+        return Err(DriveError::Io(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            format!("copy write at {off}: expected {} bytes, wrote {wrote}", buf.len()),
+        )));
+    }
+    Ok(())
+}
+
 impl VolumeManager {
     /// Create a new VolumeManager.
     ///
@@ -2593,16 +2617,18 @@ impl VolumeManager {
                 return Err(e);
             }
         };
+        let _seal_guard = handle.hold_seal_stable().await;
         let _hold = handle.lock().await;
+        let seal_epoch = handle.is_sealed().then(|| handle.seal_epoch());
         let mut buf = vec![0u8; extent_size as usize];
         let mut copied = 0usize;
         for vext in &extents {
             let off = vext * extent_size;
-            if let Err(e) = handle.read(off, &mut buf).await {
+            if let Err(e) = read_copy_extent(&handle, off, &mut buf).await {
                 Self::discard_scratch_in(&gem_arc, &registry, scratch_id).await;
                 return Err(VolumeError::Drive(e));
             }
-            if let Err(e) = dest.write(off, &buf).await {
+            if let Err(e) = write_copy_extent(&dest, off, &buf).await {
                 Self::discard_scratch_in(&gem_arc, &registry, scratch_id).await;
                 return Err(VolumeError::Drive(e));
             }
@@ -2611,6 +2637,12 @@ impl VolumeManager {
         if let Err(e) = dest.flush().await {
             Self::discard_scratch_in(&gem_arc, &registry, scratch_id).await;
             return Err(VolumeError::Drive(e));
+        }
+        if seal_epoch.is_some_and(|epoch| !handle.is_sealed() || handle.seal_epoch() != epoch) {
+            Self::discard_scratch_in(&gem_arc, &registry, scratch_id).await;
+            return Err(VolumeError::Drive(DriveError::Io(std::io::Error::other(
+                "source seal changed during restripe",
+            ))));
         }
 
         // Swap: the volume takes the scratch placement; the old one goes.
@@ -3131,8 +3163,8 @@ impl VolumeManager {
     /// from. Lineage and the filesystem record are inherited as with any
     /// clone, so the caller still stamps a fresh filesystem UUID.
     ///
-    /// The source is not locked, for the same reason a snapshot does not lock
-    /// it: a sealed volume cannot change, and an unsealed one is the caller's
+    /// A sealed source is read uncached and its seal generation is checked
+    /// before the copy is published. An unsealed source is the caller's
     /// consistency question.
     pub async fn copy_volume(
         &mut self,
@@ -3176,12 +3208,13 @@ impl VolumeManager {
         // The source's extent size, which the destination was made with
         // (#367): not the manager's slot.
         let extent_size = source.extent_size();
+        let seal_epoch = source.is_sealed().then(|| source.seal_epoch());
         let mut buf = vec![0u8; extent_size as usize];
         for vext in &extents {
             let off = vext * extent_size;
-            let failed = match source.read(off, &mut buf).await {
+            let failed = match read_copy_extent(&source, off, &mut buf).await {
                 Err(e) => Some(e),
-                Ok(_) => dest.write(off, &buf).await.err(),
+                Ok(()) => write_copy_extent(&dest, off, &buf).await.err(),
             };
             if let Some(e) = failed {
                 drop(dest);
@@ -3193,6 +3226,13 @@ impl VolumeManager {
             drop(dest);
             let _ = self.delete_volume(dest_id).await;
             return Err(VolumeError::Drive(e));
+        }
+        if seal_epoch.is_some_and(|epoch| !source.is_sealed() || source.seal_epoch() != epoch) {
+            drop(dest);
+            let _ = self.delete_volume(dest_id).await;
+            return Err(VolumeError::Drive(DriveError::Io(std::io::Error::other(
+                "source seal changed during copy",
+            ))));
         }
         drop(dest);
 
@@ -3255,13 +3295,14 @@ impl VolumeManager {
         // The new volume's record, made durable with no lock held.
         Self::persist_detached(vm).await;
 
+        let seal_epoch = source.is_sealed().then(|| source.seal_epoch());
         let mut buf = vec![0u8; slot_size as usize];
         let mut failed = None;
         for vext in &extents {
             let off = vext * slot_size;
-            let r = match source.read(off, &mut buf).await {
+            let r = match read_copy_extent(&source, off, &mut buf).await {
                 Err(e) => Some(e),
-                Ok(_) => dest.write(off, &buf).await.err(),
+                Ok(()) => write_copy_extent(&dest, off, &buf).await.err(),
             };
             if r.is_some() {
                 failed = r;
@@ -3270,6 +3311,9 @@ impl VolumeManager {
         }
         if failed.is_none() {
             failed = dest.flush().await.err();
+        }
+        if failed.is_none() && seal_epoch.is_some_and(|epoch| !source.is_sealed() || source.seal_epoch() != epoch) {
+            failed = Some(DriveError::Io(std::io::Error::other("source seal changed during copy")));
         }
         drop(dest);
         if let Some(e) = failed {
@@ -7045,6 +7089,39 @@ mod redundancy_tests {
         let mut buf = vec![0u8; 4096];
         mgr.get_volume(&m).unwrap().read(0, &mut buf).await.unwrap();
         assert!(buf.iter().all(|&x| x == 2));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn restripe_a_sealed_volume_reads_current_slot_bytes() {
+        let d = dir();
+        let slot = 4096u64;
+        let mut mgr = VolumeManager::new(slot);
+        for n in ["a", "b"] {
+            let (slab, _) = file_slab(&d, n, slot).await;
+            mgr.add_slab(slab).await;
+        }
+        let id = mgr.create_volume_any("sealed", slot).await.unwrap();
+        let h = mgr.get_volume_handle(&id).unwrap();
+        h.write(0, &[0xAA; 4096]).await.unwrap();
+        h.set_sealed(true);
+        let mut cached = [0u8; 4096];
+        h.read(0, &mut cached).await.unwrap();
+        let old = mgr.gem().read().await.lookup(id, 0).unwrap().primary();
+        {
+            let reg = mgr.registry().read().await;
+            let slab = reg.get(&old.slab_id).unwrap();
+            slab.write_slot(old.slot_idx, 0, &[0xEE; 4096]).await.unwrap();
+            slab.device().flush().await.unwrap();
+        }
+
+        mgr.restripe(id, RedundancyPolicy::mirror(2)).await.unwrap();
+        let legs: Vec<_> = mgr.gem().read().await.lookup(id, 0).unwrap().legs().collect();
+        for leg in legs {
+            let mut bytes = [0u8; 4096];
+            mgr.registry().read().await.get(&leg.slab_id).unwrap().read_slot(leg.slot_idx, 0, &mut bytes).await.unwrap();
+            assert!(bytes.iter().all(|&b| b == 0xEE), "restripe published stale cached bytes");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

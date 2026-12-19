@@ -344,7 +344,9 @@ into a scratch placement under the new policy, the volume takes that map in
 one swap, and the old slots are released. It holds the volume's mapping lock
 throughout and is refused while the volume is exported or attached — it is
 offline by design. `none`/`mirror` to `mirror` does not need it: set the
-policy and `resync`.
+policy and `resync`. A sealed source is copied from current device bytes,
+with its seal held stable through the map swap; a short read or write aborts
+the conversion.
 
 ## Rebuilding after a failure (#146)
 

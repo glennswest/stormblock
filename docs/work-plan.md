@@ -2,6 +2,11 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Cross-role copy and restripe were still copying sealed source bytes through
+  the slot cache. They now read the current device fully, reject short I/O,
+  and refuse to publish if the seal changes during the copy. Restriping holds
+  the seal gate through its map replacement. Regressions corrupt a physical
+  slot beneath a primed read cache and check the new placement's bytes.
 - The repair audit found that scrub and parity verification could overwrite
   existing legs of a sealed volume. They now report the mismatch or refuse
   repair while sealed; missing-leg rebuild remains available. Regression
