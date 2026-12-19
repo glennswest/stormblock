@@ -1,5 +1,11 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #793, #751, #820
+
+- **#793:** The volume list, placement and show read-table source remains on main through `cff90a43`. This pass found and removed manager waits from synonym target summaries, release availability, template-orphan GETs and the export presence guard. Release-erase planning now drops the manager before awaiting volume names. Regressions hold the manager while those GETs answer. Detailed snapshot-diff and volume-leg GETs still read global maps; those distinct findings are filed and queued as #826 and #827. Build and live load proof remain blocked by stormcentral#2230 and test machines without a known passed release.
+- **#751:** Its swap gate needs stormupdate's handover mode, not a StormBlock golden change. Routed to stormupdate#91; the engine already enters through `adopt-ublk` and has no safe `stormd` exit path.
+- **#820:** The durable erase-word PUT, retry and cancel source is on main through `760cd0fe`. This pass makes a retry with the same pending id and different fields return 409 `id_conflict`, preserving the original state-volume record. An integration regression checks both the conflict and an identical retry. Build and running-node proof remain held by the current build VM and test-machine faults.
+
 ## Batch 2026-12-18: #814
 
 - **#814:** `71170542` protects pull-job volume IDs in both the automatic template reaper and the explicit `/fstemplates/orphans` list/reclaim path. The automatic sweep checks the pull record again immediately before deletion. A unit regression keeps a pulled `fstemplate-img-*-root-raw` out of the candidate set; the existing pull integration test now calls both orphan API verbs and confirms the pulled golden survives. Build and runtime verification are held by the build VM lockdown.

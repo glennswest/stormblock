@@ -4,6 +4,10 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-19
+- **fix:** #793, synonym target summaries, release availability and template-orphan listings read published volume rows instead of waiting for the volume manager; the export presence guard uses the current presence set. Release-erase planning copies metadata and handles before awaiting volume names. Manager-held GET regressions cover the ancillary paths. Separate detailed snapshot-diff and volume-leg lock findings are tracked as #826 and #827.
+- **fix:** #820, reject a pending erase-word retry that reuses an id with different fields, preserving the original durable word and reporting `id_conflict`.
+
 ### 2026-12-18
 - **fix:** #814, the automatic template reaper and explicit orphan reclaim keep volumes named by pull jobs, including mirrored sealed `fstemplate-img-*` goldens; the reaper checks again before deleting. A pull integration regression exercises the explicit list and reclaim endpoints.
 - **fix:** #821, expose the last durable erase-word outcome and time through an open read-only GET so recovery status remains readable when the apiserver is down; word contents and write verbs stay protected.

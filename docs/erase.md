@@ -220,6 +220,8 @@ erase:
   node. The engine writes only this word to `stormblock-state` before the
   202. A retry of the same pending id waits for any in-flight save and
   returns the original durable word even if the local staging file is gone.
+  The same id with different fields answers 409 `id_conflict` and leaves the
+  original word intact; use a new id to replace it.
   `GET`, retries and `DELETE` read the state-volume word; `DELETE` serializes
   with PUT. A Kubernetes bearer review that takes
   over 8 seconds answers 503 without recording the word.
@@ -228,6 +230,7 @@ erase:
   - 409 `appliance`: the node has boothost records and the word has no
     `appliance: allowed`.
   - 409 `already_run`: the id was recorded `done`.
+  - 409 `id_conflict`: a pending word already uses this id with different fields.
   - 409 `not_a_node`: there is no state volume.
   - `DELETE` cancels the waiting word.
 
