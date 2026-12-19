@@ -682,14 +682,26 @@ impl VolumeManager {
     ) -> Result<(), String> {
         match Self::golden_slots_counted(gem, registry, id, lineage).await {
             Err(why) if why.contains("another volume's") => {
-                match Self::repair_golden_slots(gem, registry, id, lineage).await {
-                    Ok(0) => Err(why),
-                    Ok(n) => {
-                        tracing::warn!("volume {id}: {n} slot(s) recorded as another volume's set right online (#760): {why}");
-                        Self::golden_slots_counted(gem, registry, id, lineage).await
+                // A table writer can advance its epoch between the off-lock
+                // read and the short registry guard. Re-read and retry there
+                // rather than treating that race as an unrepaired golden.
+                let mut last = why;
+                for _ in 0..3 {
+                    match Self::repair_golden_slots(gem, registry, id, lineage).await {
+                        Ok(n) => {
+                            if n > 0 {
+                                tracing::warn!("volume {id}: {n} slot(s) recorded as another volume's set right online (#760): {last}");
+                            }
+                            match Self::golden_slots_counted(gem, registry, id, lineage).await {
+                                Ok(()) => return Ok(()),
+                                Err(e) if e.contains("another volume's") => last = e,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(format!("{last}; not repaired: {e}")),
                     }
-                    Err(e) => Err(format!("{why}; not repaired: {e}")),
                 }
+                Err(last)
             }
             other => other,
         }

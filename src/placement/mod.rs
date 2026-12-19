@@ -141,6 +141,41 @@ pub struct MigrateExtentResult {
 /// A slot to read: its device, where it starts, how long it is.
 type SourceAt = (Arc<dyn BlockDevice>, u64, u64);
 
+/// Return failed migration destinations without device I/O under the registry
+/// guard. Reservations and the allocated bitmap hold them until discard ends.
+async fn cancel_unpublished_destinations(
+    registry: &crate::lockwatch::TrackedRwLock<SlabRegistry>,
+    dest_id: SlabId,
+    slots: &[u64],
+) {
+    if slots.is_empty() { return; }
+    let discarder = registry.read().await.get(&dest_id).map(|s| s.unpublished_discarder());
+    if let Some(discarder) = discarder {
+        discarder.discard(slots).await;
+    }
+    let finishers = {
+        let mut r = registry.write().await;
+        let mut finishers = Vec::new();
+        for &slot in slots {
+            if let Some(slab) = r.get_mut(&dest_id) {
+                match slab.cancel_unpublished_after_discard(slot) {
+                    Ok(fin) => {
+                        r.commit(dest_id, slot);
+                        finishers.push(fin);
+                    }
+                    Err(e) => tracing::warn!(slab = %dest_id, slot, "migration destination cancellation: {e}"),
+                }
+            }
+        }
+        finishers
+    };
+    for fin in finishers {
+        if let Err(e) = fin.finish().await {
+            tracing::warn!(slab = %dest_id, "migration destination erase entry: {e}");
+        }
+    }
+}
+
 /// Where a window's time went (#490): reading its sources, writing its
 /// copies, reading them back. Reads overlap the writes, so the three can add
 /// up to more than the window took.
@@ -892,11 +927,7 @@ impl PlacementEngine {
             (slot, dev, at)
         };
         let give_back = |why: PlacementError| async move {
-            let mut r = registry.write().await;
-            r.commit(dest_id, dest_slot);
-            if let Some(slab) = r.get_mut(&dest_id) {
-                let _ = slab.free(dest_slot).await;
-            }
+            cancel_unpublished_destinations(registry, dest_id, &[dest_slot]).await;
             Err(why)
         };
 
@@ -941,6 +972,11 @@ impl PlacementEngine {
             let shares = r.get(&old.slab_id)
                 .and_then(|s| s.get_slot_preread(old.slot_idx, &pre))
                 .filter(|s| s.state.is_owned()).map(|s| s.ref_count);
+            if pre.epoch != table.epoch() {
+                drop(r);
+                drop(g);
+                continue;
+            }
             if !still || shares.is_none() {
                 drop(r);
                 drop(g);
@@ -1160,18 +1196,23 @@ impl PlacementEngine {
                 drop(g);
                 continue;
             }
-            let mut to_free = failed_slots.clone();
-            for slot in &to_free {
-                r.commit(dest_id, *slot);
+            let shares: Vec<Option<u32>> = written.iter().map(|(i, _)| {
+                let old = items[*i].2;
+                r.get(&old.slab_id).and_then(|s|
+                    preread.get(&old.slab_id).and_then(|pre| s.get_slot_preread(old.slot_idx, pre)))
+                    .filter(|s| s.state.is_owned()).map(|s| s.ref_count)
+            }).collect();
+            if shares.iter().any(Option::is_none) || preread.iter().any(|(id, pre)|
+                r.get(id).is_none_or(|s| pre.epoch != s.table().epoch())) {
+                drop(r);
+                drop(g);
+                continue;
             }
+            let mut to_free = failed_slots.clone();
             let mut moves = HashMap::new();
-            for &(i, slot) in &written {
+            for (&(i, slot), shares) in written.iter().zip(shares) {
                 let (vol, vext, old, _) = items[i];
-                r.commit(dest_id, slot);
                 let still = g.lookup(vol, vext).and_then(|l| l.leg_on(old.slab_id)) == Some(old);
-                let shares = r.get(&old.slab_id)
-                    .and_then(|s| preread.get(&old.slab_id).and_then(|pre| s.get_slot_preread(old.slot_idx, pre)))
-                    .filter(|s| s.state.is_owned()).map(|s| s.ref_count);
                 let Some(slab) = r.get_mut(&dest_id) else {
                     out[i] = Some(Err(PlacementError::SlabNotFound(dest_id)));
                     continue;
@@ -1185,35 +1226,21 @@ impl PlacementEngine {
                 if let Err(e) = slab.carry_shares_pending(slot, shares) {
                     tracing::warn!(volume = %vol, slab = %dest_id, slot, "could not carry the share count to the moved slot: {e}");
                 }
+                r.commit(dest_id, slot);
                 moves.insert(old, Leg::new(dest_id, slot));
                 out[i] = Some(Ok(WindowMove::Moved { dest_slot: slot }));
             }
             g.rewrite_legs(&moves);
             drop(r);
             drop(g);
-            if !to_free.is_empty() {
-                let mut r = registry.write().await;
-                if let Some(slab) = r.get_mut(&dest_id) {
-                    for slot in to_free {
-                        let _ = slab.free(slot).await;
-                    }
-                }
-            }
+            cancel_unpublished_destinations(registry, dest_id, &to_free).await;
             self.owed.lock().unwrap().extend(moves.keys().map(|l| (l.slab_id, l.slot_idx)));
             return (out.into_iter().map(|o| o.unwrap_or(Err(PlacementError::NoDestination))).collect(), times);
         }
         // A hot table did not give us a stable publish epoch. Nothing was
         // mapped to the destinations, so return their reservations.
-        {
-            let mut r = registry.write().await;
-            for (_, slot) in &written { r.commit(dest_id, *slot); }
-            for slot in &failed_slots { r.commit(dest_id, *slot); }
-            if let Some(slab) = r.get_mut(&dest_id) {
-                for slot in written.iter().map(|(_, slot)| *slot).chain(failed_slots) {
-                    let _ = slab.free(slot).await;
-                }
-            }
-        }
+        let unused: Vec<u64> = written.iter().map(|(_, slot)| *slot).chain(failed_slots).collect();
+        cancel_unpublished_destinations(registry, dest_id, &unused).await;
         for (i, _) in written {
             let old = items[i].2;
             out[i] = Some(Err(PlacementError::Busy { slab_id: old.slab_id, slot_idx: old.slot_idx }));
@@ -1277,6 +1304,34 @@ impl PlacementEngine {
         // run, and the next batch's follow it).
         let mut copy: Vec<usize> = data.keys().copied().collect();
         copy.sort_unstable();
+        let owner_tables: HashMap<SlabId, (Arc<crate::drive::slottable::SlotTable>, Vec<u64>)> = {
+            let r = registry.read().await;
+            let mut tables = HashMap::new();
+            for &i in &copy {
+                let old = items[i].2;
+                if let Some(slab) = r.get(&old.slab_id) {
+                    tables.entry(old.slab_id).or_insert_with(|| (slab.table(), Vec::new())).1.push(old.slot_idx);
+                }
+            }
+            tables
+        };
+        let mut owner_preread = HashMap::new();
+        for (id, (table, slots)) in &owner_tables {
+            if let Ok(pre) = table.read_many(slots).await {
+                owner_preread.insert(*id, pre);
+            }
+        }
+        let owners: HashMap<usize, (VolumeId, u64)> = {
+            let r = registry.read().await;
+            copy.iter().filter_map(|&i| {
+                let old = items[i].2;
+                r.get(&old.slab_id)
+                    .and_then(|s| owner_preread.get(&old.slab_id)
+                        .and_then(|pre| s.get_slot_preread(old.slot_idx, pre)))
+                    .filter(|slot| slot.state.is_owned())
+                    .map(|slot| (i, (slot.volume_id, slot.virtual_extent_idx)))
+            }).collect()
+        };
         let mut dest: Vec<(usize, u64)> = Vec::with_capacity(copy.len());
         {
             let mut r = registry.write().await;
@@ -1292,11 +1347,7 @@ impl PlacementEngine {
                     out[i] = Some(Err(slot_size_mismatch(&r, old.slab_id, src_size, dest_id)));
                     continue;
                 }
-                let owner = match r.get(&old.slab_id) {
-                    Some(s) => s.owner(old.slot_idx).await,
-                    None => None,
-                }
-                .unwrap_or((items[i].0, items[i].1));
+                let owner = owners.get(&i).copied().unwrap_or((items[i].0, items[i].1));
                 let Some(slab) = r.get_mut(&dest_id) else {
                     out[i] = Some(Err(PlacementError::SlabNotFound(dest_id)));
                     continue;
@@ -1972,6 +2023,7 @@ impl Default for PlacementEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use crate::volume::gem::ExtentLocation;
     use crate::drive::filedev::FileDevice;
     use crate::drive::BlockDevice;
@@ -1981,6 +2033,68 @@ mod tests {
     use crate::volume::gem::GlobalExtentMap;
     use crate::volume::snapshot::create_snapshot;
     use crate::volume::thin::{ThinVolume, PlacementPolicy};
+
+    struct SlowDiscard {
+        inner: Arc<dyn BlockDevice>,
+        discarding: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockDevice for SlowDiscard {
+        fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
+        fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            self.inner.read(offset, buf).await
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> {
+            self.inner.write(offset, buf).await
+        }
+        async fn flush(&self) -> crate::drive::DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> crate::drive::DriveResult<()> {
+            self.discarding.store(true, Ordering::Release);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.inner.discard(offset, len).await
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_migration_discard_does_not_hold_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_with_capacity(
+            dir.path().join("slab.bin").to_str().unwrap(), 64 << 20,
+        ).await.unwrap());
+        let discarding = Arc::new(AtomicBool::new(false));
+        let dev: Arc<dyn BlockDevice> = Arc::new(SlowDiscard {
+            inner: file, discarding: discarding.clone(),
+        });
+        let mut slab = Slab::format(dev, 4096, StorageTier::Hot).await.unwrap();
+        let id = slab.slab_id();
+        let slot = slab.allocate_deferred(VolumeId::new(), 0, 1).await.unwrap();
+        let mut r = SlabRegistry::new();
+        r.add(slab);
+        r.reserve(id, slot);
+        let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(r));
+        let task = {
+            let registry = registry.clone();
+            tokio::spawn(async move { cancel_unpublished_destinations(&registry, id, &[slot]).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !discarding.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("cancellation did not reach discard");
+        let guard = tokio::time::timeout(std::time::Duration::from_millis(100), registry.read()).await
+            .expect("registry reader waited for destination discard");
+        assert!(guard.is_reserved(id, slot), "destination was released before discard ended");
+        drop(guard);
+        task.await.unwrap();
+        let guard = registry.read().await;
+        assert!(!guard.is_reserved(id, slot));
+        assert_eq!(guard.get(&id).unwrap().get_slot(slot).await.unwrap().state, crate::drive::slab::SlotState::Free);
+    }
 
     async fn setup_test_env(
         slot_size: u64,

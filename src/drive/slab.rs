@@ -1858,6 +1858,56 @@ impl Slab {
         }
     }
 
+    /// A migration's unpublished destination stays reserved and allocated
+    /// while its copied bytes are discarded without the registry guard.
+    pub fn unpublished_discarder(&self) -> SlotDiscarder {
+        self.discarder()
+    }
+
+    /// Finish cancelling a reserved, unpublished destination after its data
+    /// was discarded. This only changes memory; an erase entry is returned
+    /// for persistence after the registry guard is released (#825).
+    pub fn cancel_unpublished_after_discard(&mut self, slot_idx: u64) -> DriveResult<FreeFinisher> {
+        self.in_range(slot_idx)?;
+        let level = self.erase_now.unwrap_or(self.erase).max(self.erase);
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !p.unpublished.contains(&slot_idx) {
+            return Err(DriveError::Other(anyhow::anyhow!("slot {slot_idx} was published before cancellation")));
+        }
+        let slot = p.entries.get(&slot_idx).cloned().ok_or_else(||
+            DriveError::Other(anyhow::anyhow!("unpublished slot {slot_idx} has no pending entry")))?;
+        if !slot.state.is_owned() {
+            return Err(DriveError::Other(anyhow::anyhow!("unpublished slot {slot_idx} is not owned")));
+        }
+        let mut fin = FreeFinisher {
+            pending: self.pending.clone(),
+            table: self.table.clone(),
+            discarder: self.discarder(),
+            freed: Vec::new(),
+            erasing: Vec::new(),
+        };
+        p.unpublished.remove(&slot_idx);
+        p.ready.remove(&slot_idx);
+        if level == super::erase::EraseLevel::None {
+            p.entries.remove(&slot_idx);
+            drop(p);
+            self.free_bitmap.set(slot_idx as usize, true);
+            self.free_count += 1;
+        } else {
+            p.entries.insert(slot_idx, Slot {
+                state: SlotState::Erasing,
+                volume_id: slot.volume_id,
+                virtual_extent_idx: slot.virtual_extent_idx,
+                ref_count: level.code(),
+                generation: slot.generation,
+            });
+            drop(p);
+            fin.erasing.push((slot_idx, level, slot.volume_id));
+            self.retired_for_erase += 1;
+        }
+        Ok(fin)
+    }
+
     /// What a batch letting go of slots needs before it takes the registry
     /// (#521): those of `slots` this slab owns now, by `pre`, and how to
     /// discard them with no lock held. No discarder when freed slots are
