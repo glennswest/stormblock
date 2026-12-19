@@ -24,6 +24,11 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- StormFS allocate, trim, deallocate and versioned commit now hold affected
+  volumes' write gates before changing extent maps. They reject sealed and
+  read-only volumes, including a commit's staged source. Chunk zeroing
+  rejects a short device write before publishing a mapping. An HTTP
+  regression checks all four sealed mutation routes and preserved bytes.
 - One-off golden minting now checks the full write before sealing. Pallet
   partition reads use current uncached bytes and require a full transfer;
   its write and read-modify-write paths reject short transfers. A device

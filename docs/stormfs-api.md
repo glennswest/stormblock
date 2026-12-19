@@ -59,6 +59,8 @@ for you — handing out another volume's address space is not recoverable.
 `false` for a chunk about to be overwritten end to end; a chunk allocated
 that way reads back whatever the slot's previous tenant left, except where
 the backing device zeroes on discard.
+Zeroing must complete on the backing device before the mapping is published.
+Allocation on a sealed or read-only volume returns `409`.
 
 ### Deallocate and trim
 
@@ -84,6 +86,8 @@ late.
 
 Only slots a range covers *completely* are freed, matching the volume's
 discard granularity.
+Trim and deallocate return `409` for a sealed or read-only volume; a request
+containing several volumes is checked before any of them is changed.
 
 ### Extent map
 
@@ -173,6 +177,8 @@ atomically — a truncate rather than a write. Refused: a staged range with a
 gap in it (`400`, rather than replacing live data with zeros half-way
 through), a range spanning two versions, and a commit into the range you
 staged into.
+Commit also returns `409` when either the target or staged source is sealed
+or read-only; neither volume's mapping is changed.
 
 **Pinned-version reads** are the engine's copy-on-write retention exposed:
 

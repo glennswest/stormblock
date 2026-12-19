@@ -403,7 +403,7 @@ pub async fn allocate(
                     .and_then(|s| s.slot_device_and_offset(*slot_idx, 0).ok())
             };
             let outcome = match target {
-                Some((device, phys)) => device.write(phys, &zeros).await.map(|_| ()),
+                Some((device, phys)) => crate::drive::write_exact(device.as_ref(), phys, &zeros).await,
                 None => Err(DriveError::Other(anyhow::anyhow!(
                     "slab {} vanished mid-allocation",
                     slab_id.0

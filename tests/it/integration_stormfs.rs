@@ -106,6 +106,53 @@ async fn allocate(c: &reqwest::Client, base: &str, body: Value) -> Value {
     v
 }
 
+#[tokio::test]
+async fn sealed_volumes_refuse_stormfs_map_mutations() {
+    let dir = TempDir::new().unwrap();
+    let state = setup_state(&dir).await;
+    let (base, _srv) = start_server(state.clone()).await;
+    let c = reqwest::Client::new();
+    let target = make_volume(&c, &base, "sealed-stormfs", 8 * 1024 * 1024).await;
+    let staged = make_volume(&c, &base, "staged-stormfs", 8 * 1024 * 1024).await;
+    let allocation = |volume: &str| json!({
+        "tier": "hot", "len": SLOT, "count": 1, "hint_volume": volume, "zero": true
+    });
+    let target_at = allocate(&c, &base, allocation(&target)).await["extents"][0]["offset"].as_u64().unwrap();
+    let staged_at = allocate(&c, &base, allocation(&staged)).await["extents"][0]["offset"].as_u64().unwrap();
+    let bytes = vec![0x6d; SLOT as usize];
+    write_volume(&state, &target, target_at, &bytes).await;
+    let target_id = stormblock::volume::VolumeId(target.parse().unwrap());
+    state.volume_manager.lock().await.seal_volume(target_id, None).await.unwrap();
+
+    let (status, _) = post(&c, format!("{base}/api/v1/stormfs/allocate"), allocation(&target)).await;
+    assert_eq!(status, 409);
+    let extent = json!({ "extents": [{ "volume": target, "offset": target_at, "len": SLOT }] });
+    for verb in ["trim", "deallocate"] {
+        let (status, _) = post(&c, format!("{base}/api/v1/stormfs/{verb}"), extent.clone()).await;
+        assert_eq!(status, 409, "{verb} must not unmap a sealed volume");
+    }
+    let commit = json!({
+        "volume": target, "offset": target_at, "len": SLOT, "expected_version": 0,
+        "staged": { "volume": staged, "offset": staged_at }
+    });
+    let (status, _) = post(&c, format!("{base}/api/v1/stormfs/commit"), commit).await;
+    assert_eq!(status, 409);
+    assert_eq!(read_volume(&state, &target, target_at, SLOT).await, bytes);
+
+    // The source of a swap loses its mapping too, so it is protected even
+    // when the target remains writable.
+    let other = make_volume(&c, &base, "unsealed-target", 8 * 1024 * 1024).await;
+    let other_at = allocate(&c, &base, allocation(&other)).await["extents"][0]["offset"].as_u64().unwrap();
+    let staged_id = stormblock::volume::VolumeId(staged.parse().unwrap());
+    state.volume_manager.lock().await.seal_volume(staged_id, None).await.unwrap();
+    let commit = json!({
+        "volume": other, "offset": other_at, "len": SLOT, "expected_version": 0,
+        "staged": { "volume": staged, "offset": staged_at }
+    });
+    let (status, _) = post(&c, format!("{base}/api/v1/stormfs/commit"), commit).await;
+    assert_eq!(status, 409);
+}
+
 // ---- #49: chunk lifecycle ----------------------------------------------
 
 #[tokio::test]

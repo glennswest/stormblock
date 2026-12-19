@@ -111,7 +111,8 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
   manager; a filesystem-template clone reports a failed preread rather than
   retrying the device read while holding that manager. A
   **sealed** volume takes no writes and is what clones come from.
-  Sealed volumes also refuse size changes and clone resets. Sealing waits for
+  Sealed volumes also refuse size changes, clone resets and direct StormFS
+  chunk or versioned-map mutations. Sealing waits for
   writes, mirrored copies and discards already in flight,
   then flushes their data before it records the seal. A digest read fails on
   a short device read rather than hashing bytes the device did not return;

@@ -28,6 +28,7 @@
 //! extent map. See `crate::volume::versioned` for why that way round and not
 //! the other.
 
+use std::collections::HashMap;
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
@@ -47,7 +48,7 @@ use crate::mgmt::AppState;
 use crate::placement::topology::StorageTier;
 use crate::volume::chunk::{self, AllocRequest, ChunkExtent, ChunkMap};
 use crate::volume::versioned::{self, CommitError, CommitRequest, Pin, PinTable, StagedRange, VersionMap};
-use crate::volume::VolumeId;
+use crate::volume::{ThinVolumeHandle, VolumeId};
 
 /// Everything the StormFS surface remembers across a restart.
 ///
@@ -112,15 +113,26 @@ fn parse_tier(s: &str) -> Option<StorageTier> {
     StorageTier::parse(s)
 }
 
-/// Slot size and virtual size of a volume, or a 404.
-async fn volume_geometry(state: &AppState, volume: VolumeId) -> Result<(u64, u64), Response> {
-    let vm = state.volume_manager.lock().await;
-    let Some(handle) = vm.get_volume_handle(&volume) else {
-        return Err(ApiError::not_found(format!("volume {} not found", volume.0)));
-    };
-    let virtual_size = handle.capacity_bytes();
-    let slot_size = handle.lock().await.slot_size();
-    Ok((slot_size, virtual_size))
+/// Direct GEM mutations bypass `BlockDevice::write`, so hold each affected
+/// volume's write gate and check its seal before changing any map (#828).
+/// Callers snapshot handles under the manager, then take these gates with no
+/// manager lock held: sealing takes the manager before the write gate.
+async fn hold_mutation_gates(
+    handles: &mut Vec<(VolumeId, Arc<ThinVolumeHandle>)>,
+) -> Result<Vec<tokio::sync::OwnedRwLockWriteGuard<()>>, Response> {
+    handles.sort_by_key(|(id, _)| id.0);
+    handles.dedup_by_key(|(id, _)| id.0);
+    let mut guards = Vec::with_capacity(handles.len());
+    for (id, handle) in handles {
+        guards.push(handle.hold_writes().await);
+        if let Some(why) = handle.refused() {
+            return Err(ApiError::conflict(format!("volume {} is unavailable: {why}", id.0)));
+        }
+        if !handle.writable() {
+            return Err(ApiError::conflict(format!("volume {} is sealed or read-only", id.0)));
+        }
+    }
+    Ok(guards)
 }
 
 async fn published_volume_geometry(state: &AppState, volume: VolumeId) -> Result<(u64, u64), Response> {
@@ -218,15 +230,20 @@ async fn allocate(State(state): State<Arc<AppState>>, Json(req): Json<AllocateRe
         }
     };
 
-    let (slot_size, virtual_size) = match volume_geometry(&state, volume).await {
-        Ok(g) => g,
+    let (handle, gem, registry) = {
+        let vm = state.volume_manager.lock().await;
+        let Some(handle) = vm.get_volume_handle(&volume) else {
+            return ApiError::not_found(format!("volume {} not found", volume.0));
+        };
+        (handle, vm.gem().clone(), vm.registry().clone())
+    };
+    let mut handles = vec![(volume, handle.clone())];
+    let _writes = match hold_mutation_gates(&mut handles).await {
+        Ok(guards) => guards,
         Err(r) => return r,
     };
-
-    let (gem, registry) = {
-        let vm = state.volume_manager.lock().await;
-        (vm.gem().clone(), vm.registry().clone())
-    };
+    let virtual_size = handle.capacity_bytes();
+    let slot_size = handle.lock().await.slot_size();
 
     let alloc = AllocRequest {
         volume,
@@ -243,6 +260,7 @@ async fn allocate(State(state): State<Arc<AppState>>, Json(req): Json<AllocateRe
             let items: Vec<ExtentJson> = extents.iter().map(ExtentJson::from).collect();
             persist(&state, &st).await;
             drop(st);
+            drop(_writes);
             crate::volume::VolumeManager::persist_detached(&state.volume_manager).await;
             Json(json!({
                 "extents": items,
@@ -309,9 +327,20 @@ async fn free_extents(state: Arc<AppState>, req: ExtentsRequest, release_ownersh
     }
 
     let mut st = state.stormfs.lock().await;
-    let (gem, registry) = {
+    let (volume_handles, gem, registry) = {
         let vm = state.volume_manager.lock().await;
-        (vm.gem().clone(), vm.registry().clone())
+        let handles: HashMap<VolumeId, Arc<ThinVolumeHandle>> = req.extents.iter()
+            .filter_map(|e| {
+                let id = VolumeId(e.volume);
+                vm.get_volume_handle(&id).map(|h| (id, h))
+            })
+            .collect();
+        (handles, vm.gem().clone(), vm.registry().clone())
+    };
+    let mut guarded: Vec<_> = volume_handles.iter().map(|(id, h)| (*id, h.clone())).collect();
+    let _writes = match hold_mutation_gates(&mut guarded).await {
+        Ok(guards) => guards,
+        Err(r) => return r,
     };
 
     let mut freed = 0usize;
@@ -325,11 +354,11 @@ async fn free_extents(state: Arc<AppState>, req: ExtentsRequest, release_ownersh
     // released in one batch per slab.
     for e in &req.extents {
         let volume = VolumeId(e.volume);
-        let slot_size = match volume_geometry(&state, volume).await {
-            Ok((s, _)) => s,
+        let slot_size = match volume_handles.get(&volume) {
+            Some(handle) => handle.lock().await.slot_size(),
             // A volume that is gone took its chunks with it. That is the
             // sweeper arriving late, not a failure.
-            Err(_) => {
+            None => {
                 already_free += 1;
                 if release_ownership {
                     st.chunks.forget(volume);
@@ -367,6 +396,7 @@ async fn free_extents(state: Arc<AppState>, req: ExtentsRequest, release_ownersh
 
     persist(&state, &st).await;
     drop(st);
+    drop(_writes);
     crate::volume::VolumeManager::persist_detached(&state.volume_manager).await;
 
     Json(json!({
@@ -528,14 +558,26 @@ async fn commit(State(state): State<Arc<AppState>>, Json(req): Json<CommitJson>)
     let volume = VolumeId(req.volume);
     let mut st = state.stormfs.lock().await;
 
-    let (slot_size, _) = match volume_geometry(&state, volume).await {
-        Ok(g) => g,
+    let (target, mut handles, gem, registry) = {
+        let vm = state.volume_manager.lock().await;
+        let Some(target) = vm.get_volume_handle(&volume) else {
+            return ApiError::not_found(format!("volume {} not found", volume.0));
+        };
+        let mut handles = vec![(volume, target.clone())];
+        if let Some(staged) = &req.staged {
+            let source = VolumeId(staged.volume.unwrap_or(req.volume));
+            let Some(handle) = vm.get_volume_handle(&source) else {
+                return ApiError::not_found(format!("volume {} not found", source.0));
+            };
+            handles.push((source, handle));
+        }
+        (target, handles, vm.gem().clone(), vm.registry().clone())
+    };
+    let _writes = match hold_mutation_gates(&mut handles).await {
+        Ok(guards) => guards,
         Err(r) => return r,
     };
-    let (gem, registry) = {
-        let vm = state.volume_manager.lock().await;
-        (vm.gem().clone(), vm.registry().clone())
-    };
+    let slot_size = target.lock().await.slot_size();
 
     let creq = CommitRequest {
         volume,
@@ -557,6 +599,7 @@ async fn commit(State(state): State<Arc<AppState>>, Json(req): Json<CommitJson>)
             // committed data.
             persist(&state, &st).await;
             drop(st);
+            drop(_writes);
             crate::volume::VolumeManager::persist_detached(&state.volume_manager).await;
 
             Json(json!({
