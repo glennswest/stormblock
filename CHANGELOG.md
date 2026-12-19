@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-18
+- **fix:** #821, expose the last durable erase-word outcome and time through an open read-only GET so recovery status remains readable when the apiserver is down; word contents and write verbs stay protected.
 - **fix:** #241, boot-local verifies explicitly marked disposable clones against their sealed golden before export and reseeds a mismatch. It checks the golden first, persists and rechecks a repair, logs every reseed, and carries a health count across the initramfs handoff. The initramfs accepts `rd.stormblock.derived=`; stormcos#1766 supplies the marker for cni-bin.
 - **fix:** #824, publish a complete per-node slab durability report in the background. Durability and health GETs read the report without taking the volume manager; the current durability fault is read independently. A new node reports temporary unavailability for the protected durability GET until its first report is ready.
 - **fix:** #825, restore repairs stage golden slot corrections and sync them after releasing global locks. Migration publication uses preread slot entries with epoch retries, carries destination shares in memory, and frees rejected destinations after releasing the extent map. Slow table-write and manager-held read regressions cover the lock boundaries.

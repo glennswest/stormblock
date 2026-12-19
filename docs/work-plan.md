@@ -1,5 +1,10 @@
 # stormblock — work plan
 
+## Batch 2026-12-18: #823, #821
+
+- **#823:** The reported concurrent `exports.tmp` ENOENT is fixed on current main by `44dfba9a` (unique per-write temporary file and serialized export persists), with concurrent writer regression `7b34470b`. The registry run used an older pinned engine; its issue has source proof and awaits a run with this engine.
+- **#821:** `fa252510` adds an open, read-only `/api/v1/erase-word/last` that reads the state volume's last boot record and returns only `at` and `outcome`. A test configures an unreachable Kubernetes apiserver and verifies anonymous status, no word text, and protected full GET/PUT/DELETE. Build and runtime verification remain held by the build VM lockdown.
+
 ## Batch 2026-12-18: #241
 
 - **#241:** `boot-local --derived NAME` and `rd.stormblock.derived=NAME[,NAME...]` identify only disposable clones. After install or flow-over selects the actual node volumes, before any ublk export, the engine verifies each golden against its sealed digest, checks the clone, resets a mismatch to the golden, persists and verifies the result. A damaged or unsealed golden is refused. Each reseed is logged and counted in `/api/v1/health` across the initramfs handoff. The source regression corrupts a clone, checks one reseed and no repeat, and refuses a bad golden. Stormcos#1766 marks cni-bin in its loader command line. Build and image verification are held by the current build VM lockdown.

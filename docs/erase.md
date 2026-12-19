@@ -246,6 +246,12 @@ why, or `ERASE: done`. It is also recorded in `stormblock-state`, where
 - `word`: the word waiting from the API, `pending` until a boot takes it
   (`ran`).
 
+After recovery the apiserver may stay down. `GET /api/v1/erase-word/last`
+is open and reads the durable state-volume record directly, answering only
+`{"at":1234,"outcome":"done"}` (or 404 when no result exists). It exposes
+neither the word nor its id, source or reason. The full GET, PUT and DELETE
+still require credentials; PUT and DELETE retain their destructive review.
+
 **When:** on a boot from the node's own disk, right after a release ticket,
 before anything is resolved, exported or mounted.
 
