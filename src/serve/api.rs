@@ -532,6 +532,11 @@ fn is_destructive_274(method: &Method, path: &str) -> bool {
 
 /// Classify a request (#274). See [`Class`].
 pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Class {
+    // A recovery can leave the apiserver down. Expose only this verdict,
+    // never the word or a write verb, without a bearer review (#821).
+    if *method == Method::GET && path == "/api/v1/erase-word/last" {
+        return Class::Public;
+    }
     if is_public(path) || is_boot_claim(method, path) || is_golden_content(method, path) {
         return Class::Public;
     }
@@ -1997,6 +2002,9 @@ mod tests {
         // The question a booting node asks of every address DHCP gave it,
         // before it has any credential (#107).
         assert!(is_public("/api/v1/health"));
+        assert_eq!(classify(&Method::GET, "/api/v1/erase-word/last", None), Class::Public);
+        assert_ne!(classify(&Method::PUT, "/api/v1/erase-word/last", None), Class::Public);
+        assert_ne!(classify(&Method::DELETE, "/api/v1/erase-word", None), Class::Public);
         // The install's page and record (#616): open, and nothing beside them.
         assert!(is_public("/api/v1/install/progress"));
         assert!(is_public("/install"));

@@ -1386,6 +1386,28 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
     assert_eq!(get().await["record"]["c2nr0q2-1711-3"]["state"], "done");
 }
 
+/// #821: a recovery may leave Kubernetes unavailable, so the last outcome
+/// is open without exposing the word, while the write still needs admin.
+#[tokio::test]
+async fn erase_word_last_is_readable_with_the_apiserver_down() {
+    use reqwest::Method as M;
+    let n = node(false, Some("http://127.0.0.1:1".into())).await;
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(stormblock::state::StateStore::in_dir(dir.path()));
+    let _ = n.state.state_store.set(store.clone());
+    assert_eq!(call(&n, M::GET, "/erase-word/last", None, None).await, 404);
+    store.put("erase-word-last.json", serde_json::to_vec(&json!({
+        "at": 1234, "outcome": "done", "id": "private-word-id",
+        "source": "node", "why": "private reason", "read": ["node"]
+    })).unwrap()).await.unwrap();
+    let resp = reqwest::Client::new().get(format!("{}/erase-word/last", n.base)).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.json::<Value>().await.unwrap(), json!({"at": 1234, "outcome": "done"}));
+    assert_eq!(call(&n, M::GET, "/erase-word", None, None).await, 401);
+    assert_eq!(call(&n, M::PUT, "/erase-word", None, Some(json!({"volume": "stormcert-data", "id": "x"}))).await, 401);
+    assert_eq!(call(&n, M::DELETE, "/erase-word", None, None).await, 401);
+}
+
 /// #709 (finding d893aaefa0ff): a Volume patched on the engine's kube
 /// surface is the admin's, as the REST `…/seal` and PATCH are. The node token
 /// can neither open a golden again (`sealed: false`), nor seal a live volume,

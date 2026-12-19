@@ -20,6 +20,8 @@
 //!   (`erase-words.json`: running, done, absent, refused and why), and what
 //!   the last boot did, a word or none (`erase-word-last.json`: the outcome,
 //!   the source, why, every place it looked).
+//! - `GET /last`: open recovery verdict (`at`, `outcome`) from the durable
+//!   state volume, with no word text or bearer review (#821).
 //! - `DELETE` (destructive): the waiting word cancelled.
 
 use std::sync::{Arc, OnceLock};
@@ -37,7 +39,10 @@ use crate::mgmt::auth::Caller;
 use crate::mgmt::AppState;
 
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new().route("/", get(status).put(ask).delete(cancel)).with_state(state)
+    Router::new()
+        .route("/", get(status).put(ask).delete(cancel))
+        .route("/last", get(last_outcome))
+        .with_state(state)
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +128,25 @@ async fn status(State(state): State<Arc<AppState>>) -> Response {
         "appliance": appliance(&state).await,
     }))
     .into_response()
+}
+
+/// Open, deliberately smaller than `GET /api/v1/erase-word`: only the last
+/// boot's verdict and time. Read the state volume itself because a recovered
+/// node may have no usable apiserver or local staging copy (#821).
+async fn last_outcome(State(state): State<Arc<AppState>>) -> Response {
+    let Some(store) = state.state_store.get() else {
+        return answer(StatusCode::NOT_FOUND, "no_outcome", "this engine has no state volume".into());
+    };
+    let Some(bytes) = store.get(ew::LAST).await else {
+        return answer(StatusCode::NOT_FOUND, "no_outcome", "no erase-word boot outcome is recorded".into());
+    };
+    match serde_json::from_slice::<Last>(&bytes) {
+        Ok(last) => Json(json!({"at": last.at, "outcome": last.outcome})).into_response(),
+        Err(e) => {
+            tracing::error!("reading durable erase-word outcome: {e}");
+            answer(StatusCode::INTERNAL_SERVER_ERROR, "outcome", "the saved erase-word outcome is unreadable".into())
+        }
+    }
 }
 
 async fn ask(
