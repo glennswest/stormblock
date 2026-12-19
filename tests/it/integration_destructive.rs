@@ -1337,20 +1337,25 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
     assert_eq!(get().await["appliance"], true);
     let mut allowed = word.clone();
     allowed["appliance"] = json!("allowed");
-    let (code, body) = put(ADMIN, allowed).await;
+    let (code, body) = put(ADMIN, allowed.clone()).await;
     assert_eq!(code, 202, "{body}");
     assert_eq!(body["word"]["appliance"], "allowed");
     n.state.synonyms.write().await.remove_host("server7").unwrap();
 
+    // A retry with the same id cannot silently change the durable word.
+    let (code, conflict) = put(ADMIN, word.clone()).await;
+    assert_eq!((code, conflict["code"].as_str()), (409, Some("id_conflict")), "{conflict}");
+    assert_eq!(get().await["word"]["appliance"], "allowed");
+
     // Kept: in the data directory and captured to the state volume.
-    let (code, body) = put(ADMIN, word.clone()).await;
+    let (code, body) = put(ADMIN, allowed.clone()).await;
     assert_eq!(code, 202, "{body}");
     assert_eq!(body["word"]["state"], "pending");
     assert_eq!(body["word"]["id"], "c2nr0q2-1711-3");
     assert!(n.state.state_store.get().unwrap().get("unrelated-state.bin").await.is_none(),
         "the erase-word PUT must not capture unrelated state files");
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    let (code, retried) = put(ADMIN, word.clone()).await;
+    let (code, retried) = put(ADMIN, allowed.clone()).await;
     assert_eq!(code, 202, "{retried}");
     assert_eq!(retried["word"], body["word"], "a retry reports the durable original word");
     let kept: Value = serde_json::from_slice(&std::fs::read(state_dir.path().join("erase-word.json")).unwrap()).unwrap();
@@ -1363,7 +1368,7 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
     // A local staging file may disappear after the state-volume write.
     // Retries and cancellation must still use the durable word.
     std::fs::remove_file(&local_word).unwrap();
-    let (code, retried) = put(ADMIN, word.clone()).await;
+    let (code, retried) = put(ADMIN, allowed.clone()).await;
     assert_eq!(code, 202, "{retried}");
     assert_eq!(retried["word"], body["word"], "retry must return the durable original");
 

@@ -81,15 +81,24 @@ async fn durable_pending(state: &AppState) -> Result<Option<Pending>, String> {
     ).transpose()
 }
 
-async fn persist_or_repeat(state: &AppState, p: Pending) -> Result<(Pending, Option<String>), String> {
+enum PersistWordError {
+    Io(String),
+    Conflict(String),
+}
+
+async fn persist_or_repeat(state: &AppState, p: Pending) -> Result<(Pending, Option<String>), PersistWordError> {
     let _gate = write_gate().lock().await;
-    let existing = durable_pending(state).await?;
-    if let Some(saved) = existing.as_ref().filter(|saved|
-        saved.pending() && saved.id == p.id && saved.volume == p.volume && saved.appliance == p.appliance) {
-        return Ok((saved.clone(), None));
+    let existing = durable_pending(state).await.map_err(PersistWordError::Io)?;
+    if let Some(saved) = existing.as_ref().filter(|saved| saved.pending() && saved.id == p.id) {
+        if saved.volume == p.volume && saved.appliance == p.appliance {
+            return Ok((saved.clone(), None));
+        }
+        return Err(PersistWordError::Conflict(format!(
+            "erase word id {} is already pending with different fields; use a new id to replace it", p.id
+        )));
     }
     let replaced = existing.filter(|saved| saved.pending() && saved.id != p.id).map(|saved| saved.id);
-    write_pending_unlocked(state, &p).await?;
+    write_pending_unlocked(state, &p).await.map_err(PersistWordError::Io)?;
     Ok((p, replaced))
 }
 
@@ -192,9 +201,10 @@ async fn ask(
     let saving = state.clone();
     let saved = tokio::spawn(async move { persist_or_repeat(&saving, p).await }).await;
     tracing::info!(id = %id, elapsed_ms = started.elapsed().as_millis(), "erase word durable write finished (#820)");
-    let (p, replaced) = match saved.unwrap_or_else(|e| Err(format!("erase word save task: {e}"))) {
+    let (p, replaced) = match saved.unwrap_or_else(|e| Err(PersistWordError::Io(format!("erase word save task: {e}")))) {
         Ok(result) => result,
-        Err(e) => return answer(StatusCode::INTERNAL_SERVER_ERROR, "word", e),
+        Err(PersistWordError::Conflict(e)) => return answer(StatusCode::CONFLICT, "id_conflict", e),
+        Err(PersistWordError::Io(e)) => return answer(StatusCode::INTERNAL_SERVER_ERROR, "word", e),
     };
     tracing::warn!("erase word {id} ({}) asked by {}: runs at the next boot (#791)", p.volume, p.asked_by);
     accepted(p, replaced)
