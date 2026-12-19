@@ -1982,8 +1982,11 @@ pub async fn run() -> anyhow::Result<()> {
             drives.retain(|d| {
                 !claimed.iter().any(|c| std::ptr::addr_eq(Arc::as_ptr(c), Arc::as_ptr(d)))
             });
+            let opened = state.drives.read().await;
             for drive in &claimed {
-                startup_api.mark_scanned(&drive.id().path);
+                if let Some(info) = opened.iter().find(|info| Arc::ptr_eq(&info.device, drive)) {
+                    startup_api.mark_scanned(&info.path);
+                }
             }
         }
 
@@ -2007,12 +2010,18 @@ pub async fn run() -> anyhow::Result<()> {
             // volume from the first and dropped its legs on the rest — half of
             // a two-drive volume came back after a restart.
             let mut found = Vec::new();
-            let scanned: Vec<_> = futures_util::stream::iter(drives.iter().cloned())
-                .map(|dev| {
+            let scan_paths: Vec<String> = {
+                let opened = state.drives.read().await;
+                drives.iter().map(|dev| opened.iter()
+                    .find(|info| Arc::ptr_eq(&info.device, dev))
+                    .map_or_else(|| dev.id().path.clone(), |info| info.path.clone())).collect()
+            };
+            let scanned: Vec<_> = futures_util::stream::iter(drives.iter().cloned().zip(scan_paths))
+                .map(|(dev, path)| {
                     let startup = startup_api.clone();
                     async move {
                         let on = crate::drive::discover::slabs_in_partitions(&dev).await;
-                        startup.mark_scanned(&dev.id().path);
+                        startup.mark_scanned(&path);
                         on
                     }
                 })

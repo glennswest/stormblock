@@ -9,13 +9,15 @@ changed; full slabs stream directly into the free map without retaining an
 unbounded list. Concurrent table-view reads cover different slabs. Per-slab timing
 is logged. The normal management listener binds before discovery and answers
 startup health with the paths being scanned, while non-health routes return
-503 until adoption and serving have completed. The startup-router regression
+503 until adoption and serving have completed. The list uses each configured
+path even when the opened device reports a different canonical path. The startup-router regression
 checks the health list, route gate and full-router switch; the open-view
 regression checks an epoch change before restore. Source is on main at
-`96c4e61a` with fallback wiring fixed at `552d26b7`. `check.sh` job
-`5190fe33cf` and follow-up `3d8720172a` both stopped before compilation:
+`96c4e61a` with fallback wiring fixed at `552d26b7` and a bounded
+full-slab scan at `673f0b9d`. `check.sh` jobs `5190fe33cf`, `3d8720172a`
+and `0233b9bee5` all stopped before compilation:
 build VM template 3899 lacks complete buildbox2 provenance (stormcentral#2230).
-The latest detached retry is `20261219-073424-552d26b7`. The short test
+The latest detached retry is `20261219-073807-673f0b9d`. The short test
 request was refused before a run existed because no test machine has a known
 passed release (stormcentral#2299). The under-one-minute 160-drive target
 still requires a measured run; neither build nor runtime proof exists yet.
