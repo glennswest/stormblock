@@ -17,6 +17,10 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Live mirror's extent copy now reads through the uncached volume path and
+  refuses a short source read or destination write. Foreground writes mark a
+  mirror failed on a short target write. A regression distinguishes stale
+  ordinary reads from current bytes and exercises both partial I/O cases.
 - A writable clone can share physical legs with a sealed parent. Mirror and
   parity rebuilds use uncached source bytes regardless of the clone's seal
   state. Dirty parity repair and resync verification give a shared parity

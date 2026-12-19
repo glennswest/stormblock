@@ -148,8 +148,10 @@ impl LiveMirror {
         if !self.is_live() || buf.is_empty() {
             return;
         }
-        if let Err(e) = self.dev.write(offset, buf).await {
-            self.fail(format!("write of {} bytes at {offset}: {e}", buf.len()));
+        match self.dev.write(offset, buf).await {
+            Ok(n) if n == buf.len() => {},
+            Ok(n) => self.fail(format!("write of {} bytes at {offset}: short write {n}", buf.len())),
+            Err(e) => self.fail(format!("write of {} bytes at {offset}: {e}", buf.len())),
         }
     }
 
@@ -211,17 +213,31 @@ impl LiveMirror {
                 if !self.is_live() {
                     return;
                 }
-                if let Err(e) = vol.read(at, &mut buf[..n]).await {
-                    self.fail(format!("reading extent {x} here to copy it: {e}"));
-                    return;
+                match vol.read_uncached(at, &mut buf[..n]).await {
+                    Ok(got) if got == n => {},
+                    Ok(got) => {
+                        self.fail(format!("reading extent {x} here to copy it: short read {got} of {n} bytes"));
+                        return;
+                    }
+                    Err(e) => {
+                        self.fail(format!("reading extent {x} here to copy it: {e}"));
+                        return;
+                    }
                 }
                 if buf[..n].iter().all(|&b| b == 0) {
                     skipped += 1;
-                } else if let Err(e) = self.dev.write(at, &buf[..n]).await {
-                    self.fail(format!("copying extent {x}: {e}"));
-                    return;
                 } else {
-                    copied += 1;
+                    match self.dev.write(at, &buf[..n]).await {
+                        Ok(wrote) if wrote == n => copied += 1,
+                        Ok(wrote) => {
+                            self.fail(format!("copying extent {x}: short write {wrote} of {n} bytes"));
+                            return;
+                        }
+                        Err(e) => {
+                            self.fail(format!("copying extent {x}: {e}"));
+                            return;
+                        }
+                    }
                 }
             }
             self.bytes_remaining.fetch_sub(ext, Ordering::SeqCst);
@@ -319,6 +335,90 @@ mod tests {
 
     async fn file(dir: &std::path::Path, name: &str, len: u64) -> FileDevice {
         FileDevice::open_with_capacity(dir.join(name).to_str().unwrap(), len).await.unwrap()
+    }
+
+    struct IntegritySource {
+        inner: FileDevice,
+        short: bool,
+    }
+
+    struct ShortTarget(FileDevice);
+
+    #[async_trait]
+    impl BlockDevice for ShortTarget {
+        fn id(&self) -> &DeviceId { self.0.id() }
+        fn capacity_bytes(&self) -> u64 { self.0.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.0.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.0.optimal_io_size() }
+        fn device_type(&self) -> DriveType { self.0.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> { self.0.read(offset, buf).await }
+        async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+            self.0.write(offset, &buf[..buf.len() / 2]).await
+        }
+        async fn flush(&self) -> DriveResult<()> { self.0.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> { self.0.discard(offset, len).await }
+    }
+
+    #[async_trait]
+    impl BlockDevice for IntegritySource {
+        fn id(&self) -> &DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
+        fn device_type(&self) -> DriveType { self.inner.device_type() }
+        async fn read(&self, _offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            buf.fill(0x11);
+            Ok(buf.len())
+        }
+        async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            if self.short {
+                let half = buf.len() / 2;
+                self.inner.read(offset, &mut buf[..half]).await
+            } else {
+                self.inner.read(offset, buf).await
+            }
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> { self.inner.write(offset, buf).await }
+        async fn flush(&self) -> DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> { self.inner.discard(offset, len).await }
+    }
+
+    #[tokio::test]
+    async fn mirror_copy_uses_current_bytes_and_refuses_a_short_source_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext = 4096;
+        let source = file(dir.path(), "current", ext).await;
+        source.write(0, &[0x22; 4096]).await.unwrap();
+        let target = Arc::new(file(dir.path(), "target", ext).await);
+        let mirror = LiveMirror::new("target".into(), target.clone(), ext);
+        mirror.clone().copy(Arc::new(IntegritySource { inner: source, short: false }), vec![0], ext).await;
+        assert_eq!(mirror.status().state, "synced");
+        let mut copied = [0u8; 4096];
+        target.read(0, &mut copied).await.unwrap();
+        assert_eq!(copied, [0x22; 4096], "copy must bypass the source cache");
+
+        let source = file(dir.path(), "short", ext).await;
+        source.write(0, &[0x33; 4096]).await.unwrap();
+        let target = Arc::new(file(dir.path(), "short-target", ext).await);
+        let mirror = LiveMirror::new("short-target".into(), target.clone(), ext);
+        mirror.clone().copy(Arc::new(IntegritySource { inner: source, short: true }), vec![0], ext).await;
+        assert_eq!(mirror.status().state, "failed");
+        assert!(mirror.status().message.unwrap().contains("short read"));
+        target.read(0, &mut copied).await.unwrap();
+        assert_eq!(copied, [0; 4096], "a partial source extent must not be published");
+
+        let source = file(dir.path(), "write-source", ext).await;
+        source.write(0, &[0x44; 4096]).await.unwrap();
+        let target = Arc::new(ShortTarget(file(dir.path(), "write-target", ext).await));
+        let mirror = LiveMirror::new("write-target".into(), target.clone(), ext);
+        mirror.clone().copy(Arc::new(source), vec![0], ext).await;
+        assert_eq!(mirror.status().state, "failed");
+        assert!(mirror.status().message.unwrap().contains("short write"));
+
+        let target = Arc::new(ShortTarget(file(dir.path(), "foreground-target", ext).await));
+        let mirror = LiveMirror::new("foreground-target".into(), target, ext);
+        mirror.write(0, &[0x55; 4096]).await;
+        assert_eq!(mirror.status().state, "failed");
     }
 
     /// #715, finding 6aebc6f1b8c8: a stop that arrives while the copy is

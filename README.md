@@ -1577,6 +1577,10 @@ volume read-only to this node's host NQN for the read.
 - Without the word such a volume is listed in `errors` and not copied. A
   volume that must follow its writes moves by the live mirror (#295).
 
+The live mirror copies current source extents without the read cache. A short
+source read or target write fails the mirror instead of marking it synced with
+an incomplete copy.
+
 **Images** (`what: [images]`, #660). The registry's references are the
 node's registry's to bring, so the engine only asks it to and follows:
 - `from.registry` is the peer registry's URL (reached anonymously), or the
