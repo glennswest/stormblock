@@ -1,5 +1,21 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #828, #829, #793 — seal persistence and acceptance
+
+- **#828:** Unseal now holds both per-volume write gates while writing its
+  record directly, even when ordinary persists are deferred. A failed write
+  leaves the runtime sealed. Plain and parity integrity reads propagate the
+  uncached request to the device below the slab. Source regressions cover a
+  failed unseal write and a stale cache in that lower device. The initramfs
+  and buildbox2 suspect volumes remain preserved; an independent byte read
+  is required to identify which historical mismatch came from media.
+- **#829:** Prepared clone and reset slot updates are on main at `aff45224`;
+  the global write guards do no slot-table I/O in those paths.
+- **#793:** The published volume GET table and clone lock-boundary changes
+  are in source. Field latency acceptance still needs a current image on a
+  test machine: list p99 under 10 ms, no stormpump `STALLED`, and lockwatch
+  naming any hold over 50 ms.
+
 ## Batch 2026-12-19: #829, #793 — clone and reset lock boundary
 
 - **#829:** Single and group snapshot creation prepare per-slab entries before

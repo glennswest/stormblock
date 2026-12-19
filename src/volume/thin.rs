@@ -1229,7 +1229,7 @@ impl ThinVolumeHandle {
     /// Read part of one member of a parity stripe (#240): the stripe fenced,
     /// the member's own slot first; when that cannot be read, the stripe
     /// lock, the fence again and a reconstruction.
-    async fn read_parity_member(&self, vext: u64, off: u64, buf: &mut [u8], width: usize) -> DriveResult<()> {
+    async fn read_parity_member(&self, vext: u64, off: u64, buf: &mut [u8], width: usize, use_cache: bool) -> DriveResult<()> {
         let stripe = vext / width as u64;
         {
             let _held = self.fenced_stripe(stripe, width).await;
@@ -1239,7 +1239,7 @@ impl ThinVolumeHandle {
                 return Ok(());
             };
             for leg in self.usable_legs(&loc, vext) {
-                match self.read_leg(leg, off, buf).await {
+                match self.read_leg_with_cache(leg, off, buf, use_cache).await {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         tracing::warn!(vext, slab = %leg.slab_id, slot = leg.slot_idx, error = %e, "leg read failed");
@@ -1252,7 +1252,7 @@ impl ThinVolumeHandle {
         // is let go first.
         let _s = self.shard(stripe).lock().await;
         let _held = self.fenced_stripe(stripe, width).await;
-        let members = self.assemble_stripe(stripe, width).await?;
+        let members = self.assemble_stripe_with_cache(stripe, width, use_cache).await?;
         let i = (vext % width as u64) as usize;
         buf.copy_from_slice(&members[i][off as usize..off as usize + buf.len()]);
         Ok(())
@@ -1705,8 +1705,14 @@ impl ThinVolumeHandle {
     }
 
     async fn read_leg(&self, leg: Leg, off: u64, buf: &mut [u8]) -> DriveResult<()> {
+        self.read_leg_with_cache(leg, off, buf, true).await
+    }
+
+    /// Integrity reads must bypass caches in every device layer, including
+    /// the device under this volume's slab.
+    async fn read_leg_with_cache(&self, leg: Leg, off: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<()> {
         let (dev, phys) = self.leg_io(leg, off).await?;
-        let n = dev.read(phys, buf).await?;
+        let n = if use_cache { dev.read(phys, buf).await? } else { dev.read_uncached(phys, buf).await? };
         if n != buf.len() {
             return Err(DriveError::Other(anyhow::anyhow!(
                 "short read: {n} of {} bytes from slab {} slot {}",
@@ -1891,7 +1897,7 @@ impl ThinVolumeHandle {
         // integrity reads take the underlying leg (#828).
         let cache = use_cache && (self.is_sealed() || loc.ref_count > 1);
         for leg in self.usable_legs(loc, vext) {
-            let r = if cache { self.read_leg_cached(leg, off, buf).await } else { self.read_leg(leg, off, buf).await };
+            let r = if cache { self.read_leg_cached(leg, off, buf).await } else { self.read_leg_with_cache(leg, off, buf, use_cache).await };
             match r {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -1949,9 +1955,13 @@ impl ThinVolumeHandle {
 
     /// Read a whole slot's worth of an extent, or `None` if no leg answers.
     async fn read_full(&self, vext: u64, loc: &ExtentLocation) -> Option<Vec<u8>> {
+        self.read_full_with_cache(vext, loc, true).await
+    }
+
+    async fn read_full_with_cache(&self, vext: u64, loc: &ExtentLocation, use_cache: bool) -> Option<Vec<u8>> {
         let mut data = vec![0u8; self.slot_size as usize];
         for leg in self.usable_legs(loc, vext) {
-            match self.read_leg(leg, 0, &mut data).await {
+            match self.read_leg_with_cache(leg, 0, &mut data, use_cache).await {
                 Ok(()) => return Some(data),
                 Err(e) => self.mark_failed(leg.slab_id, &e),
             }
@@ -2377,6 +2387,10 @@ impl ThinVolumeHandle {
     /// Every member of a stripe as a full slot, reconstructing what cannot
     /// be read. Unallocated members are zeros.
     async fn assemble_stripe(&self, stripe: u64, width: usize) -> DriveResult<Vec<Vec<u8>>> {
+        self.assemble_stripe_with_cache(stripe, width, true).await
+    }
+
+    async fn assemble_stripe_with_cache(&self, stripe: u64, width: usize, use_cache: bool) -> DriveResult<Vec<Vec<u8>>> {
         let (locs, group) = {
             let gem = self.gem.read().await;
             let locs: Vec<Option<ExtentLocation>> = (stripe * width as u64..(stripe + 1) * width as u64)
@@ -2388,7 +2402,7 @@ impl ThinVolumeHandle {
         for (i, loc) in locs.iter().enumerate() {
             match loc {
                 None => members.push(Some(vec![0u8; self.slot_size as usize])),
-                Some(l) => members.push(self.read_full(stripe * width as u64 + i as u64, l).await),
+                Some(l) => members.push(self.read_full_with_cache(stripe * width as u64 + i as u64, l, use_cache).await),
             }
         }
         if members.iter().all(|m| m.is_some()) {
@@ -2403,7 +2417,7 @@ impl ThinVolumeHandle {
                     continue;
                 }
                 let mut buf = vec![0u8; self.slot_size as usize];
-                match self.read_leg(*leg, 0, &mut buf).await {
+                match self.read_leg_with_cache(*leg, 0, &mut buf, use_cache).await {
                     Ok(()) => legs.push(Some(buf)),
                     Err(e) => {
                         self.mark_failed(leg.slab_id, &e);
@@ -3695,7 +3709,7 @@ impl ThinVolumeHandle {
 
             // A parity member: the whole stripe fenced (#240).
             if let Redundancy::Parity { data, .. } = self.redundancy().scheme {
-                self.read_parity_member(vext_idx, off_in_slot, &mut buf[buf_start..buf_end], data as usize).await?;
+                self.read_parity_member(vext_idx, off_in_slot, &mut buf[buf_start..buf_end], data as usize, use_cache).await?;
                 bytes_read += to_read as u64;
                 pos += to_read as u64;
                 continue;

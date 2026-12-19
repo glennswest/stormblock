@@ -945,11 +945,21 @@ impl VolumeManager {
     /// statements and undoing one is not consent to undo the other.
     pub async fn unseal_volume(&mut self, id: VolumeId) -> Result<(), VolumeError> {
         let handle = self.volumes.get(&id).ok_or(VolumeError::VolumeNotFound(id))?.clone();
+        // Keep writes out until the unsealed record is durable. Otherwise a
+        // failed persist leaves changed bytes behind a sealed disk record.
+        let _writes = handle.hold_seal_writes().await;
         handle.set_sealed(false);
+        // The ordinary checked persist may be deferred by a caller. Opening
+        // the write gate requires the record itself to have reached storage.
+        if let Err(e) = self.write_records_now().await {
+            handle.set_sealed(true);
+            return Err(VolumeError::Drive(DriveError::Io(std::io::Error::other(
+                format!("volume {}: unseal record was not written ({e}); volume remains sealed", id.0),
+            ))));
+        }
         // What it held may change now: its digest says nothing any more.
         self.digests.remove(&id);
         self.to_digest.remove(&id);
-        self.persist().await;
         Ok(())
     }
 
@@ -6137,6 +6147,94 @@ mod redundancy_tests {
         assert_eq!(crate::volume::digest::compute_at_boot(&mgr, id).await.unwrap().sha256,
             expected_seal);
         crate::volume::read_cache::global().configure(0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Model a backing device with a stale read cache below the slab.
+    struct CachedLeg {
+        inner: Arc<dyn BlockDevice>,
+        stale_at: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockDevice for CachedLeg {
+        fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
+        fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            if offset == self.stale_at.load(std::sync::atomic::Ordering::SeqCst) && buf.len() == 4096 {
+                buf.fill(1);
+                Ok(buf.len())
+            } else {
+                self.inner.read(offset, buf).await
+            }
+        }
+        async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            self.inner.read_uncached(offset, buf).await
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> { self.inner.write(offset, buf).await }
+        async fn flush(&self) -> crate::drive::DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> crate::drive::DriveResult<()> { self.inner.discard(offset, len).await }
+        async fn write_zeroes(&self, offset: u64, len: u64) -> crate::drive::DriveResult<()> { self.inner.write_zeroes(offset, len).await }
+    }
+
+    #[tokio::test]
+    async fn integrity_read_bypasses_the_underlying_devices_cache() {
+        let d = dir();
+        let slot = 4096;
+        let mut mgr = VolumeManager::with_data_dir(slot, d.join("meta")).unwrap();
+        let path = d.join("cached-leg.bin");
+        let inner: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_with_capacity(path.to_str().unwrap(), 8 * 1024 * 1024).await.unwrap());
+        let cached = Arc::new(CachedLeg { inner: inner.clone(), stale_at: std::sync::atomic::AtomicU64::new(u64::MAX) });
+        let slab = Slab::format(cached.clone(), slot, StorageTier::Hot).await.unwrap();
+        mgr.add_slab(slab).await;
+        let id = mgr.create_volume_any("golden", slot).await.unwrap();
+        let handle = mgr.get_volume_handle(&id).unwrap();
+        handle.write(0, &[1; 4096]).await.unwrap();
+        mgr.seal_volume(id, None).await.unwrap();
+
+        let leg = mgr.gem().read().await.lookup(id, 0).unwrap().primary();
+        let at = mgr.registry().read().await.get(&leg.slab_id).unwrap()
+            .slot_device_and_offset(leg.slot_idx, 0).unwrap().1;
+        inner.write(at, &[2; 4096]).await.unwrap();
+        inner.flush().await.unwrap();
+        cached.stale_at.store(at, std::sync::atomic::Ordering::SeqCst);
+        let mut bytes = [0u8; 4096];
+        handle.read_uncached(0, &mut bytes).await.unwrap();
+        assert_eq!(bytes, [2; 4096]);
+        assert_eq!(crate::mgmt::goldens::digest_first(handle, slot).await.unwrap(),
+            hex::encode(sha2::Sha256::digest([2; 4096])));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn failed_unseal_persist_keeps_the_volume_write_protected() {
+        let d = dir();
+        let slot = 4096;
+        let metadata = d.join("meta");
+        let mut mgr = VolumeManager::with_data_dir(slot, metadata.clone()).unwrap();
+        let (slab, _) = file_slab(&d, "unseal", slot).await;
+        mgr.add_slab(slab).await;
+        let id = mgr.create_volume_any("golden", slot).await.unwrap();
+        let handle = mgr.get_volume_handle(&id).unwrap();
+        handle.write(0, &[1; 4096]).await.unwrap();
+        mgr.seal_volume(id, None).await.unwrap();
+
+        // A failed metadata write must not open an in-memory write window:
+        // on restart the last good record can still say this is sealed.
+        let saved = d.join("meta-saved");
+        std::fs::rename(&metadata, &saved).unwrap();
+        std::fs::write(&metadata, b"blocked").unwrap();
+        assert!(mgr.unseal_volume(id).await.is_err());
+        assert!(handle.is_sealed());
+        assert!(handle.write(0, &[2; 4096]).await.is_err());
+
+        std::fs::remove_file(&metadata).unwrap();
+        std::fs::rename(&saved, &metadata).unwrap();
+        mgr.unseal_volume(id).await.unwrap();
+        handle.write(0, &[2; 4096]).await.unwrap();
         let _ = std::fs::remove_dir_all(d);
     }
 
