@@ -103,7 +103,8 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
 - **Thin volumes** allocate on write and give space back on discard (iSCSI
   UNMAP / WRITE SAME, NVMe DSM). **Copy-on-write clones** share extents by
   refcount; a **sealed** volume takes no writes and is what clones come from.
-  Sealing waits for writes, mirrored copies and discards already in flight,
+  Sealed volumes also refuse size changes and clone resets. Sealing waits for
+  writes, mirrored copies and discards already in flight,
   then flushes their data before it records the seal. A digest read fails on
   a short device read rather than hashing bytes the device did not return;
   fresh digest checks and sealed content downloads bypass the sealed slot read

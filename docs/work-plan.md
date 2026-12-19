@@ -1,5 +1,17 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #793, #828 — sealed mutation audit
+
+- **#793:** The published volume table and lock-held GET regressions remain in
+  source. The pvetest2/forge1 workload must still show list p99 under 10 ms,
+  no stormpump `STALLED`, and lockwatch naming any hold over 50 ms.
+- **#828:** The sealed-volume audit found that growth changed the capacity
+  covered by a seal and reset changed a sealed clone's map. Both now take the
+  per-volume seal gate and refuse a sealed target; `/v1` expansion reports a
+  rejected backing resize. The earlier seal/write and uncached-digest changes
+  remain in source. Preserve both suspect volumes until an independent device
+  read compares their physical bytes with the seal and engine digest.
+
 ## Batch 2026-12-19: #793, #828 — fresh digest reads
 
 - **#793:** The published in-memory table, lock-held GET regressions and

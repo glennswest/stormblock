@@ -3653,6 +3653,9 @@ async fn resize_volume(
              filesystem on it cannot follow, and the extents past the new end would be \
              freed immediately. Moving a volume to a smaller one is a copy, not a resize."
         )),
+        Err(crate::volume::VolumeError::Sealed(_)) => ApiError::conflict(format!(
+            "volume {uuid} is sealed; unseal it before resizing"
+        )),
         Ok(()) => {
             let handle = match vm.get_volume_handle(&vol_id) {
                 Some(h) => h,

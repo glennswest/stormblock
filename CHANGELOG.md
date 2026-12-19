@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828, sealed volumes refuse growth and clone reset as well as writes, discard and shrink; resize and reset serialize with sealing. `/v1` expansion now returns the backing resize failure instead of publishing a size that never took effect. #793 remains open for field latency proof.
 - **fix:** #828, fresh plain and seal-scheme digests and sealed content downloads bypass the slot read cache and fail on short reads, so verification and streamed bytes reflect the current physical legs. A regression changes a leg under a cached sealed slot and checks both digest schemes against its new bytes. #793 still awaits field latency proof.
 - **fix:** #828, sealing drains writes, mirrored copies and discards already in flight and flushes their data before the sealed record is persisted; writes queued behind the seal recheck it after the per-volume gate. A short device read now fails a digest request instead of hashing the zero-filled unread tail. #793's published read-table source remains open for field latency proof.
 - **fix:** #307, reopen configured drives and slabs with bounded parallel I/O, stream occupied entries into each free map, reuse small open scans during adoption, and run restore view scans concurrently. The management listener answers startup health with the drives still being scanned before the full API is activated; per-slab open times are logged.

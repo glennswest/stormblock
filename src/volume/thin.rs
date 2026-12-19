@@ -1279,11 +1279,15 @@ impl ThinVolumeHandle {
             return Err(VolumeError::InvalidSize("size must be > 0".to_string()));
         }
 
+        // Seal holds this gate while publishing the sealed record. A resize
+        // queued behind it must check the seal after the gate, just as a
+        // queued write does: growth changes the bytes covered by the digest.
+        let _gate = self.snap_gate.write().await;
         let current = self.virtual_size.load(Ordering::Relaxed);
         if new_size == current {
             return Ok(());
         }
-        if new_size < current && self.is_sealed() {
+        if self.is_sealed() {
             return Err(VolumeError::Sealed(self.id));
         }
 

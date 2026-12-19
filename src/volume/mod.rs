@@ -2928,13 +2928,18 @@ impl VolumeManager {
         clone_id: VolumeId,
         source_id: VolumeId,
     ) -> Result<snapshot::ResetStats, VolumeError> {
-        if !self.volumes.contains_key(&clone_id) {
-            return Err(VolumeError::VolumeNotFound(clone_id));
-        }
+        let clone = self.volumes.get(&clone_id)
+            .ok_or(VolumeError::VolumeNotFound(clone_id))?.clone();
         if !self.volumes.contains_key(&source_id) {
             return Err(VolumeError::VolumeNotFound(source_id));
         }
 
+        // Reset changes the clone's logical bytes. Drain writes and live
+        // mirror copies before changing its map, and serialize with sealing.
+        let _writes = clone.hold_seal_writes().await;
+        if clone.is_sealed() {
+            return Err(VolumeError::Sealed(clone_id));
+        }
         let stats = {
             let mut gem = self.gem.write().await;
             let mut reg = self.registry.write().await;
@@ -7148,6 +7153,9 @@ mod redundancy_tests {
             assert!(err.to_string().contains("sealed"), "{err}");
             assert!(mgr.get_volume(&golden).unwrap().discard(0, 4096).await.is_err());
             assert!(matches!(mgr.shrink_volume(golden, 4096).await, Err(VolumeError::Sealed(_))));
+            let sealed_size = mgr.get_volume_handle(&golden).unwrap().capacity_bytes();
+            assert!(matches!(mgr.resize_volume(golden, sealed_size + 4096).await, Err(VolumeError::Sealed(_))));
+            assert_eq!(mgr.get_volume_handle(&golden).unwrap().capacity_bytes(), sealed_size);
 
             let child = mgr.create_snapshot(golden, "child").await.unwrap();
             assert_eq!(mgr.parent(&child), Some(golden));
@@ -7157,6 +7165,9 @@ mod redundancy_tests {
             let grandchild = mgr.create_snapshot(child, "grandchild").await.unwrap();
             assert_eq!(mgr.lineage(&grandchild), vec![grandchild, child, golden]);
             assert_eq!(mgr.children(&golden), vec![child]);
+            mgr.seal_volume(child, None).await.unwrap();
+            assert!(matches!(mgr.reset_volume(child, golden).await, Err(VolumeError::Sealed(_))));
+            mgr.unseal_volume(child).await.unwrap();
             mgr.persist().await;
             (golden, child, grandchild, p)
         };
