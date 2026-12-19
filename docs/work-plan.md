@@ -44,6 +44,19 @@ lockwatch's hold reporting threshold to 50 ms. Push the source pass, run one
 measurements. Keep #793 open until the required concurrent workload and field
 proof are recorded.
 
+**Acceptance check, 2026-12-18 CT.** Main is clean at `03e087af`, including
+the #793 source through `cff90a43`. The requested `SC_BUILD_ISSUE=793
+sc-build --wait 'sh check.sh'` created job `03998d1f3d`, which stopped before
+compilation: serving build VM template 3899 has incomplete buildbox2
+provenance. The wrapper detached retry `20261219-055519-03e087af`. This is
+tracked by stormcentral#2230. The one short-test request at `03e087af` was
+refused before a run was created because no test machine has a known passed
+release. No image at this source commit exists to boot. After the build VM
+template and test-machine release state are restored, finish `check.sh`, boot
+the image, run the short suite, and measure the concurrent clone/attach/slab
+sync workload on pvetest2 and forge1. No build, boot, or field performance
+pass is claimed from this attempt.
+
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 
 ## #822 — authenticated and encrypted NVMe/TCP attach (2026-12-18)
