@@ -71,9 +71,11 @@ applied. Then the replaced pages are freed.
 log records whose generation is newer than its checkpoint, stopping at the
 first record that fails its CRC (a torn tail).
 Every metadata write must transfer its full buffer before its flush can
-publish a log record or checkpoint. Recovery skips a short superblock or log
-read, and refuses a short tree-page read; a partial transfer cannot be
-decoded using bytes left untouched in the read buffer.
+publish a log record or checkpoint. Recovery can use the other valid
+superblock after a short read, but refuses startup if neither checks and a
+read failed. It stops at a short log read and refuses a short tree-page read;
+a partial transfer cannot be decoded using bytes left untouched in the read
+buffer.
 
 **The versions-before-map order** of `volume/versioned.rs` (#50) holds: the
 versions file is written before the log append that names the new map.

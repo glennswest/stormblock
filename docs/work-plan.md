@@ -25,7 +25,8 @@
 ## #828 — fresh digest decisions (2026-12-19)
 
 - Metadata v2 now requires complete superblock, log and tree writes before
-  publishing a seal record, and requires complete reads during recovery.
+  publishing a seal record, and requires complete reads during recovery;
+  an unreadable store cannot be mistaken for an unformatted one.
   A short-transfer device regression covers format, log append and open.
 - StormFS allocate, trim, deallocate and versioned commit now hold affected
   volumes' write gates before changing extent maps. They reject sealed and

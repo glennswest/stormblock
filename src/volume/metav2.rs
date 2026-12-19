@@ -590,15 +590,17 @@ impl MetaV2 {
     }
 
     /// Open the store in the region: the newer superblock that checks, then
-    /// the log after it. `None` when neither superblock checks (a region
-    /// never formatted for v2).
+    /// the log after it. `None` when both superblocks are readable but
+    /// neither checks (a region never formatted for v2).
     pub async fn open(dev: Arc<dyn BlockDevice>, base: u64, size: u64) -> io::Result<Option<MetaV2>> {
         let layout = Layout::for_size(size)?;
         let mut best: Option<Superblock> = None;
         let mut other: Option<Superblock> = None;
+        let mut read_error = None;
         let mut b = vec![0u8; PAGE as usize];
         for i in 0..2 {
-            if read_full(dev.as_ref(), base + i * PAGE, &mut b).await.is_err() {
+            if let Err(e) = read_full(dev.as_ref(), base + i * PAGE, &mut b).await {
+                read_error.get_or_insert(e);
                 continue;
             }
             if let Some(sb) = Superblock::from_bytes(&b) {
@@ -616,7 +618,9 @@ impl MetaV2 {
                 }
             }
         }
-        let Some(sb) = best else { return Ok(None) };
+        let Some(sb) = best else {
+            return read_error.map_or(Ok(None), Err);
+        };
         let mut s = MetaV2::at(dev.clone(), base, layout, sb);
         if s.root != EMPTY {
             if let Err(e) = s.mark_reachable().await {
@@ -2171,7 +2175,8 @@ mod tests {
         dev.short_read_at.store(0, Ordering::Relaxed);
         let block_dev: Arc<dyn BlockDevice> = dev.clone();
         assert!(!is_formatted(&block_dev, 0).await);
-        assert!(MetaV2::open(dev.clone(), 0, size).await.unwrap().is_none());
+        let failure = MetaV2::open(dev.clone(), 0, size).await.err().expect("short superblock read fails");
+        assert!(failure.to_string().contains("short metadata read"));
         dev.short_read_at.store(u64::MAX, Ordering::Relaxed);
         dev.short_write_at.store(store.layout.log_off, Ordering::Relaxed);
         assert!(store.append(vec![Op::Put(k(1, 1), vec![1])]).await.unwrap_err().to_string().contains("short write"));
