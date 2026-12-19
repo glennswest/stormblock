@@ -2465,6 +2465,11 @@ The engine publishes the volume API's in-memory table in the background.
 last complete generation without waiting for the volume manager or extent map.
 The listing's `generation` and ETag identify that published table; a caller
 that needs a later view can repeat the request with `?since=<generation>`.
+Volume health, access, secret status, lineage and digest metadata use the
+same table. Placement and health aggregation copy one volume's map under the
+extent map lock, then count legs after releasing it. File, content and pallet
+signature reads resolve a handle from the published catalog before reading
+the volume's bytes.
 
 Formatting a filesystem is the expensive part of provisioning a volume: a
 256 MiB ext4 laid down over the network takes ~20 s, while cloning a sealed

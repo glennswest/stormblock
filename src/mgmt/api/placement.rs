@@ -160,11 +160,18 @@ pub async fn of_volume(state: &Arc<AppState>, vm: &impl crate::volume::catalog::
     let health = handle.health().await;
     let local = local_node(state);
 
-    // Legs per slab, from the map.
+    // Copy the one volume's map under the global lock. Walking every extent
+    // and aggregating drive placement can take much longer than the copy,
+    // especially while many clones share the map (#793).
+    let map = {
+        let gem = vm.gem().read().await;
+        gem.get_volume_map(&id).cloned()
+    };
+
+    // Legs per slab, from the local map.
     let mut by_slab: HashMap<SlabId, Count> = HashMap::new();
     {
-        let gem = vm.gem().read().await;
-        if let Some(map) = gem.get_volume_map(&id) {
+        if let Some(map) = map.as_ref() {
             for loc in map.extents.values() {
                 let shared = loc.ref_count > 1;
                 for leg in loc.legs() {

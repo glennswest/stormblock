@@ -2747,7 +2747,10 @@ impl ThinVolumeHandle {
             tracing::error!("{e}");
         }
         let policy = self.redundancy();
-        let gem = self.gem.read().await;
+        let map = {
+            let gem = self.gem.read().await;
+            gem.get_volume_map(&self.id).cloned()
+        };
         let reg = self.registry.read().await;
         let present = |leg: &Leg| reg.get(&leg.slab_id).is_some() && !self.is_failed(leg.slab_id);
         let mut h = VolumeHealth {
@@ -2760,7 +2763,7 @@ impl ThinVolumeHandle {
             failed_slabs: self.failed_slabs(),
             margin: 0,
         };
-        let Some(map) = gem.get_volume_map(&self.id) else { return h };
+        let Some(map) = map.as_ref() else { return h };
         h.extents = map.extents.len();
         match policy.scheme {
             Redundancy::Parity { data, parity } => {

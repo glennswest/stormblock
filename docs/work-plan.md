@@ -6,10 +6,15 @@ The owner observed `GET /api/v1/volumes` waiting 21 s on the extent map on
 pvetest2. Publish a complete volume API table from a background task, then
 serve list and show from its last complete generation. Include placement,
 usage, names, allocation, health, access, secret status and lineage. Resolve
-file and content handles through the published catalog. Set lockwatch's hold
-reporting threshold to 50 ms. The request path must not take the volume
-manager or extent-map lock. Keep the issue open for the asynchronous validation
-cycle's 10,000-volume/1,000-drive workload and pvetest2/forge1 measurements.
+file, content and pallet-signature handles through the published catalog.
+Digest metadata comes from the read table. Placement and health copy a volume
+map briefly and aggregate it after releasing the global map lock. Make the
+first-publish wakeup race safe and exercise plain and placement lists during
+concurrent publication of a 10,000-volume/1,000-drive synthetic table. Set
+lockwatch's hold reporting threshold to 50 ms. Push the source pass, run one
+`check.sh` build and one runtime test round, then seek pvetest2/forge1 workload
+measurements. Keep #793 open until the required concurrent workload and field
+proof are recorded.
 
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 

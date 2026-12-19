@@ -491,6 +491,8 @@ impl ReadTable {
         let wait = async {
             loop {
                 let notified = self.ready.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Some(table) = self.latest() { return table; }
                 notified.await;
             }
@@ -712,7 +714,7 @@ mod read_table_tests {
     use super::*;
 
     #[test]
-    fn ten_thousand_volumes_on_a_thousand_drives_list_in_milliseconds() {
+    fn ten_thousand_volumes_on_a_thousand_drives_list_during_publication() {
         let rows: Vec<_> = (0..10_000).map(|i| serde_json::json!({
             "id": format!("volume-{i}"), "name": format!("volume-{i}"),
             "namespace": "default", "kind": "volume", "in_use": i % 2 == 0,
@@ -721,18 +723,42 @@ mod read_table_tests {
         let placed = Bytes::from(serde_json::to_vec(&serde_json::json!({
             "items": &rows, "count": 10_000, "generation": 1,
         })).unwrap());
-        let table = PublishedVolumes { rows, health: Default::default(), plain: placed.clone(), placed, generation: 1 };
-        let query = ListVolumesQuery { placement: true, since: None, kind: None, in_use: None,
-            unowned: false, namespace: None, limit: None, only: None };
-        let mut samples = Vec::new();
-        for _ in 0..100 {
-            let start = std::time::Instant::now();
-            let response = serve_read_table(&table, &query, &axum::http::HeaderMap::new());
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            samples.push(start.elapsed());
+        let mut plain_rows = rows.clone();
+        for row in &mut plain_rows {
+            row.as_object_mut().expect("volume row").remove("placement");
         }
-        samples.sort();
-        assert!(samples[98] < std::time::Duration::from_millis(10), "p99: {:?}", samples[98]);
+        let plain = Bytes::from(serde_json::to_vec(&serde_json::json!({
+            "items": plain_rows, "count": 10_000, "generation": 1,
+        })).unwrap());
+        let table = Arc::new(ReadTable::default());
+        table.publish(PublishedVolumes { rows: rows.clone(), health: Default::default(), plain: plain.clone(), placed: placed.clone(), generation: 1 });
+        let mut query = ListVolumesQuery { placement: true, since: None, kind: None, in_use: None,
+            unowned: false, namespace: None, limit: None, only: None };
+        std::thread::scope(|scope| {
+            let publisher = table.clone();
+            scope.spawn(move || {
+                for generation in 2..=20 {
+                    publisher.publish(PublishedVolumes {
+                        rows: rows.clone(), health: Default::default(),
+                        plain: plain.clone(), placed: placed.clone(), generation,
+                    });
+                    std::thread::yield_now();
+                }
+            });
+            for placement in [false, true] {
+                query.placement = placement;
+                let mut samples = Vec::new();
+                for _ in 0..100 {
+                    let start = std::time::Instant::now();
+                    let snapshot = table.latest().expect("published table");
+                    let response = serve_read_table(&snapshot, &query, &axum::http::HeaderMap::new());
+                    assert_eq!(response.status(), axum::http::StatusCode::OK);
+                    samples.push(start.elapsed());
+                }
+                samples.sort();
+                assert!(samples[98] < std::time::Duration::from_millis(10), "placement={placement} p99: {:?}", samples[98]);
+            }
+        });
     }
 }
 
@@ -1902,17 +1928,9 @@ async fn volume_digest(
     Path(id): Path<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let vol_id = match volume_key(&state, &id).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let (h, dev) = {
-        let vm = state.volume_manager.lock().await;
-        match (vm.get_volume_handle(&vol_id), vm.get_volume(&vol_id)) {
-            (Some(h), Some(d)) => (h, d),
-            _ => return ApiError::not_found(format!("volume {} not found", vol_id.0)),
-        }
-    };
+    if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
+    let (vol_id, row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
+    let dev: Arc<dyn BlockDevice> = h.clone();
     if !h.is_sealed() {
         return ApiError::conflict(format!(
             "volume {} is not sealed: its bytes may change, so it has no digest to give",
@@ -1940,7 +1958,7 @@ async fn volume_digest(
     // The digest it was sealed with and what reading this copy found (#384):
     // `sha256` is every byte of its capacity (#271), `seal` its content as
     // the seal digest's scheme hashes it.
-    let seal = state.volume_manager.lock().await.seal_digest(&vol_id).map(|d| d.json());
+    let seal = row.get("seal").filter(|v| !v.is_null()).cloned();
     if !refresh {
         if let Some((sha, bytes)) = h.cached_digest() {
             return Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "size_bytes": bytes, "cached": true, "seal": seal }))
@@ -2058,9 +2076,10 @@ async fn rename_volume(
 
 /// A pallet volume's superblock (a composed pallet, #378).
 async fn pallet_header(state: &Arc<AppState>, id: VolumeId) -> Result<(Arc<dyn crate::drive::BlockDevice>, Vec<u8>), Response> {
-    let Some(dev) = state.volume_manager.lock().await.get_volume(&id) else {
+    let Some(dev) = state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&id)) else {
         return Err(ApiError::not_found(format!("volume {} not found", id.0)));
     };
+    let dev: Arc<dyn BlockDevice> = dev;
     let mut header = vec![0u8; stormblock_pallet_format::SUPERBLOCK_LEN];
     if let Err(e) = dev.read(0, &mut header).await {
         return Err(ApiError::internal(format!("reading its superblock: {e}")));
