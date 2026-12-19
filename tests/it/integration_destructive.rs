@@ -28,6 +28,9 @@ async fn apiserver(asked: Arc<Mutex<Vec<Value>>>) -> String {
             post(move |h: axum::http::HeaderMap, Json(b): Json<Value>| {
                 let a = a1.clone();
                 async move {
+                    if b["spec"]["token"] == "slow-k8s" {
+                        tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+                    }
                     let mut seen = b.clone();
                     seen["reviewer"] = json!(h.get("authorization").and_then(|v| v.to_str().ok()));
                     a.lock().unwrap().push(seen);
@@ -278,6 +281,23 @@ async fn a_kubernetes_bearer_is_reviewed_and_named_in_the_audit_log() {
     let m = node(false, None).await;
     let g3 = volume(&m, "g3", true).await;
     assert_eq!(call(&m, M::DELETE, &format!("/volumes/{g3}"), Some("alice-k8s"), None).await, 401);
+}
+
+/// A review that outlives a caller's request budget cannot leave a word
+/// behind: authorization must finish before the durable write begins (#820).
+#[tokio::test]
+async fn a_slow_erase_word_bearer_review_refuses_before_persisting() {
+    let api = apiserver(Arc::new(Mutex::new(Vec::new()))).await;
+    let n = node(false, Some(api)).await;
+    let state_dir = TempDir::new().unwrap();
+    let _ = n.state.state_store.set(Arc::new(stormblock::state::StateStore::in_dir(state_dir.path())));
+    let started = std::time::Instant::now();
+    let (code, body) = call_text(&n, reqwest::Method::PUT, "/erase-word", Some("slow-k8s"),
+        Some(json!({"volume": "stormcert-data", "id": "slow-review"}))).await;
+    assert_eq!(code, 503, "{body}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(n.state.state_store.get().unwrap().get("erase-word.json").await.is_none());
+    assert!(!std::path::Path::new(n.state.config.management.data_dir.as_deref().unwrap()).join("erase-word.json").exists());
 }
 
 /// A self-signed CA, only for its PEM to be read into a root store (#430).
