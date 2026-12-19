@@ -237,7 +237,10 @@ pub struct CatalogCell(Arc<std::sync::RwLock<Option<Arc<Catalog>>>>);
 
 impl CatalogCell {
     pub(super) fn publish(&self, c: Catalog) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(c));
+        let mut slot = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let old = slot.replace(Arc::new(c));
+        drop(slot);
+        drop(old);
     }
     /// The latest catalog, `None` before the manager first published one.
     pub fn latest(&self) -> Option<Arc<Catalog>> {

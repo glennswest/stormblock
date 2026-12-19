@@ -480,7 +480,10 @@ impl ReadTable {
     }
 
     fn publish(&self, next: PublishedVolumes) {
-        *self.latest.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(next));
+        let mut slot = self.latest.write().unwrap_or_else(|e| e.into_inner());
+        let old = slot.replace(Arc::new(next));
+        drop(slot);
+        drop(old);
         self.ready.notify_waiters();
     }
 
