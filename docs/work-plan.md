@@ -18,7 +18,8 @@ Digest metadata comes from the read table. Placement, health and space-use
 copy a volume map briefly and aggregate it after releasing the global map
 lock. Flush and parity resync also work from a copied map. Make the
 first-publish wakeup race safe and exercise plain and placement lists during
-concurrent publication of a 10,000-volume/1,000-drive synthetic table. Set
+concurrent clone, attach and slab-sync updates to a 10,000-volume/1,000-drive
+synthetic table. Set
 lockwatch's hold reporting threshold to 50 ms. Push the source pass, run one
 `check.sh` build and one runtime test round, then seek pvetest2/forge1 workload
 measurements. Keep #793 open until the required concurrent workload and field

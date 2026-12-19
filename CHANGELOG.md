@@ -5,7 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-18
-- **fix:** #793, remove remaining volume-manager inventory scans from the UI, serving API, background counters, clone cleanup and writer decisions. Serving volume inventory and ancillary volume reads use the published table or a short handle snapshot; tests hold each global lock while volume list, placement and show answer.
+- **fix:** #793, remove remaining volume-manager inventory scans from the UI, serving API, background counters, clone cleanup and writer decisions. Serving volume inventory and ancillary volume reads use the published table or a short handle snapshot; tests hold each global lock while volume list, placement and show answer, and run clone, attach and slab-sync updates to a 10,000-row published table during p99 reads.
 - **fix:** #820, persist only the erase-word record instead of copying the entire working state, bound Kubernetes bearer review to 8 seconds, and make retries return the original durable word after any in-flight save finishes.
 - **chore:** #751 follows stormupdate#91 per the owner's swap routing; stormblock's boot-unit golden remains outside the stormd swap.
 

@@ -736,33 +736,44 @@ mod read_table_tests {
 
     #[test]
     fn ten_thousand_volumes_on_a_thousand_drives_list_during_publication() {
-        let rows: Vec<_> = (0..10_000).map(|i| serde_json::json!({
+        let mut rows: Vec<_> = (0..10_000).map(|i| serde_json::json!({
             "id": format!("volume-{i}"), "name": format!("volume-{i}"),
             "namespace": "default", "kind": "volume", "in_use": i % 2 == 0,
-            "owner": null, "placement": { "drives": [{ "drive": i % 1_000 }] },
+            "owner": null, "allocated_bytes": 0,
+            "placement": { "drives": [{ "drive": i % 1_000 }] },
         })).collect();
-        let placed = Bytes::from(serde_json::to_vec(&serde_json::json!({
-            "items": &rows, "count": 10_000, "generation": 1,
-        })).unwrap());
-        let mut plain_rows = rows.clone();
-        for row in &mut plain_rows {
-            row.as_object_mut().expect("volume row").remove("placement");
-        }
-        let plain = Bytes::from(serde_json::to_vec(&serde_json::json!({
-            "items": plain_rows, "count": 10_000, "generation": 1,
-        })).unwrap());
+        let published = |rows: &Vec<serde_json::Value>, generation| {
+            let placed = Bytes::from(serde_json::to_vec(&serde_json::json!({
+                "items": rows, "count": rows.len(), "generation": generation,
+            })).unwrap());
+            let mut plain_rows = rows.clone();
+            for row in &mut plain_rows {
+                row.as_object_mut().expect("volume row").remove("placement");
+            }
+            let plain = Bytes::from(serde_json::to_vec(&serde_json::json!({
+                "items": plain_rows, "count": rows.len(), "generation": generation,
+            })).unwrap());
+            PublishedVolumes { rows: rows.clone(), health: Default::default(), plain, placed, generation }
+        };
         let table = Arc::new(ReadTable::default());
-        table.publish(PublishedVolumes { rows: rows.clone(), health: Default::default(), plain: plain.clone(), placed: placed.clone(), generation: 1 });
+        table.publish(published(&rows, 1));
         let mut query = ListVolumesQuery { placement: true, since: None, kind: None, in_use: None,
             unowned: false, namespace: None, limit: None, only: None };
         std::thread::scope(|scope| {
             let publisher = table.clone();
             scope.spawn(move || {
                 for generation in 2..=20 {
-                    publisher.publish(PublishedVolumes {
-                        rows: rows.clone(), health: Default::default(),
-                        plain: plain.clone(), placed: placed.clone(), generation,
-                    });
+                    // A clone adds a row, an attach changes its use, and a
+                    // slab sync moves a placement and its allocation. All
+                    // serialization belongs to the publisher thread.
+                    let mut clone = rows[0].clone();
+                    clone["id"] = serde_json::json!(format!("clone-{generation}"));
+                    clone["name"] = clone["id"].clone();
+                    rows.push(clone);
+                    rows[generation as usize]["in_use"] = serde_json::json!(true);
+                    rows[generation as usize]["placement"]["drives"][0]["drive"] = serde_json::json!((generation * 37) % 1_000);
+                    rows[generation as usize]["allocated_bytes"] = serde_json::json!(generation * 4096);
+                    publisher.publish(published(&rows, generation));
                     std::thread::yield_now();
                 }
             });
