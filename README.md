@@ -107,6 +107,9 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
   before retry, and reset finishes table writes and discards after those
   guards are released. The old direct clone/reset helpers that could perform
   table I/O under caller-held guards are available only to unit tests. A
+  `/v1` plain clone reads its source's slot entries before taking the volume
+  manager; a filesystem-template clone reports a failed preread rather than
+  retrying the device read while holding that manager. A
   **sealed** volume takes no writes and is what clones come from.
   Sealed volumes also refuse size changes and clone resets. Sealing waits for
   writes, mirrored copies and discards already in flight,

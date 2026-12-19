@@ -252,7 +252,11 @@ verify this source; the issue has no remaining source gap.
 ## #793 acceptance follow-up — 2026-12-19
 
 The published volume GET table and its scale regression are on main. This
-source pass removes per-share slot-table I/O from rebuild and parity resync
+batch also moves `/v1` plain-clone slot prereads outside the manager and
+stops template clones from silently falling back to a manager-held preread
+after a read error (#829). The preserved #828 media remains available for an
+independent read; its historical mismatch is not classified by this change.
+The earlier source pass removes per-share slot-table I/O from rebuild and parity resync
 while holding the slab-registry write guard: new legs carry their map share
 count in pending memory and publish it with the slot after the guard. The
 pending-count regression covers a count that changes before publication.

@@ -1461,9 +1461,19 @@ async fn create_volume(
                     .map_err(|e| crate::volume::VolumeError::AllocatorError(e.to_string()))
             }
             Some(src) => {
+                let source = EngineVolumeId(src);
+                let pre = crate::volume::VolumeManager::preread_unlocked(
+                    &state.volume_manager,
+                    source,
+                )
+                .await;
+                let pre = match pre {
+                    Ok(pre) => pre,
+                    Err(e) => return Err(V1Error::Internal(format!("reading clone source: {e}"))),
+                };
                 let mut vm = state.volume_manager.lock().await;
                 let asked = req.tier.is_some().then_some(tier);
-                let made = vm.create_snapshot_deferred_preread_on(EngineVolumeId(src), &req.name, None, asked).await;
+                let made = vm.create_snapshot_deferred_preread_on(source, &req.name, Some(pre), asked).await;
                 if made.is_ok() {
                     vm.persist().await;
                 }

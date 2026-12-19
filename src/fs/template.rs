@@ -1472,7 +1472,11 @@ async fn clone_volume_impl(
     // and under the manager it held every other API call behind it.
     let pre = match copied {
         Some(_) => None,
-        None => crate::volume::VolumeManager::preread_unlocked(vm, source).await.ok(),
+        None => Some(
+            crate::volume::VolumeManager::preread_unlocked(vm, source)
+                .await
+                .map_err(|e| TemplateError::Internal(format!("reading clone source: {e}")))?,
+        ),
     };
     crate::lockwatch::step("preread");
     let (id, size) = {
