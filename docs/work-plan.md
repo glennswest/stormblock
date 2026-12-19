@@ -2,6 +2,10 @@
 
 ## #820 — durable erase-word capture (2026-12-19)
 
+- Boot recovery now distinguishes absent erase-word state from unreadable
+  pending, outcome and appliance records. It refuses the destructive word on
+  a read or parse error, and a refusal does not overwrite a damaged outcome
+  record. Regressions cover unreadable and malformed records.
 - Periodic state capture skips `erase-word.json`. PUT, retry and DELETE use
   the state-volume record directly; an older local copy cannot overwrite a
   cancelled or replaced word after the API has acknowledged it. A regression

@@ -230,9 +230,11 @@ fn now() -> u64 {
 
 /// Whether the engine's state says this node serves other machines' boot
 /// claims: any boothost record (`synonyms.json`). That is an appliance.
-pub fn serves_boot_claims(synonyms_json: Option<&[u8]>) -> bool {
-    let Some(b) = synonyms_json else { return false };
-    serde_json::from_slice::<crate::volume::synonym::SynonymStore>(b).map(|s| !s.hosts().is_empty()).unwrap_or(false)
+pub fn serves_boot_claims(synonyms_json: Option<&[u8]>) -> Result<bool, String> {
+    let Some(b) = synonyms_json else { return Ok(false) };
+    serde_json::from_slice::<crate::volume::synonym::SynonymStore>(b)
+        .map(|s| !s.hosts().is_empty())
+        .map_err(|e| format!("appliance record is unreadable: {e}"))
 }
 
 /// The word this boot carries, and where it was read: the staged
@@ -255,7 +257,11 @@ async fn find(
     }
     if let Some(store) = store {
         read.push(PENDING_SOURCE.into());
-        if let Some(b) = store.get(PENDING).await {
+        let pending = match store.try_get(PENDING).await {
+            Ok(pending) => pending,
+            Err(e) => return (read, Some((PENDING_SOURCE.into(), Err(format!("{PENDING}: {e}"))))),
+        };
+        if let Some(b) = pending {
             match serde_json::from_slice::<Pending>(&b) {
                 Ok(p) if p.pending() => return (read, Some((PENDING_SOURCE.into(), Ok(Some(p.word()))))),
                 Ok(_) => {}
@@ -325,25 +331,34 @@ pub async fn run(mgr: crate::volume::VolumeManager, staged: &[&str]) -> anyhow::
         }
         // A refusal by id, unless that id already ran.
         if let (Some(id), "refused") = (id.as_ref(), outcome) {
-            let mut record: Record =
-                store.get(RECORD).await.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-            if !record.get(id).is_some_and(|o| matches!(o.state.as_str(), "done" | "absent" | "running")) {
-                record.insert(
-                    id.clone(),
-                    Outcome {
-                        volume: volume.clone(),
-                        state: "refused".into(),
-                        why: why.clone(),
-                        source: source.clone().unwrap_or_default(),
-                        from: None,
-                        slots: 0,
-                        bytes: 0,
-                        at: now(),
-                    },
-                );
-                if let Err(e) = save(store, &record).await {
-                    println!("ERASE: {e} (#791)");
+            let record = match store.try_get(RECORD).await {
+                Ok(Some(bytes)) => serde_json::from_slice::<Record>(&bytes)
+                    .map_err(|e| format!("{RECORD} is unreadable: {e}")),
+                Ok(None) => Ok(Record::default()),
+                Err(e) => Err(format!("{RECORD} is unreadable: {e}")),
+            };
+            match record {
+                Ok(mut record) => {
+                    if !record.get(id).is_some_and(|o| matches!(o.state.as_str(), "done" | "absent" | "running")) {
+                        record.insert(
+                            id.clone(),
+                            Outcome {
+                                volume: volume.clone(),
+                                state: "refused".into(),
+                                why: why.clone(),
+                                source: source.clone().unwrap_or_default(),
+                                from: None,
+                                slots: 0,
+                                bytes: 0,
+                                at: now(),
+                            },
+                        );
+                        if let Err(e) = save(store, &record).await {
+                            println!("ERASE: {e} (#791)");
+                        }
+                    }
                 }
+                Err(e) => println!("ERASE: {e}; refusal cannot overwrite it (#791)"),
             }
         }
         // The API's word, taken: the record says how.
@@ -382,8 +397,14 @@ async fn run_word(
     let Some(store) = store else {
         return refuse(mgr, "this node has no stormblock-state to record it in".into());
     };
-    let mut record: Record =
-        store.get(RECORD).await.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut record: Record = match store.try_get(RECORD).await {
+        Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+            Ok(record) => record,
+            Err(e) => return refuse(mgr, format!("{RECORD} is unreadable: {e}")),
+        },
+        Ok(None) => Record::default(),
+        Err(e) => return refuse(mgr, format!("{RECORD} is unreadable: {e}")),
+    };
     let prior = record.get(&id).cloned();
     if let Some(o) = prior.as_ref().filter(|o| matches!(o.state.as_str(), "done" | "absent")) {
         println!("ERASE: word {id} ({}) was run at {} ({}): not again (#788)", o.volume, o.at, o.state);
@@ -391,11 +412,18 @@ async fn run_word(
     }
     // A run cut part-way is finished whatever the guards say now.
     let prior = prior.filter(|o| o.state == "running");
-    if prior.is_none()
-        && serves_boot_claims(store.get("synonyms.json").await.as_deref())
-        && w.appliance.as_deref() != Some(APPLIANCE_ALLOWED)
-    {
-        return refuse(mgr, appliance_refusal());
+    if prior.is_none() {
+        let synonyms = match store.try_get("synonyms.json").await {
+            Ok(synonyms) => synonyms,
+            Err(e) => return refuse(mgr, format!("appliance record is unreadable: {e}")),
+        };
+        let appliance = match serves_boot_claims(synonyms.as_deref()) {
+            Ok(appliance) => appliance,
+            Err(e) => return refuse(mgr, e),
+        };
+        if appliance && w.appliance.as_deref() != Some(APPLIANCE_ALLOWED) {
+            return refuse(mgr, appliance_refusal());
+        }
     }
 
     let vm = Arc::new(crate::fs::template::VmLock::new(mgr));
@@ -524,13 +552,37 @@ mod tests {
 
     #[test]
     fn an_appliance_is_a_node_with_boot_hosts() {
-        assert!(!serves_boot_claims(None));
-        assert!(!serves_boot_claims(Some(b"not json")));
+        assert!(!serves_boot_claims(None).unwrap());
+        assert!(serves_boot_claims(Some(b"not json")).is_err());
         let mut s = crate::volume::synonym::SynonymStore::in_memory();
         let none = serde_json::to_vec(&s).unwrap();
-        assert!(!serves_boot_claims(Some(&none)), "no host: a node");
+        assert!(!serves_boot_claims(Some(&none)).unwrap(), "no host: a node");
         s.set_aliases("server7", &[]).unwrap();
         let one = serde_json::to_vec(&s).unwrap();
-        assert!(serves_boot_claims(Some(&one)), "a host it boots: an appliance");
+        assert!(serves_boot_claims(Some(&one)).unwrap(), "a host it boots: an appliance");
+    }
+
+    #[tokio::test]
+    async fn unreadable_boot_records_refuse_the_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::state::StateStore::in_dir(dir.path());
+        let mgr = crate::volume::VolumeManager::new(4096);
+        std::fs::create_dir(dir.path().join(PENDING)).unwrap();
+        let (_, found) = find(&mgr, &[], Some(&store)).await;
+        assert!(matches!(found, Some((_, Err(_))), "an unreadable pending word cannot be absent");
+        std::fs::remove_dir(dir.path().join(PENDING)).unwrap();
+
+        let word = Word { volume: VOLUME.into(), id: Some("word-1".into()), appliance: None };
+        std::fs::write(dir.path().join(RECORD), b"invalid json").unwrap();
+        let (_, ran) = run_word(mgr, Some(&store), Some((PENDING_SOURCE.into(), Ok(Some(word.clone()))))).await.unwrap();
+        assert!(matches!(ran, Ran::Refused(_)), "an unreadable outcome cannot authorize a second erase");
+
+        std::fs::remove_file(dir.path().join(RECORD)).unwrap();
+        std::fs::write(dir.path().join("synonyms.json"), b"invalid json").unwrap();
+        let (_, ran) = run_word(
+            crate::volume::VolumeManager::new(4096), Some(&store),
+            Some((PENDING_SOURCE.into(), Ok(Some(word))),
+        ).await.unwrap();
+        assert!(matches!(ran, Ran::Refused(_)), "unknown appliance status cannot authorize erase");
     }
 }
