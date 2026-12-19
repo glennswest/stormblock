@@ -42,6 +42,23 @@ pub const INVENTORY_FILE: &str = "stormdist.json";
 /// is deleted when the next one begins.
 pub const STAGING_PREFIX: &str = "stormdist-staging-";
 
+/// A seal is a promise about current bytes, so export and reuse must verify
+/// the device rather than trust a hash cached before a leg changed (#828).
+async fn current_digest(
+    handle: &Arc<crate::volume::thin::ThinVolumeHandle>,
+    dev: Arc<dyn BlockDevice>,
+) -> Result<String, String> {
+    if !handle.is_sealed() {
+        return Err("volume is no longer sealed".into());
+    }
+    let epoch = handle.seal_epoch();
+    let sha = crate::mgmt::goldens::digest(dev).await?;
+    if !handle.is_sealed() || handle.seal_epoch() != epoch {
+        return Err("volume changed seal during digest".into());
+    }
+    Ok(sha)
+}
+
 /// A sealed golden as stormdist's recipe takes it (`media::Input` without
 /// its `image`), with where its bytes are read.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -216,17 +233,22 @@ pub async fn export(state: &Arc<AppState>, id: VolumeId) -> Result<GoldenExport,
         }
     };
     let size = dev.capacity_bytes();
-    let device_sha256 = match h.cached_digest() {
-        Some((sha, bytes)) if bytes == size => sha,
-        _ => {
-            let epoch = h.seal_epoch();
-            let sha = crate::mgmt::goldens::digest(dev.clone()).await.map_err(|e| (500, format!("reading {name}: {e}")))?;
-            h.cache_digest(sha.clone(), size, epoch);
-            sha
+    let device_sha256 = current_digest(&h, dev.clone()).await.map_err(|e| (500, format!("reading {name}: {e}")))?;
+    if let Some(r) = &record {
+        if r.size_bytes != size || r.sha256 != device_sha256 {
+            return Err((409, format!(
+                "{name}: current bytes ({size} bytes, {device_sha256}) differ from its recorded golden ({} bytes, {}): refused export",
+                r.size_bytes, r.sha256
+            )));
         }
+    }
+    let (extent, vsize, changed) = {
+        let vm = state.volume_manager.lock().await;
+        if !vm.get_volume_handle(&id).is_some_and(|live| Arc::ptr_eq(&live, &h)) || !h.is_sealed() {
+            return Err((409, format!("{name}: volume changed while reading its digest")));
+        }
+        vm.changes(id, None).await.map_err(|e| (409, e.to_string()))?
     };
-    let (extent, vsize, changed) =
-        state.volume_manager.lock().await.changes(id, None).await.map_err(|e| (409, e.to_string()))?;
     let ranges: Vec<Range> = crate::volume::snapshot::changed_ranges(&changed, extent, vsize)
         .into_iter()
         .map(|r| Range { offset: r.offset, length: r.length })
@@ -353,10 +375,6 @@ impl Restore {
                 s.golden.name,
                 s.golden.device_sha256
             );
-            if let Some(h) = state.volume_manager.lock().await.get_volume_handle(id) {
-                let epoch = h.seal_epoch();
-                h.cache_digest(sha, dev.capacity_bytes(), epoch);
-            }
             publish.push((*id, s.golden.name.clone()));
         }
         // 2. Every golden under its own name, by one persist.
@@ -431,10 +449,13 @@ impl Engine for Restore {
                 };
                 ensure!(h.is_sealed(), "{} is here and not sealed: not restored over", golden.name);
                 let size = dev.capacity_bytes();
-                let sha = match h.cached_digest() {
-                    Some((sha, b)) if b == size => sha,
-                    _ => crate::mgmt::goldens::digest(dev).await.map_err(|e| anyhow!("{}: {e}", golden.name))?,
-                };
+                let sha = current_digest(&h, dev).await.map_err(|e| anyhow!("{}: {e}", golden.name))?;
+                ensure!(
+                    state.volume_manager.lock().await.get_volume_handle(&id).is_some_and(|live| Arc::ptr_eq(&live, &h))
+                        && h.is_sealed(),
+                    "{} changed while reading its digest",
+                    golden.name
+                );
                 ensure!(
                     size == golden.size && sha == golden.device_sha256,
                     "{} is here with another content ({size} bytes, {sha}) than the media's ({} bytes, {}): not restored over",
@@ -641,6 +662,46 @@ pub fn list_jobs() -> Vec<Job> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drive::filedev::FileDevice;
+    use crate::drive::slab::{Slab, SlabFormat};
+    use crate::raid::RaidArrayId;
+    use crate::placement::topology::StorageTier;
+    use crate::volume::VolumeManager;
+
+    /// A seal epoch stays the same when a physical leg changes underneath a
+    /// volume. An old in-memory hash must not authorize export or reuse.
+    #[tokio::test]
+    async fn export_digest_reads_current_leg_after_a_cached_hash() {
+        const SLOT: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slab.bin");
+        let raw: Arc<dyn BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(path.to_str().unwrap(), 256 * SLOT).await.unwrap(),
+        );
+        let slab = Slab::format_with(
+            raw.clone(),
+            SlabFormat::new(SLOT, StorageTier::Hot).with_metadata(16 * SLOT).with_version(2),
+        ).await.unwrap();
+        let mut vm = VolumeManager::new(SLOT);
+        vm.attach_slab(RaidArrayId(uuid::Uuid::new_v4()), slab).await.unwrap();
+        let id = vm.create_volume_any("golden", SLOT).await.unwrap();
+        let h = vm.get_volume_handle(&id).unwrap();
+        let dev: Arc<dyn BlockDevice> = h.clone();
+        dev.write(0, &[0x31; 4096]).await.unwrap();
+        vm.seal_volume(id, None).await.unwrap();
+        let before = current_digest(&h, dev.clone()).await.unwrap();
+        assert!(h.cache_digest(before.clone(), SLOT, h.seal_epoch()));
+
+        let (slot, data_offset) = {
+            let loc = vm.gem().read().await.lookup(id, 0).unwrap();
+            let reg = vm.registry().read().await;
+            (loc.slot_idx, reg.get(&loc.slab_id).unwrap().data_offset())
+        };
+        raw.write(data_offset + slot * SLOT, &[0x42; 4096]).await.unwrap();
+        raw.flush().await.unwrap();
+        assert_eq!(h.cached_digest().unwrap().0, before);
+        assert_ne!(current_digest(&h, dev).await.unwrap(), before);
+    }
 
     #[test]
     fn a_golden_name_gives_component_and_commit() {

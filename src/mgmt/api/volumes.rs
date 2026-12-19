@@ -2116,7 +2116,6 @@ async fn volume_digest(
             vol_id.0
         ));
     }
-    let refresh = q.get("refresh").is_some_and(|v| v == "true" || v == "1");
     let name = h.name().await;
     // The plain sha256 of its first `bytes` (#816): what a builder wrote
     // and recorded, checked here rather than read back over NVMe/TCP. Not
@@ -2129,10 +2128,16 @@ async fn volume_digest(
             _ => return ApiError::bad_request(format!("bytes={b}: 1 to the volume's {cap}")),
         };
         return match tokio::spawn(crate::mgmt::goldens::digest_first(dev, n)).await {
-            Ok(Ok(_)) if !h.is_sealed() || h.seal_epoch() != epoch =>
-                ApiError::conflict(format!("volume {} changed seal during digest", vol_id.0)),
-            Ok(Ok(sha)) => Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "bytes": n, "size_bytes": cap }))
-                .into_response(),
+            Ok(Ok(sha)) => {
+                let vm = state.volume_manager.lock().await;
+                if !h.is_sealed() || h.seal_epoch() != epoch
+                    || !vm.get_volume_handle(&vol_id).is_some_and(|live| Arc::ptr_eq(&live, &h))
+                {
+                    return ApiError::conflict(format!("volume {} changed seal during digest", vol_id.0));
+                }
+                Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "bytes": n, "size_bytes": cap }))
+                    .into_response()
+            }
             Ok(Err(e)) => ApiError::internal(format!("reading volume {}: {e}", vol_id.0)),
             Err(e) => ApiError::internal(format!("digest task: {e}")),
         };
@@ -2140,25 +2145,25 @@ async fn volume_digest(
     // The digest it was sealed with and what reading this copy found (#384):
     // `sha256` is every byte of its capacity (#271), `seal` its content as
     // the seal digest's scheme hashes it.
-    let seal = row.get("seal").filter(|v| !v.is_null()).cloned();
-    if !refresh {
-        if let Some((sha, bytes)) = h.cached_digest() {
-            return Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "size_bytes": bytes, "cached": true, "seal": seal }))
-                .into_response();
-        }
-    }
+    // A cached hash describes an earlier read, not necessarily the bytes on
+    // the legs now. A sealed drive can fail or return different bytes without
+    // changing the volume's seal epoch (#828).
     let current = h.clone();
     let task = tokio::spawn(async move {
         let epoch = h.seal_epoch();
         let bytes = dev.capacity_bytes();
         let sha = crate::mgmt::goldens::digest(dev).await?;
-        let cached = h.cache_digest(sha.clone(), bytes, epoch);
-        Ok::<_, String>((sha, bytes, epoch, cached))
+        Ok::<_, String>((sha, bytes, epoch))
     });
     match task.await {
-        Ok(Ok((_, _, epoch, cached))) if !cached || !current.is_sealed() || current.seal_epoch() != epoch =>
-            ApiError::conflict(format!("volume {} changed seal during digest", vol_id.0)),
-        Ok(Ok((sha, bytes, _, _))) => {
+        Ok(Ok((sha, bytes, epoch))) => {
+            let vm = state.volume_manager.lock().await;
+            if !current.is_sealed() || current.seal_epoch() != epoch
+                || !vm.get_volume_handle(&vol_id).is_some_and(|live| Arc::ptr_eq(&live, &current))
+            {
+                return ApiError::conflict(format!("volume {} changed seal during digest", vol_id.0));
+            }
+            let seal = vm.seal_digest(&vol_id).map(|s| s.json());
             Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "size_bytes": bytes, "cached": false, "seal": seal }))
                 .into_response()
         }

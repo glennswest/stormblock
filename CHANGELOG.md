@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #828, volume digest GET and stormdist golden export/reuse now hash current uncached device bytes instead of trusting an in-memory digest. They reject a seal or volume replacement during the read; export also refuses a golden whose current size or hash differs from its recorded golden. A regression changes a physical leg after caching a hash and checks that export sees the changed bytes.
 - **fix:** #793, fsck snapshot cleanup now persists its deletion after releasing the volume-manager mutex, so metadata device flushes do not hold clone requests behind the fsck handler.
 - **fix:** #828, a seal record now bypasses deferred persistence and a failed metadata write leaves the live volume sealed, preventing a partially written sealed record from naming later writes. A regression blocks the record write and verifies write refusal and durable retry.
 - **fix:** #828, sealed volume sources for image and pallet composition now bypass read caches and reject short reads; release and golden content streams stop if the volume's seal changes while downloading.

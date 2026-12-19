@@ -1,5 +1,16 @@
 # stormblock — work plan
 
+## #828 — fresh digest decisions (2026-12-19)
+
+- The remaining source audit found that digest GET and stormdist export/reuse
+  trusted a cached hash even when physical bytes could change under a seal.
+  They now read current bytes and reject seal or handle replacement during
+  verification. Export refuses a mismatch with the golden's recorded digest.
+  A regression changes a physical leg after caching a hash.
+  The preserved initramfs and buildbox2 volumes still need independent
+  physical reads to classify their historical mismatch; neither suspect mark
+  is cleared. Build and running-node verification remain with the async cycle.
+
 ## Batch 2026-12-19: #793, #828, #751 — lock audit follow-up
 
 - **#793:** The rebalance POST's dry-run planner previously walked all maps
