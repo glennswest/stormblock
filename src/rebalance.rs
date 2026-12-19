@@ -2,9 +2,10 @@
 //! of the same pool, so a drive that was added is used, not only filled by
 //! whatever new writes happen to land on it.
 //!
-//! **Planned read-only, then moved one extent at a time.** The plan reads the
-//! extent map and the registry under their read locks and holds nothing
-//! after. Each move then holds only the fence on its own source slot while it
+//! **Planned read-only, then moved one extent at a time.** The planner copies
+//! slab fields and one volume map at a time under short read guards, then
+//! walks its detached view with no global lock held. Each move rechecks live
+//! placement and holds only the fence on its own source slot while it
 //! copies (`PlacementEngine::migrate_leg_unlocked`, as the flow-over and the
 //! drain do): never the map or the registry across a copy (#269). Between
 //! moves it gives the disks back to live I/O, and `max_bytes_per_sec` caps it.
@@ -35,6 +36,7 @@ use tokio::sync::RwLock;
 use crate::drive::slab::SlabId;
 use crate::drive::slab_registry::SlabRegistry;
 use crate::placement::PlacementEngine;
+use crate::placement::domain::FailureDomain;
 use crate::volume::gem::{GlobalExtentMap, Leg};
 use crate::volume::{VolumeId, VolumeManager};
 
@@ -67,6 +69,44 @@ pub const DEFAULT_MAX_MOVES: usize = 10_000;
 /// it is at its target, to slabs below theirs.
 const TOLERANCE: f64 = 0.01;
 const YIELD_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Only the immutable planning fields of a slab. Captured under one short
+/// registry read guard; the O(extents) plan runs after that guard is dropped.
+pub struct PlanRegistry {
+    slabs: HashMap<SlabId, PlanSlab>,
+}
+
+struct PlanSlab {
+    role: String,
+    slot_size: u64,
+    total_slots: u64,
+    used_slots: u64,
+    domain: FailureDomain,
+    eligible: bool,
+}
+
+impl PlanRegistry {
+    pub fn capture(reg: &SlabRegistry) -> Self {
+        let slabs = reg.iter().map(|(id, slab)| (*id, PlanSlab {
+            role: reg.role_of(id).to_string(),
+            slot_size: slab.slot_size(),
+            total_slots: slab.total_slots(),
+            used_slots: slab.total_slots().saturating_sub(slab.free_slots()),
+            domain: reg.domain_of(id),
+            eligible: !reg.is_dedicated(id) && !reg.is_quarantined(id),
+        })).collect();
+        Self { slabs }
+    }
+
+    fn domain_of(&self, id: &SlabId) -> FailureDomain {
+        self.slabs.get(id).map(|s| s.domain.clone()).unwrap_or_default()
+    }
+
+    fn collides(&self, id: &SlabId, taken: &[FailureDomain], rung: &str) -> bool {
+        let domain = self.domain_of(id);
+        taken.iter().filter(|d| !d.is_empty()).any(|d| domain.same_at(d, rung))
+    }
+}
 
 /// One extent to move.
 #[derive(Debug, Clone, Serialize)]
@@ -116,7 +156,7 @@ pub struct Plan {
 /// Plan a rebalance. `spread`: each volume's rung (the drive unless said).
 pub fn plan(
     gem: &GlobalExtentMap,
-    reg: &SlabRegistry,
+    reg: &PlanRegistry,
     spread: &HashMap<VolumeId, String>,
     affine: &HashSet<VolumeId>,
     pool: Option<&str>,
@@ -130,15 +170,15 @@ pub fn plan(
         .collect();
 
     let mut pools: HashMap<(String, u64), Vec<SlabId>> = HashMap::new();
-    for (id, slab) in reg.iter() {
-        if reg.is_dedicated(id) || reg.is_quarantined(id) {
+    for (id, slab) in &reg.slabs {
+        if !slab.eligible {
             continue;
         }
-        let role = reg.role_of(id).to_string();
+        let role = slab.role.clone();
         if pool.is_some_and(|p| !p.eq_ignore_ascii_case(&role)) {
             continue;
         }
-        pools.entry((role, slab.slot_size())).or_default().push(*id);
+        pools.entry((role, slab.slot_size)).or_default().push(*id);
     }
 
     let mut out = Plan { pools: Vec::new(), moves: 0, bytes: 0, left: 0, list: Vec::new() };
@@ -151,9 +191,9 @@ pub fn plan(
         let mut used: HashMap<SlabId, u64> = HashMap::new();
         let mut total: HashMap<SlabId, u64> = HashMap::new();
         for id in &ids {
-            let s = reg.get(id).expect("listed");
-            total.insert(*id, s.total_slots());
-            used.insert(*id, s.total_slots().saturating_sub(s.free_slots()));
+            let s = reg.slabs.get(id).expect("listed");
+            total.insert(*id, s.total_slots);
+            used.insert(*id, s.used_slots);
         }
         let before = used.clone();
         let sum_total: u64 = total.values().sum();

@@ -16,6 +16,7 @@ use crate::drive::slab::SlabId;
 use crate::mgmt::AppState;
 use crate::mgmt::config::human_size;
 use crate::placement::topology::StorageTier;
+use crate::volume::catalog::VolumeView;
 
 #[derive(Debug, Serialize)]
 pub struct SlabResponse {
@@ -749,35 +750,51 @@ async fn rebalance_start(
     if state.rebalance.lock().await.running().await {
         return ApiError::conflict("a rebalance is running: GET /api/v1/slabs/rebalance, or DELETE it".to_string());
     }
-    // Each volume's rung, read before the map and the registry (the volume
-    // manager is never taken after them).
+    // Each volume's rung from the published catalog, without taking the
+    // manager while a slow plan is starting.
     let (spread, affine): (
         std::collections::HashMap<crate::volume::VolumeId, String>,
         std::collections::HashSet<crate::volume::VolumeId>,
     ) = {
-        let vm = state.volume_manager.lock().await;
-        let ids = vm.volume_ids();
+        let Some(catalog) = state.volume_catalog.latest() else {
+            return ApiError::internal("volume catalog has not been published");
+        };
+        let ids = catalog.volume_ids();
         (
-            ids.iter().filter_map(|id| vm.redundancy(id).map(|p| (*id, p.spread.clone()))).collect(),
-            ids.iter().copied().filter(|id| vm.is_affine(id)).collect(),
+            ids.iter().filter_map(|id| catalog.get_volume_handle(id).map(|h| (*id, h.redundancy().spread.clone()))).collect(),
+            ids.iter().copied().filter(|id| catalog.get_volume_handle(id).is_some_and(|h| h.affine())).collect(),
         )
     };
-    let plan = {
+    let snapshot = {
         let _pin = match crate::volume::gem::pin_resident(&state.gem).await {
             Ok(p) => p,
             Err(e) => return ApiError::internal(format!("loading extent maps: {e}")),
         };
-        let g = state.gem.read().await;
-        let r = state.slab_registry.read().await;
-        crate::rebalance::plan(
-            &g,
-            &r,
-            &spread,
-            &affine,
-            req.pool.as_deref(),
-            req.max_moves.unwrap_or(crate::rebalance::DEFAULT_MAX_MOVES),
-        )
+        // Copy one volume at a time. Rebalance is advisory and each move
+        // rechecks live placement; it need not keep the global map locked
+        // through the full planning walk.
+        let ids = state.gem.read().await.resident_ids();
+        let mut snapshot = crate::volume::gem::GlobalExtentMap::new();
+        for id in ids {
+            let map = state.gem.read().await.get_volume_map(&id).cloned();
+            if let Some(map) = map {
+                snapshot.restore_volume_map(id, map);
+            }
+        }
+        snapshot
     };
+    let registry = {
+        let r = state.slab_registry.read().await;
+        crate::rebalance::PlanRegistry::capture(&r)
+    };
+    let plan = crate::rebalance::plan(
+        &snapshot,
+        &registry,
+        &spread,
+        &affine,
+        req.pool.as_deref(),
+        req.max_moves.unwrap_or(crate::rebalance::DEFAULT_MAX_MOVES),
+    );
     if req.dry_run || plan.list.is_empty() {
         return Json(serde_json::json!({ "dry_run": req.dry_run, "plan": plan })).into_response();
     }

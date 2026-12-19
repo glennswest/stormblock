@@ -936,6 +936,14 @@ impl GlobalExtentMap {
         self.volumes.get(volume_id)
     }
 
+    /// Add one already copied map to a detached planning view. The view has
+    /// no pager or change tracker and is never used to serve live I/O.
+    pub fn restore_volume_map(&mut self, volume_id: VolumeId, map: VolumeExtentMap) {
+        self.check(&volume_id);
+        self.volumes.insert(volume_id, map);
+        self.touch_whole(volume_id);
+    }
+
     /// Some extent that references a slot, by walking the maps: the first
     /// found. A parity slot answers with a `parity_vext`-tagged index. For
     /// tests and diagnostics; who *owns* a slot is the slot table's to say.

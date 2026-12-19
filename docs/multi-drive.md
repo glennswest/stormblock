@@ -234,11 +234,11 @@ makes `mirror:3@shelf` placeable.
 
 ### Rebalance
 
-`PlacementEngine::rebalance` (even distribution, tier affinity, and by failure
-domain) exists and is tested, but **nothing calls it**: no API, no timer. After
-a drive is added, the pool stays lopsided until writes happen to land on the
-new drive. **Built (#154):** `POST /api/v1/slabs/rebalance` (a dry run unless
-`"dry_run": false`). It plans read-only: per pool (role and slot size), from
+`POST /api/v1/slabs/rebalance` (a dry run unless `"dry_run": false`) plans a
+pool's moves. It copies each volume's extent map under a separate read guard,
+captures the slabs' planning fields and published volume policies, and walks
+those copies without the manager or global read guards. The plan is read-only:
+per pool (role and slot size), from
 slabs above the mean fill to slabs below their share, never onto a dedicated
 or quarantined slab, keeping each volume's legs apart at its rung (and two legs
 of one extent never planned onto one slab). Parity volumes' extents stay. The
