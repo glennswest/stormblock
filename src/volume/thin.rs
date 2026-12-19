@@ -34,7 +34,7 @@ use super::fence;
 // Shared-leg resync can alter several volume maps at once. A seal must not
 // persist any one of those maps while the rewrite is in flight. Acquired
 // after the volume's own snap gate in both paths to preserve lock order.
-fn shared_map_seal_gate() -> &'static tokio::sync::RwLock<()> {
+pub(crate) fn shared_map_seal_gate() -> &'static tokio::sync::RwLock<()> {
     static GATE: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| tokio::sync::RwLock::new(()))
 }

@@ -8912,6 +8912,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
             fences.push(crate::volume::fence::exclusive(*dest).await);
         }
         let moves: std::collections::HashMap<_, _> = pairs.iter().map(|(src, dest, _)| (*dest, *src)).collect();
+        let _seal = crate::volume::thin::shared_map_seal_gate().read().await;
         let n = gem.write().await.rewrite_legs(&moves);
         drop(fences);
         n

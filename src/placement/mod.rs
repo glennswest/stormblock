@@ -671,6 +671,13 @@ impl PlacementEngine {
         let source_slab_id = old.slab_id;
         let source_slot_idx = old.slot_idx;
 
+        // Legacy callers already hold the GEM and registry write guards.
+        // Never wait for a seal behind those guards: seal persistence needs
+        // the GEM. Refuse this move and let its caller retry after sealing.
+        let _seal = crate::volume::thin::shared_map_seal_gate()
+            .try_read()
+            .map_err(|_| PlacementError::Busy { slab_id: source_slab_id, slot_idx: source_slot_idx })?;
+
         // No I/O on the slot while it is copied and the maps are rewritten
         // (#239): a write after the copy would be lost, and a read after the
         // source is freed reads a discarded slot. A caller holding the map
@@ -977,6 +984,7 @@ impl PlacementEngine {
                 Ok(pre) => pre,
                 Err(e) => return give_back(read_err(e.to_string())).await,
             };
+            let _seal = crate::volume::thin::shared_map_seal_gate().read().await;
             let mut g = gem.write().await;
             let mut r = registry.write().await;
             if pre.epoch != table.epoch() || pre.epoch % 2 != 0 {
@@ -1204,6 +1212,7 @@ impl PlacementEngine {
             if preread.len() != tables.len() {
                 continue;
             }
+            let _seal = crate::volume::thin::shared_map_seal_gate().read().await;
             let mut g = gem.write().await;
             let mut r = registry.write().await;
             if preread.iter().any(|(id, pre)| r.get(id).is_none_or(|s|
@@ -1295,6 +1304,7 @@ impl PlacementEngine {
         let unmapped = if zero.is_empty() {
             HashSet::new()
         } else {
+            let _seal = crate::volume::thin::shared_map_seal_gate().read().await;
             let mut g = gem.write().await;
             let done = g.unmap_legs_everywhere(&zero);
             drop(g);
@@ -2334,6 +2344,16 @@ mod tests {
         registry.add(slab_b);
 
         let engine = PlacementEngine::new();
+
+        // A caller holding the global map must fail promptly while a seal
+        // owns the shared-map fence, without changing the source mapping.
+        let seal = crate::volume::thin::shared_map_seal_gate().write().await;
+        assert!(matches!(
+            engine.migrate_extent(&mut gem, &mut registry, vol, 0, Some(slab_b_id)).await,
+            Err(PlacementError::Busy { .. })
+        ));
+        assert_eq!(gem.lookup(vol, 0).unwrap().slab_id, slab_a_id);
+        drop(seal);
 
         // Migrate extent to slab B
         let result = engine.migrate_extent(

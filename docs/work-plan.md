@@ -13,6 +13,11 @@
 
 ## #828 — fresh digest decisions (2026-12-19)
 
+- Placement's single-leg and window migrations, zero-unmap and flow-over
+  rollback can rewrite maps belonging to other sealed volumes. Publication
+  now holds the shared-map seal fence. Legacy moves that enter with map
+  guards already held take the fence without waiting and return busy while
+  sealing owns it; a regression checks the mapping is unchanged on refusal.
 - The surplus-leg audit found a gap between choosing an extra leg and the
   later global map removal. Resync now removes it under the same extent lock
   and slot fence, before another writer can change its ownership.
