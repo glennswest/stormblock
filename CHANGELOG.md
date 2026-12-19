@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #307, reopen configured drives and slabs with bounded parallel I/O, reuse each slab's occupied-slot scan during adoption, and run restore view scans concurrently. The management listener answers startup health with the drives still being scanned before the full API is activated; per-slab open times are logged.
 - **fix:** #793, rebuild and parity resync set newly allocated legs' share counts in pending memory, including counts changed by concurrent clones, then publish the slot table after releasing global guards. Rebuild no longer performs per-share table writes under the slab registry.
 - **fix:** #820 and #821, distinguish an absent erase word or boot outcome from a failed state-volume read. Full status, retry and the open last-outcome GET report an unreadable durable record as an error instead of falsely reporting no pending word or no outcome.
 - **fix:** #793, #826 and #827, retire idle detail-map comparison groups after 60 seconds so arbitrary snapshot `base` pairs do not retain map copies indefinitely; active pair and legs views continue refreshing.

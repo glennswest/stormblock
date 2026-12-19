@@ -2834,6 +2834,17 @@ slots:
 - **Reopening a slab:** 3.3 s per 1 PiB drive, which is reading its slot
   table.
 
+At engine restart, configured drives and their slab scans run with at most 64
+in flight. A slab's open reads its 4 KiB header and every committed slot-table
+entry to rebuild the free map; format 2 initially commits 1,048,576 entries
+(64 MiB of table) even on a 256 TiB empty drive, while a format-1 slab reads
+its entire table. Adoption reuses the occupied entries from that open scan
+instead of reading the table twice. Each successful slab open logs its elapsed
+milliseconds. The management port is already listening during discovery:
+`GET /api/v1/health` reports `status: starting` and the paths in
+`slabs_opening`; storage routes answer 503 until all slabs and volume records
+are adopted, then the same listener serves the full API.
+
 `tests/it/integration_emulated.rs` runs a mirror on three 256 TiB drives
 through a drive failure and a rebuild.
 

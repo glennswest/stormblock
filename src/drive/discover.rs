@@ -50,8 +50,12 @@ pub async fn slabs_in_partitions_why(dev: &Arc<dyn BlockDevice>) -> (Vec<FoundSl
     // the shape an appliance's parts store has — and looking only inside
     // partitions found nothing in it, so a store survived exactly as long as
     // the process that made it.
+    let started = std::time::Instant::now();
     match Slab::open(dev.clone()).await {
-        Ok(slab) => return (vec![FoundSlab { label: "the whole drive".to_string(), slab }], why),
+        Ok(slab) => {
+            tracing::info!(drive = %dev.id().path, slab = %slab.slab_id(), elapsed_ms = started.elapsed().as_millis(), "slab opened (#307)");
+            return (vec![FoundSlab { label: "the whole drive".to_string(), slab }], why);
+        }
         Err(e) => why.push(format!("the whole drive: {e}")),
     }
 
@@ -78,8 +82,12 @@ pub async fn slabs_in_partitions_why(dev: &Arc<dyn BlockDevice>) -> (Vec<FoundSl
                 continue;
             }
         };
+        let started = std::time::Instant::now();
         match Slab::open(Arc::new(part)).await {
-            Ok(slab) => found.push(FoundSlab { label, slab }),
+            Ok(slab) => {
+                tracing::info!(drive = %dev.id().path, partition = %label, slab = %slab.slab_id(), elapsed_ms = started.elapsed().as_millis(), "slab opened (#307)");
+                found.push(FoundSlab { label, slab });
+            }
             Err(err) => why.push(format!("{label}: {err}")),
         }
     }

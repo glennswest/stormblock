@@ -1280,10 +1280,17 @@ pub struct SlotView {
 impl SlotView {
     /// Read the tables `sources` name, with no lock held.
     pub async fn read(sources: Vec<super::super::drive::slab::ViewSource>) -> super::super::drive::DriveResult<SlotView> {
+        use futures_util::StreamExt;
         let mut slots = HashMap::new();
-        for src in sources {
-            for (idx, slot) in src.read().await? {
-                slots.insert(Leg::new(src.slab, idx), slot);
+        // A restart can have hundreds of slabs. Their table reads are
+        // independent; bound the in-flight scans and merge only complete
+        // results, leaving the caller's map untouched on an error (#307).
+        let mut reads = futures_util::stream::iter(sources)
+            .map(|src| async move { (src.slab, src.read().await) })
+            .buffer_unordered(64);
+        while let Some((slab, entries)) = reads.next().await {
+            for (idx, slot) in entries? {
+                slots.insert(Leg::new(slab, idx), slot);
             }
         }
         Ok(SlotView { slots })

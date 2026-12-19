@@ -1888,6 +1888,23 @@ pub async fn run() -> anyhow::Result<()> {
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    // The control port answers health during a long restart, before a slow
+    // shelf has finished opening. Storage routes stay unavailable until the
+    // complete set of slabs and volume records has been adopted (#307).
+    let startup_api = Arc::new(mgmt::StartupApi::new(device_paths.clone()));
+    let management_listener = tokio::net::TcpListener::bind(&config.management.listen_addr).await?;
+    let (management_started, management_ready) = tokio::sync::oneshot::channel();
+    tokio::spawn({
+        let state = state.clone();
+        let startup = startup_api.clone();
+        async move {
+            if let Err(e) = mgmt::start_early_management_server(state, startup, management_listener, management_started).await {
+                tracing::error!("Management API error: {e}");
+            }
+        }
+    });
+    management_ready.await.map_err(|_| anyhow::anyhow!("management listener failed before slab discovery"))?;
+
     // Collect the first volume device for target export
     let mut export_device: Option<Arc<dyn BlockDevice>> = None;
     // The drives to publish as NVMe namespaces, in config order, when the
@@ -1898,11 +1915,18 @@ pub async fn run() -> anyhow::Result<()> {
 
     // Phase 1: Open drives
     if !device_paths.is_empty() {
-        let mut results = Vec::with_capacity(device_paths.len());
-        for (path, secret) in device_paths.iter().zip(&device_secrets) {
-            let given = secret.is_some();
-            results.push((path.clone(), given, drive::open_one_drive_with_secret(path, secret.clone()).await));
-        }
+        use futures_util::StreamExt;
+        const OPEN_CONCURRENCY: usize = 64;
+        // Keep the configured order (the namespace order) while allowing
+        // independent drives to answer in parallel (#307).
+        let results: Vec<_> = futures_util::stream::iter(device_paths.iter().zip(&device_secrets))
+            .map(|(path, secret)| async move {
+                let given = secret.is_some();
+                (path.clone(), given, drive::open_one_drive_with_secret(path, secret.clone()).await)
+            })
+            .buffered(OPEN_CONCURRENCY)
+            .collect()
+            .await;
         let mut drives: Vec<Arc<dyn BlockDevice>> = Vec::new();
         for (path, dhchap, result) in results {
             match result {
@@ -1930,6 +1954,7 @@ pub async fn run() -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     tracing::error!("Failed to open {}: {}", path, e);
+                    startup_api.mark_scanned(&path);
                 }
             }
         }
@@ -1957,6 +1982,9 @@ pub async fn run() -> anyhow::Result<()> {
             drives.retain(|d| {
                 !claimed.iter().any(|c| std::ptr::addr_eq(Arc::as_ptr(c), Arc::as_ptr(d)))
             });
+            for drive in &claimed {
+                startup_api.mark_scanned(&drive.id().path);
+            }
         }
 
         // Drives that carry a slab: never formatted into an array (#165).
@@ -1979,8 +2007,19 @@ pub async fn run() -> anyhow::Result<()> {
             // volume from the first and dropped its legs on the rest — half of
             // a two-drive volume came back after a restart.
             let mut found = Vec::new();
-            for dev in &drives {
-                let on = crate::drive::discover::slabs_in_partitions(dev).await;
+            let scanned: Vec<_> = futures_util::stream::iter(drives.iter().cloned())
+                .map(|dev| {
+                    let startup = startup_api.clone();
+                    async move {
+                        let on = crate::drive::discover::slabs_in_partitions(&dev).await;
+                        startup.mark_scanned(&dev.id().path);
+                        on
+                    }
+                })
+                .buffered(OPEN_CONCURRENCY)
+                .collect()
+                .await;
+            for (dev, on) in drives.iter().zip(scanned) {
                 if !on.is_empty() {
                     holding_slabs.push(dev.clone());
                 }
@@ -2041,11 +2080,7 @@ pub async fn run() -> anyhow::Result<()> {
                 if let Err(e) = cluster_mgr.start(&state).await {
                     tracing::error!("Cluster start failed: {e}");
                 } else {
-                    // Store cluster manager in AppState
-                    // SAFETY: we have the only Arc reference at this point
-                    let state_mut = Arc::get_mut(&mut state)
-                        .expect("AppState has multiple references before cluster init");
-                    state_mut.cluster = Some(Arc::new(cluster_mgr));
+                    let _ = state.cluster.set(Arc::new(cluster_mgr));
                     tracing::info!("Cluster engine started");
                 }
             }
@@ -2271,16 +2306,9 @@ pub async fn run() -> anyhow::Result<()> {
         // keeps a weak reference, which `Arc::get_mut` above would refuse).
         state.start_scrub();
 
-        // Phase 6: Start management API. Last, so the router it builds sees
-        // everything above it.
-        tokio::spawn({
-            let state = state.clone();
-            async move {
-                if let Err(e) = mgmt::start_management_server(state).await {
-                    tracing::error!("Management API error: {e}");
-                }
-            }
-        });
+        // Phase 6: publish the full router on the listener that has answered
+        // startup health since before the slab scan.
+        mgmt::activate_management_server(state.clone(), &startup_api).await;
 
         if export_device.is_some() {
             tracing::info!("StormBlock ready, waiting for connections (Ctrl+C to stop)");
@@ -2404,7 +2432,7 @@ pub async fn run() -> anyhow::Result<()> {
             );
         }
         #[cfg(feature = "cluster")]
-        if let Some(ref _cluster_mgr) = state.cluster {
+        if state.cluster.get().is_some() {
             tracing::info!("Cluster shutdown initiated");
         }
         drop(reactor);

@@ -60,7 +60,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// GET /api/v1/cluster/nodes — list all cluster nodes.
 async fn list_nodes(State(state): State<Arc<AppState>>) -> Response {
-    let cluster = match &state.cluster {
+    let cluster = match state.cluster.get() {
         Some(c) => c,
         None => return ApiError::bad_request("cluster not enabled"),
     };
@@ -87,7 +87,7 @@ async fn get_node(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Response {
-    let cluster = match &state.cluster {
+    let cluster = match state.cluster.get() {
         Some(c) => c,
         None => return ApiError::bad_request("cluster not enabled"),
     };
@@ -115,7 +115,7 @@ async fn join_node(
     State(state): State<Arc<AppState>>,
     Json(req): Json<JoinRequest>,
 ) -> Response {
-    let cluster = match &state.cluster {
+    let cluster = match state.cluster.get() {
         Some(c) => c,
         None => return ApiError::bad_request("cluster not enabled"),
     };
@@ -172,7 +172,7 @@ async fn remove_node(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
 ) -> Response {
-    let cluster = match &state.cluster {
+    let cluster = match state.cluster.get() {
         Some(c) => c,
         None => return ApiError::bad_request("cluster not enabled"),
     };
@@ -194,7 +194,7 @@ async fn remove_node(
 
 /// GET /api/v1/cluster/status — cluster health summary.
 async fn cluster_status(State(state): State<Arc<AppState>>) -> Response {
-    let cluster = match &state.cluster {
+    let cluster = match state.cluster.get() {
         Some(c) => c,
         None => return ApiError::bad_request("cluster not enabled"),
     };
@@ -218,7 +218,7 @@ async fn handle_heartbeat(
     State(state): State<Arc<AppState>>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Response {
-    let cluster = match &state.cluster {
+    let cluster = match state.cluster.get() {
         Some(c) => c,
         None => return ApiError::bad_request("cluster not enabled"),
     };

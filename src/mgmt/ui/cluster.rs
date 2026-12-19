@@ -43,7 +43,7 @@ struct ClusterNodesTable {
 }
 
 pub async fn status_page(State(state): State<Arc<AppState>>) -> Response {
-    let cluster = match &state.cluster {
+    let cluster = match state.cluster.get() {
         Some(c) => c,
         None => {
             return shared::render(&ClusterPage {
@@ -93,7 +93,7 @@ pub async fn status_page(State(state): State<Arc<AppState>>) -> Response {
 }
 
 pub async fn nodes_table_partial(State(state): State<Arc<AppState>>) -> Response {
-    let cluster = match &state.cluster {
+    let cluster = match state.cluster.get() {
         Some(c) => c,
         None => return shared::render(&ClusterNodesTable { nodes: vec![] }),
     };

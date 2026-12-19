@@ -1,5 +1,19 @@
 # stormblock — work plan
 
+## #307 startup scale — 2026-12-19
+
+The engine now opens configured drives and their slabs with a 64-way bound,
+then merges the entire found set before volume adoption. The first restore
+view consumes each slab's occupied-slot scan when its table epoch has not
+changed; concurrent table-view reads cover different slabs. Per-slab timing
+is logged. The normal management listener binds before discovery and answers
+startup health with the paths being scanned, while non-health routes return
+503 until adoption and serving have completed. The startup-router regression
+checks the health list, route gate and full-router switch; the open-view
+regression checks an epoch change before restore. This is source work pending
+the batch's single `check.sh` and test round; the under-one-minute 160-drive
+target still requires a measured run.
+
 ## #821 acceptance follow-up — 2026-12-19
 
 The open, redacted erase-word outcome GET is complete on main at `fa252510`,

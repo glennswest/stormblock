@@ -746,6 +746,9 @@ pub struct Slab {
     /// The slot table, on the device, through a bounded page cache (#155):
     /// no per-slot record in memory beyond the free map and `pending`.
     table: Arc<super::slottable::SlotTable>,
+    /// Occupied entries from the open scan, consumed by the first restore
+    /// view so a restart does not read every table byte twice (#307).
+    opened_view: Arc<std::sync::Mutex<Option<(u64, Vec<(u64, Slot)>)>>>,
     free_count: u64,
     /// The committed part of the slot table (#363); the free map covers it.
     commit: Arc<Commit>,
@@ -1163,14 +1166,20 @@ pub struct ViewSource {
     table: Arc<super::slottable::SlotTable>,
     total: u64,
     pending: Arc<std::sync::Mutex<Pending>>,
+    opened_view: Arc<std::sync::Mutex<Option<(u64, Vec<(u64, Slot)>)>>>,
 }
 
 impl ViewSource {
     /// Every slot not free, as the engine has it now: the device's table
     /// with the entries changed in memory applied.
     pub async fn read(&self) -> DriveResult<Vec<(u64, Slot)>> {
+        let opened = self.opened_view.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let entries = match opened {
+            Some((epoch, slots)) if epoch == self.table.epoch() && epoch % 2 == 0 => slots,
+            _ => self.table.scan(self.total).await?,
+        };
         let mut map: std::collections::BTreeMap<u64, Slot> =
-            self.table.scan(self.total).await?.into_iter().collect();
+            entries.into_iter().collect();
         let p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         for (idx, slot) in &p.entries {
             if p.unpublished.contains(idx) || slot.state != SlotState::Free {
@@ -1418,6 +1427,7 @@ impl Slab {
             tier,
             free_bitmap,
             table,
+            opened_view: Default::default(),
             free_count: committed,
             commit,
             pending: Default::default(),
@@ -1449,8 +1459,9 @@ impl Slab {
         let mut free_bitmap = super::freemap::FreeMap::new(total_slots, true);
         let mut pending = Pending::default();
         let mut used = 0u64;
-        for (i, slot) in table.scan(total_slots as u64).await? {
-            let i = i as usize;
+        let opened = table.scan(total_slots as u64).await?;
+        for (i, slot) in &opened {
+            let i = *i as usize;
             if i >= total_slots {
                 continue;
             }
@@ -1475,6 +1486,7 @@ impl Slab {
             tier,
             free_bitmap,
             table,
+            opened_view: Arc::new(std::sync::Mutex::new(Some((0, opened)))),
             free_count,
             commit,
             pending: Arc::new(std::sync::Mutex::new(pending)),
@@ -2357,6 +2369,7 @@ impl Slab {
             table: self.table.clone(),
             total: self.commit.committed(),
             pending: self.pending.clone(),
+            opened_view: self.opened_view.clone(),
         }
     }
 
@@ -3221,6 +3234,20 @@ mod tests {
         assert_eq!(slab.shares(slot).await, 2);
         assert!(slab.set_pending_shares(slot, 0).is_err());
         assert_eq!(slab.shares(slot).await, 2);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn open_view_falls_back_when_the_table_changes_before_restore() {
+        let (dev, path) = create_slab_device(64 * 1024 * 1024).await;
+        let mut slab = Slab::format(dev.clone(), 64 * 1024, StorageTier::Hot).await.unwrap();
+        let slot = slab.allocate(VolumeId::new(), 0).await.unwrap();
+        drop(slab);
+        let mut reopened = Slab::open(dev).await.unwrap();
+        let view = reopened.view_source();
+        reopened.inc_ref(slot).await.unwrap();
+        let entries = view.read().await.unwrap();
+        assert_eq!(entries.iter().find(|(idx, _)| *idx == slot).unwrap().1.ref_count, 2);
         cleanup(&path);
     }
 

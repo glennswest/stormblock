@@ -474,7 +474,7 @@ pub struct AppState {
     #[cfg(feature = "iscsi")]
     pub luns_writer: std::sync::OnceLock<Arc<crate::mgmt::api::luns::LunsWriter>>,
     #[cfg(feature = "cluster")]
-    pub cluster: Option<Arc<crate::cluster::ClusterManager>>,
+    pub cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterManager>>,
 }
 
 impl AppState {
@@ -776,7 +776,7 @@ impl AppState {
             #[cfg(feature = "iscsi")]
             luns_writer: std::sync::OnceLock::new(),
             #[cfg(feature = "cluster")]
-            cluster: None,
+            cluster: std::sync::OnceLock::new(),
         }
     }
 }
@@ -938,8 +938,103 @@ async fn serve_connection<IO>(
     }
 }
 
-/// Start the management REST API server.
+/// Start the management REST API server after storage is ready.
 pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()> {
+    prepare_management(state.clone()).await;
+    let router = api::router(state.clone());
+    serve_management_server(state, router, None, None).await
+}
+
+/// Bind the normal management listener while slabs are still opening (#307).
+/// Until activation it answers only health and version; all storage and write
+/// routes return 503. The same listener and TLS settings serve the full router
+/// after activation, so there is no rebind gap or plain-HTTP exception.
+pub struct StartupApi {
+    full: std::sync::OnceLock<axum::Router>,
+    scanning: std::sync::Mutex<Vec<String>>,
+}
+
+impl StartupApi {
+    pub fn new(paths: Vec<String>) -> Self {
+        Self { full: std::sync::OnceLock::new(), scanning: std::sync::Mutex::new(paths) }
+    }
+
+    pub fn mark_scanned(&self, path: &str) {
+        self.scanning.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != path);
+    }
+}
+
+fn startup_router(startup: Arc<StartupApi>) -> axum::Router {
+    use axum::response::IntoResponse;
+    use tower::ServiceExt;
+    axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+        let startup = startup.clone();
+        async move {
+            if let Some(full) = startup.full.get() {
+                return full.clone().oneshot(req).await.unwrap();
+            }
+            if req.method() == axum::http::Method::GET && req.uri().path() == "/api/v1/health" {
+                let opening = startup.scanning.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let count = opening.len();
+                return axum::Json(serde_json::json!({
+                    "status": "starting", "service": "stormblock",
+                    "slabs_opening": opening, "slabs_opening_count": count,
+                })).into_response();
+            }
+            if req.method() == axum::http::Method::GET && req.uri().path() == "/api/v1/version" {
+                return axum::Json(serde_json::json!({
+                    "service": "stormblock", "version": crate::version::VERSION,
+                    "commit": crate::version::COMMIT,
+                })).into_response();
+            }
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error": "slabs are opening"}))).into_response()
+        }
+    }))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn startup_health_reports_pending_slabs_and_switches_to_full_router() {
+    use tower::ServiceExt;
+    let startup = Arc::new(StartupApi::new(vec!["drive-a".into(), "drive-b".into()]));
+    let router = startup_router(startup.clone());
+    let request = |path| axum::http::Request::builder()
+        .uri(path).body(axum::body::Body::empty()).unwrap();
+    let health = router.clone().oneshot(request("/api/v1/health")).await.unwrap();
+    assert_eq!(health.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(health.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["status"], "starting");
+    assert_eq!(body["slabs_opening_count"], 2);
+    assert_eq!(router.clone().oneshot(request("/api/v1/volumes")).await.unwrap().status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    startup.mark_scanned("drive-a");
+    let health = router.clone().oneshot(request("/api/v1/health")).await.unwrap();
+    let bytes = axum::body::to_bytes(health.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["slabs_opening"], serde_json::json!(["drive-b"]));
+    let full = axum::Router::new().route("/api/v1/volumes", axum::routing::get(|| async { "ready" }));
+    assert!(startup.full.set(full).is_ok());
+    let ready = router.oneshot(request("/api/v1/volumes")).await.unwrap();
+    assert_eq!(ready.status(), axum::http::StatusCode::OK);
+}
+
+pub async fn start_early_management_server(
+    state: Arc<AppState>, startup: Arc<StartupApi>, listener: TcpListener,
+    started: tokio::sync::oneshot::Sender<()>,
+) -> anyhow::Result<()> {
+    serve_management_server(state, startup_router(startup), Some(listener), Some(started)).await
+}
+
+pub async fn activate_management_server(state: Arc<AppState>, startup: &StartupApi) {
+    prepare_management(state.clone()).await;
+    let _ = startup.full.set(api::router(state.clone()));
+    if let Some(ctx) = state.serve.get() {
+        ctx.status.set(&ctx.status.mgmt_listening, true);
+    }
+}
+
+async fn prepare_management(state: Arc<AppState>) {
     api::volumes::start_read_table(state.clone()).await;
     // The content read cache, sized from the node's memory (#673).
     crate::volume::read_cache::start(&state.config.read_cache);
@@ -1000,6 +1095,13 @@ pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()>
         });
     }
 
+}
+
+async fn serve_management_server(
+    state: Arc<AppState>, router: axum::Router, listener: Option<TcpListener>,
+    started: Option<tokio::sync::oneshot::Sender<()>>,
+) -> anyhow::Result<()> {
+    let mut started = started;
     let listen_addr = &state.config.management.listen_addr;
 
     // The stall watchdog and its heartbeat (#269).
@@ -1019,11 +1121,10 @@ pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()>
         _ => None,
     });
 
-    // `api::router` carries `/metrics`, the web UI (feature `ui`) and the
-    // credential check over all of it.
-    let router = api::router(state.clone());
-
-    let listener = TcpListener::bind(listen_addr).await?;
+    let listener = match listener {
+        Some(listener) => listener,
+        None => TcpListener::bind(listen_addr).await?,
+    };
 
     // Beside it, what firmware asks (#524).
     if let Some(boot) = &state.config.management.boot_listen {
@@ -1080,6 +1181,7 @@ pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()>
         if let Some(ctx) = state.serve.get() {
             ctx.status.set(&ctx.status.mgmt_listening, true);
         }
+        if let Some(tx) = started.take() { let _ = tx.send(()); }
         serve_tls(listener, router, reloader).await?;
     } else {
         tracing::info!("Management API listening on {listen_addr} (HTTP)");
@@ -1092,6 +1194,7 @@ pub async fn start_management_server(state: Arc<AppState>) -> anyhow::Result<()>
         if let Some(ctx) = state.serve.get() {
             ctx.status.set(&ctx.status.mgmt_listening, true);
         }
+        if let Some(tx) = started.take() { let _ = tx.send(()); }
         // The peer's address on every request, for its log line (#365).
         axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await

@@ -1152,7 +1152,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let r = r.merge(cluster::router(state.clone()));
 
     #[cfg(feature = "cluster")]
-    let r = if let Some(ref cluster_mgr) = state.cluster {
+    let r = if let Some(cluster_mgr) = state.cluster.get() {
         r.merge(cluster_mgr.rpc_router())
     } else {
         r
