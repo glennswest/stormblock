@@ -29,6 +29,7 @@ pub mod extable;
 pub mod erase;
 pub mod bgio;
 pub mod digest;
+pub mod derived;
 #[cfg(test)]
 mod scheme_tests;
 pub mod holds;

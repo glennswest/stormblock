@@ -139,6 +139,9 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         /// how many seals wait for a digest. Read without waiting.
         #[serde(skip_serializing_if = "Option::is_none")]
         digests: Option<serde_json::Value>,
+        /// Disposable clones reseeded from their sealed goldens this boot
+        /// (#241). `/run` carries the count across boot-local's handover.
+        derived_reseeds: crate::volume::derived::Report,
         /// Volumes still here that lost mappings when they were restored or
         /// adopted, their slab not attached (#500): `extents` in all and
         /// `volumes` (id, name, extents). Such an extent reads as zeros. An
@@ -383,6 +386,7 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         },
         durability,
         digests,
+        derived_reseeds: crate::volume::derived::report(),
         lost_mappings,
         boot_mounts,
         service: "stormblock",

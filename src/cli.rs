@@ -809,6 +809,10 @@ enum SubCommand {
         /// stormcos's thin /var and /var/lib/containers volumes.
         #[arg(long = "writable")]
         writable: Vec<String>,
+        /// Disposable clone to verify against its sealed golden and reseed
+        /// on mismatch before export. Repeat for each derived volume (#241).
+        #[arg(long = "derived")]
+        derived: Vec<String>,
         /// After root is up, migrate the slab to this local disk in the
         /// background (zeroboot flow-over)
         #[arg(long)]
@@ -1518,6 +1522,9 @@ pub async fn run() -> anyhow::Result<()> {
         _ => false,
     };
     crate::logging::init(node);
+    if node {
+        crate::volume::derived::init();
+    }
     // Where a serving engine's code runs from (#805).
     if matches!(&cli.command, None | Some(SubCommand::AdoptUblk { .. }) | Some(SubCommand::BootLocal { .. })) {
         crate::selfimage::report();
@@ -1696,7 +1703,7 @@ pub async fn run() -> anyhow::Result<()> {
                 return handle_boot_claim(boothost, tag, namespace, *timeout_secs, token.as_deref()).await;
             }
             SubCommand::BootLocal {
-                slab, meta, volume, boot_config, image_store, writable, local_disk, local_tier,
+                slab, meta, volume, boot_config, image_store, writable, derived, local_disk, local_tier,
                 local_disk_force, system_disk, local_disk_id, system_disk_id, pair_disk, pair_disk_id, system_leg,
                 check,
             } => {
@@ -1707,6 +1714,7 @@ pub async fn run() -> anyhow::Result<()> {
                     boot_config,
                     image_store.as_deref(),
                     writable,
+                    derived,
                     local_disk.as_deref(),
                     local_tier,
                     *local_disk_force,
@@ -12074,6 +12082,7 @@ async fn handle_boot_local(
     boot_config: &str,
     image_store: Option<&str>,
     writable: &[String],
+    derived: &[String],
     local_disk: Option<&str>,
     local_tier: &str,
     local_disk_force: bool,
@@ -12295,6 +12304,10 @@ async fn handle_boot_local(
         }
         Vec::new()
     };
+
+    if !check {
+        crate::volume::derived::check_and_reseed(&mut mgr, derived).await?;
+    }
 
     let mut exports: Vec<(u32, String, Arc<dyn BlockDevice>)> = vec![(
         0,

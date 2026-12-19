@@ -253,14 +253,33 @@ const READ_AHEAD: usize = 4;
 /// lock held but the volume manager's, briefly, to find the volume, at the
 /// [`Pace`] asked.
 pub async fn compute(vm: &TrackedMutex<VolumeManager>, id: VolumeId, pace: Pace) -> anyhow::Result<Read> {
-    use crate::volume::bgio;
-    use futures::StreamExt;
     let (dev, extent_size, capacity, gem) = {
         let m = vm.lock().await;
-        let h = m.get_volume_handle(&id).ok_or_else(|| anyhow::anyhow!("volume {} is gone", id.0))?;
-        let dev: Arc<dyn BlockDevice> = h.clone();
-        (dev, h.extent_size(), h.capacity_bytes(), m.gem().clone())
+        digest_parts(&m, id)?
     };
+    compute_parts(dev, extent_size, capacity, gem, id, pace).await
+}
+
+/// Boot-local owns the manager before handing it to the server. Check a
+/// disposable clone there without wrapping the manager in another lock.
+pub async fn compute_at_boot(m: &VolumeManager, id: VolumeId) -> anyhow::Result<Read> {
+    let (dev, extent_size, capacity, gem) = digest_parts(m, id)?;
+    compute_parts(dev, extent_size, capacity, gem, id, Pace::Now).await
+}
+
+fn digest_parts(m: &VolumeManager, id: VolumeId) -> anyhow::Result<(Arc<dyn BlockDevice>, u64, u64, Arc<crate::lockwatch::TrackedRwLock<crate::volume::gem::GlobalExtentMap>>)> {
+    let h = m.get_volume_handle(&id).ok_or_else(|| anyhow::anyhow!("volume {} is gone", id.0))?;
+    let dev: Arc<dyn BlockDevice> = h.clone();
+    Ok((dev, h.extent_size(), h.capacity_bytes(), m.gem().clone()))
+}
+
+async fn compute_parts(
+    dev: Arc<dyn BlockDevice>, extent_size: u64, capacity: u64,
+    gem: Arc<crate::lockwatch::TrackedRwLock<crate::volume::gem::GlobalExtentMap>>,
+    id: VolumeId, pace: Pace,
+) -> anyhow::Result<Read> {
+    use crate::volume::bgio;
+    use futures::StreamExt;
     let rotational = dev.rotational();
     let _pin = gem.read().await.pin();
     crate::volume::gem::ensure_resident(&gem, id).await.map_err(|e| anyhow::anyhow!("loading its extent map: {e}"))?;

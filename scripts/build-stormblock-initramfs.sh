@@ -1279,6 +1279,7 @@ VOLUME=""
 OVERLAY=""
 IMAGE_STORE=""
 WRITABLE=""
+DERIVED=""
 MOUNTS=""
 NTP_MODE=""
 SYSTEM_NAMED=""
@@ -1354,6 +1355,7 @@ for param in $(cat /proc/cmdline); do
         # Writable thin volumes, comma-separated name:mount pairs, e.g.
         # rd.stormblock.writable=var-...:/var,containers-...:/var/lib/containers
         rd.stormblock.writable=*)    WRITABLE="${param#*=}" ;;
+        rd.stormblock.derived=*)     DERIVED="${param#*=}" ;;
         # Volumes this init mounts itself, for a PID 1 that is not systemd
         rd.stormblock.mount=*)       MOUNTS="${param#*=}" ;;
         stormblock.volume=*)         VOLUME="${param#*=}" ;;
@@ -5079,6 +5081,19 @@ if [ "$BOOT_MODE" = "local" ]; then
         IFS=$OIFS
     fi
 
+    # Only stormcos marks disposable clones. A derived name is checked and
+    # repaired by boot-local before the matching writable device is exported.
+    DERIVED_ARGS=""
+    if [ -n "$DERIVED" ]; then
+        OIFS=$IFS; IFS=,
+        for entry in $DERIVED; do
+            IFS=$OIFS
+            [ -n "$entry" ] && DERIVED_ARGS="$DERIVED_ARGS --derived $entry"
+            IFS=,
+        done
+        IFS=$OIFS
+    fi
+
     # Volumes this init **mounts**, rather than leaving to the real root's
     # init. `rd.stormblock.writable=` writes fstab, which only helps a node
     # whose PID 1 is systemd; a stormpump node never reads it, and its boot
@@ -7341,6 +7356,7 @@ $1|$_svp|$3"
         ${IMAGE_STORE:+--image-store "$IMAGE_STORE"} \
         ${VOLUME:+--volume "$VOLUME"} \
         $LEG_ARGS \
+        $DERIVED_ARGS \
         $WR_ARGS >> "$ENGINE_LOG" 2>&1 &
     ROOTDEV=/dev/ublkb0
     }
@@ -8403,6 +8419,7 @@ echo "           [rd.stormblock.hostnqn=<nqn>]  — the name firmware presented,
 echo "           [rd.stormblock.diskless=1]      — run from the appliance on purpose (otherwise a boot that takes no local drive stops, #427)"
 echo "           — claims boothost/<tag> and uses the namespace it names as the slab"
 echo "  local: root=/dev/ublkb0 rd.stormblock.slab=<dev-or-file-or-nvme-tcp://...> [rd.stormblock.meta=<dir>] [stormblock.volume=<uuid-or-name>]"
+echo "         [rd.stormblock.derived=<disposable-volume>,...] — verify and reseed clones against their sealed goldens before export"
 echo "         — a hook in /etc/stormblock/boot.d may answer this instead: see docs/boot-hooks.md,"
 echo "           and BOOT_HOOKS=\"/path/to/hook ...\" to install one into this image"
 echo "         [rd.stormblock.overlay=tmpfs[:SIZE]|<blockdev>]  — writable overlay over a read-only (erofs) root"
