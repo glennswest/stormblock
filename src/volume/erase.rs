@@ -391,7 +391,7 @@ pub async fn erase_one(job: &EraseJob) -> DriveResult<Outcome> {
                 Pass::Byte(b) => buf[..n].fill(*b),
                 Pass::Random => rng.fill_bytes(&mut buf[..n]),
             }
-            job.device.write(job.offset + done, &buf[..n]).await?;
+            crate::drive::write_exact(job.device.as_ref(), job.offset + done, &buf[..n]).await?;
             done += n as u64;
         }
         job.device.flush().await?;
@@ -406,7 +406,7 @@ pub async fn erase_one(job: &EraseJob) -> DriveResult<Outcome> {
                     Pass::Byte(b) => want[..n].fill(*b),
                     Pass::Random => rng.fill_bytes(&mut want[..n]),
                 }
-                job.device.read(job.offset + done, &mut buf[..n]).await?;
+                crate::drive::read_exact_uncached(job.device.as_ref(), job.offset + done, &mut buf[..n]).await?;
                 if buf[..n] != want[..n] {
                     return Err(DriveError::Other(anyhow::anyhow!(
                         "erase verify failed at byte {} of slot {} on slab {}",
@@ -433,6 +433,63 @@ mod tests {
     use crate::volume::VolumeManager;
 
     const MIB: u64 = 1024 * 1024;
+
+    /// Simulates a device that reports a short successful transfer, including
+    /// a verification read whose buffer happens to contain the right bytes.
+    struct ShortTransfers {
+        inner: Arc<dyn BlockDevice>,
+        mode: u8,
+        uncached: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockDevice for ShortTransfers {
+        fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn device_type(&self) -> DriveType { self.inner.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            self.inner.read(offset, buf).await
+        }
+        async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            self.uncached.store(true, Relaxed);
+            let n = self.inner.read_uncached(offset, buf).await?;
+            Ok(if self.mode == 2 { n - 1 } else { n })
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+            if self.mode == 1 {
+                self.inner.write(offset, &buf[..buf.len() / 2]).await
+            } else {
+                self.inner.write(offset, buf).await
+            }
+        }
+        async fn flush(&self) -> DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> { self.inner.discard(offset, len).await }
+    }
+
+    #[tokio::test]
+    async fn erase_rejects_short_writes_and_uncached_verification_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(dir.path().join("erase.bin").to_str().unwrap(), MIB)
+                .await.unwrap(),
+        );
+        for (mode, level, expected) in [(1, EraseLevel::Once, "short write"), (2, EraseLevel::Dod3, "short read")] {
+            let uncached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let job = EraseJob {
+                slab: crate::drive::slab::SlabId::new(),
+                slot: 0,
+                device: Arc::new(ShortTransfers { inner: inner.clone(), mode, uncached: uncached.clone() }),
+                offset: 0,
+                len: 4096,
+                level,
+                volume: VolumeId(uuid::Uuid::new_v4()),
+            };
+            let err = erase_one(&job).await.err().expect("short transfer must fail erase");
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(uncached.load(Relaxed), mode == 2);
+        }
+    }
 
     fn holds(raw: &[u8], pat: &[u8]) -> bool {
         raw.windows(pat.len()).any(|w| w == pat)

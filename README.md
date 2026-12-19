@@ -139,6 +139,9 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
 and cloned with a fresh filesystem UUID each time. Files are written into ext4
 volumes and read out of ext4 and XFS ones in userspace (`fio-ext4`,
 `fio-xfs`), with no mount.
+Unaligned thin-volume writes preserve the surrounding block bytes only after
+a complete read; padded writes and mapped-range zeroing report an error if a
+device transfer is short.
 
 **Images and boot.** `import` turns a raw, qcow2, VMDK or OVA image (or an
 ISO) into a sealed golden and reads the filesystems inside it. The golden is

@@ -24,8 +24,8 @@ where anyone holding the drive could read them.
 2. **The eraser overwrites it.** The eraser is a background task, started by
    the daemon and by `adopt-ublk`. It takes the slot in a batch of up to 16 and,
    with no lock held:
-   - writes each pass, with a device flush after each one;
-   - for the DoD levels, reads the last pass back and compares it;
+   - writes each pass completely, with a device flush after each one;
+   - for the DoD levels, reads the last pass back without a content cache and compares it; short writes or reads fail the erase, leaving the slot queued for retry;
    - discards the range afterwards, except on a spinning disk.
 3. **It is freed the ordinary way.** Its free entry is written, and the slot
    becomes reusable once that entry is durable (#171). A batch's free entries

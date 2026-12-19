@@ -3737,11 +3737,21 @@ impl ThinVolumeHandle {
         let span_end = (offset + buf.len() as u64).div_ceil(bs) * bs;
 
         let mut block = vec![0u8; (span_end - first) as usize];
-        self.read(first, &mut block).await?;
+        let read = self.read(first, &mut block).await?;
+        if read != block.len() {
+            return Err(DriveError::Other(anyhow::anyhow!(
+                "short padded read at {first}: read {read} of {} bytes", block.len()
+            )));
+        }
 
         let at = (offset - first) as usize;
         block[at..at + buf.len()].copy_from_slice(buf);
-        self.write_blocks(first, &block).await?;
+        let written = self.write_blocks(first, &block).await?;
+        if written != block.len() {
+            return Err(DriveError::Other(anyhow::anyhow!(
+                "short padded write at {first}: wrote {written} of {} bytes", block.len()
+            )));
+        }
 
         // The caller's length, not the padded one. A caller told it wrote 4096
         // when it supplied 1024 will treat three kilobytes of padding as data
@@ -4142,7 +4152,12 @@ impl BlockDevice for ThinVolumeHandle {
         for vext_idx in mapped {
             let pos = (vext_idx * self.slot_size).max(offset);
             let n = ((vext_idx + 1) * self.slot_size).min(end) - pos;
-            self.write(pos, &zeros[..n as usize]).await?;
+            let written = self.write(pos, &zeros[..n as usize]).await?;
+            if written != n as usize {
+                return Err(DriveError::Other(anyhow::anyhow!(
+                    "short zero write at {pos}: wrote {written} of {n} bytes"
+                )));
+            }
         }
         Ok(())
     }
@@ -4189,6 +4204,58 @@ mod tests {
     use crate::drive::filedev::FileDevice;
     use crate::drive::slab::Slab;
     use crate::raid::{RaidArray, RaidLevel};
+
+    struct ShortTransfers {
+        inner: Arc<dyn BlockDevice>,
+        mode: std::sync::atomic::AtomicU8,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockDevice for ShortTransfers {
+        fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
+        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            let n = self.inner.read(offset, buf).await?;
+            Ok(if self.mode.load(Ordering::Relaxed) == 1 { n - 1 } else { n })
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+            if self.mode.load(Ordering::Relaxed) == 2 {
+                self.inner.write(offset, &buf[..buf.len() / 2]).await
+            } else {
+                self.inner.write(offset, buf).await
+            }
+        }
+        async fn flush(&self) -> DriveResult<()> { self.inner.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> { self.inner.discard(offset, len).await }
+    }
+
+    #[tokio::test]
+    async fn padded_write_and_zeroing_reject_short_device_transfers() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(dir.path().join("thin.bin").to_str().unwrap(), 16 << 20)
+                .await.unwrap(),
+        );
+        let short = Arc::new(ShortTransfers { inner, mode: std::sync::atomic::AtomicU8::new(0) });
+        let slab = Slab::format(short.clone(), 1 << 20, StorageTier::Hot).await.unwrap();
+        let mut slabs = SlabRegistry::new();
+        slabs.add(slab);
+        let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(slabs));
+        let gem = Arc::new(crate::lockwatch::TrackedRwLock::new(GlobalExtentMap::new()));
+        let volume = ThinVolume::new("short-transfers".into(), 2 << 20, 1 << 20);
+        let handle = ThinVolumeHandle::new(volume, gem, registry, PlacementPolicy::default());
+        handle.write(0, &[0x5a; 4096]).await.unwrap();
+
+        short.mode.store(1, Ordering::Relaxed);
+        let err = handle.write(1, &[0x33; 512]).await.err().expect("short read must fail padded write");
+        assert!(err.to_string().contains("short read"), "{err}");
+
+        short.mode.store(2, Ordering::Relaxed);
+        let err = handle.write_zeroes(0, 4096).await.err().expect("short write must fail zeroing");
+        assert!(err.to_string().contains("short write"), "{err}");
+    }
 
     async fn setup_test_volume(
         slot_size: u64,

@@ -1,5 +1,12 @@
 # stormblock — work plan
 
+## #830 and #831 — complete erase and thin-volume transfers (2026-12-19)
+
+- [x] Erase passes require full writes; verification reads bypass caches and require full bytes before a slot is freed.
+- [x] Unaligned thin-volume writes require a full read and padded write; mapped-range zeroing requires every write to complete.
+- [x] Fault-injection regressions make short successful transfers fail both paths.
+- [ ] Run the batch build and request one image boot and one short test run.
+
 ## #820 — durable erase-word capture (2026-12-19)
 
 - The durable pending record retains superseded ids across replacements and
