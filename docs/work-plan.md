@@ -2,36 +2,21 @@
 
 ## Batch 2026-12-19: #834, #829, #830, #831, #832, #793
 
-- Fresh VM check on `6a402a9a` passed release compilation, all-target lint,
-  and initramfs shells. Rust tests: 1,883 passed, 16 failed. The compose
-  lockwatch regression now passes. The remaining boothost claim failure
-  identified a completion marker published ahead of its clone; the
-  corrective source orders durable clone publication before that marker.
-- The follow-up after build `35a188aa95` moves pallet/slab seal flushes
-  outside the manager and publishes background imports and claims after
-  persistence. The build compiled and passed clippy and shell checks; 1,877
-  of 1,899 Rust tests passed. The remaining test findings are being triaged.
-- The shared `22134e64f6` check compiled, passed all-target clippy and all
-  initramfs shell tests, then ran 1,899 Rust tests: 1,870 passed, 29 failed.
-  #831's short-transfer regression passed. The #793 failures exposed table
-  publication before deferred metadata persist and seal/import device flushes
-  under the manager lock; the follow-up source moves publication and sealing
-  across those boundaries. The other failures remain recorded by the build
-  service for the next validation batch.
-- **#834:** Main compilation and all-target clippy were restored and proved
-  on fresh build VM `614a5b149a`; the issue and its compiler follow-ups are
-  closed. The full nextest run found separate test failures for triage.
-- **#829, #830, #832:** Their production changes are on main. The shared
-  build compiled all test targets; the erase short-transfer and StormFS
-  commit regressions passed. Image and machine verification are asynchronous.
-- **#831:** The short-transfer test now uses a second volume for its short
-  write phase, because the short-read phase correctly fails the first
-  volume's only leg.
-- **#793:** A successful write now waits for its table publication, including
-  a second pass when another write lands during a refresh. GETs still use
-  the last complete table without global locks. Field acceptance remains
-  list p99 under 10 ms, no stormpump `STALLED`, and lockwatch proof on
-  pvetest2 and forge1.
+- **#834, #829, #830, #831, #832:** Source is on main and issues are closed.
+  Fresh VM check `0258414c10` compiled release and test targets and passed
+  all-target lint and initramfs shells. The clone/reset guard, erase short
+  transfer, thin short transfer, and StormFS slow slot-table regressions passed.
+- **#793:** Source through `4795c20a` publishes successful writes before
+  response, keeps GETs on an in-memory table, detaches seals and compose
+  flushes from the manager, and makes boothost claims publish their clone
+  before exposing `last_claim`. The compose/listing and boothost claim lock
+  regressions passed in check `0258414c10`. Field acceptance remains list
+  p99 under 10 ms with no stormpump `STALLED` or lockwatch stalls on pvetest2
+  and forge1; issue stays open. Short test run `e3b7b27a94` was queued on
+  pvetest1, and stage build `97bee145ce5f` was requested.
+- The full Rust suite on `0258414c10` ran 1,899 tests: 1,884 passed and
+  15 failed. The build service retains those failures for follow-up; this
+  batch does not claim a green full test suite.
 
 ## #834 — restore main compilation (2026-12-19)
 

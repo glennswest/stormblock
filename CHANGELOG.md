@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **test:** Fresh VM check `0258414c10` verified compilation, lint, shell checks and the clone/reset, erase, thin transfer, StormFS guard and compose/claim regressions for this batch; its full Rust suite still has 15 separate failures in the build record.
 - **fix:** #793 makes a boothost claim persist and publish its clone before exposing `last_claim`, and keeps ambiguity errors from the published volume table explicit about every matching id.
 - **fix:** #793 seals composed pallet and slab volumes without holding the volume manager across device flushes. Background imports and boothost claims publish the volume read table after their detached metadata persist; Kubernetes and v1 snapshot seals use the detached path as well. Tests that create volumes through the manager wait for the asynchronous read table before querying it.
 - **fix:** #793 publishes the volume table after the request tracker finishes its detached metadata persist, closing read-after-write 404s. API, import, golden, replication, stormdist and offline seals now flush data and persist the sealed record without holding the volume-manager mutex; a contended manager causes the seal to release its write gate and retry the flush. Integration digest and access checks use the API seal path they verify.
