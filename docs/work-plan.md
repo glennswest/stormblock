@@ -10,6 +10,11 @@
   The full-check finding showed replication reading a new peer snapshot's legs
   before its asynchronous publication; it now waits for that legs surface.
   The slow-claim test likewise waits for its seal's published GPT row.
+  Main `f54aa7f1` passed release compilation, all-target lint and initramfs
+  checks in `de79f859b2`; the two source-change integration failures from
+  `cc316abe11` pass. The full suite still reports 13 failures tracked by
+  #839. Image stage `909422901dbb` and short run `c12e66681f` were
+  requested. The pvetest2/forge1 field workload remains unverified.
   Running-node p99 and STALLED/lockwatch acceptance remains open.
 - Batch #793/#843 source on main `68f1ec1c` routes the raw compose API
   through detached persistence and takes slot-table prereads before global
