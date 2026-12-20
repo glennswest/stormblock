@@ -374,7 +374,7 @@ async fn resolve_volume_read(state: &AppState, key: &str) -> Option<VolumeId> {
         let id = VolumeId(id);
         return state.volume_presence.contains(&id).then_some(id);
     }
-    if let Some(table) = state.volume_read_table.latest() {
+    if let Some(table) = super::volumes::current_read_table(state).await {
         if let Some(id) = table.rows.iter()
             .find(|row| row["name"].as_str() == Some(key))
             .and_then(|row| row["id"].as_str())
