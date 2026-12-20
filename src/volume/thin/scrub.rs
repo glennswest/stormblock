@@ -9,6 +9,7 @@
 //!   down to two): reported and never guessed. An operator repairs it from a
 //!   leg of their choosing ([`ThinVolumeHandle::repair_extent_from`]).
 //! - **Parity:** reported, and rewritten from the data only when asked.
+//!
 //! A sealed volume is inspected but never repaired: its recorded content
 //! cannot be replaced by a vote or an operator-selected leg (#828).
 //!

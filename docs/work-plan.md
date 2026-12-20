@@ -7,6 +7,8 @@
 - [x] Forward `optimal_io_size` in the erase and thin-volume short-I/O test
   devices; collect golden legs before releasing the map guard; type the
   published volume alias map explicitly.
+- [x] Fix follow-on volume API, versioned commit and read-ahead test compile
+  errors and the all-target lint findings from the fresh VM build.
 - [ ] Run the pushed `check.sh` build, then resume the 14.20 image and test
   checks when the fresh build VM is available.
 

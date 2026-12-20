@@ -119,7 +119,7 @@ pub async fn volume_legs(
 
 /// The page of a volume's legs from extent `start`, at most `limit` extents.
 /// Read a complete published map and slab generation without engine locks.
-pub fn legs_of(
+fn legs_of(
     details: &super::volumes::PublishedDetails,
     id: VolumeId,
     extent_bytes: u64,

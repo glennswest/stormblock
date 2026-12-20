@@ -914,7 +914,7 @@ async fn review_namespace(
         return (Request::from_parts(parts, axum::body::Body::from(bytes)), ns);
     }
     let ns = super::namespaces::for_review(state, path, query.as_deref(), None,
-        method == &axum::http::Method::GET || method == &axum::http::Method::HEAD).await;
+        *method == axum::http::Method::GET || *method == axum::http::Method::HEAD).await;
     (req, ns)
 }
 

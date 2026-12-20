@@ -284,7 +284,7 @@ mod tests {
 
     #[tokio::test]
     async fn integrity_read_skips_prefetched_bytes() {
-        let (dev, path) = file(CHUNK);
+        let (dev, path) = file(CHUNK).await;
         dev.write(0, &[0x11; 4096]).await.unwrap();
         let ra = ReadAhead::new(dev.clone());
         ra.prefetch([0]).await.unwrap();
