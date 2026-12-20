@@ -468,8 +468,16 @@ async fn two_first_boot_claims_at_once_answer_in_seconds_on_a_slow_disk() {
     let c = reqwest::Client::new();
     let r = c.post(format!("{base}/api/v1/volumes/{release}/seal")).send().await.unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let r = c.get(format!("{base}/api/v1/volumes/{release}")).send().await.unwrap();
-    let v: serde_json::Value = r.json().await.unwrap();
+    // A successful seal queues publication; its GET can briefly show the
+    // previous generation while the background scan describes the GPT.
+    let v: serde_json::Value = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let r = c.get(format!("{base}/api/v1/volumes/{release}")).send().await.unwrap();
+            let v: serde_json::Value = r.json().await.unwrap();
+            if v["fs"]["kind"] == "gpt" { break v; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("sealed GPT appears in the published table");
     assert_eq!(v["fs"]["kind"], "gpt", "{v}");
     let r = c
         .post(format!("{base}/api/v1/synonyms"))

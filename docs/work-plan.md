@@ -7,6 +7,9 @@
   serve writes now queue the refresh and answer immediately; boothost claims
   still wait where a completion marker promises a visible clone. A regression
   holds the publisher refresh and checks the writer queue does not wait.
+  The full-check finding showed replication reading a new peer snapshot's legs
+  before its asynchronous publication; it now waits for that legs surface.
+  The slow-claim test likewise waits for its seal's published GPT row.
   Running-node p99 and STALLED/lockwatch acceptance remains open.
 - Batch #793/#843 source on main `68f1ec1c` routes the raw compose API
   through detached persistence and takes slot-table prereads before global

@@ -6,6 +6,7 @@
 
 ### 2026-12-20
 - **fix:** #793 queues the volume read-table refresh after successful management and serve writes instead of waiting for a full 10,000-volume scan before responding. Boothost claims retain publication ordering before their completion marker.
+- **fix:** #793 replication waits for a peer's newly created snapshot legs to appear in its asynchronous read table before copying; the slow-claim regression waits for the sealed GPT row's published generation.
 - **fix:** #793 and #843 route raw volume composition through the detached manager path, prepare legacy disk, pallet and replication shares before global extent-map and slab-registry write guards, and retry changed slot-table epochs off-lock. A slow slot-table regression covers raw composition. The batch also fixes Rust 2021 compilation and all-target lint findings (#846, #847).
 - **test:** Batch check `a9d0ebff47` passed release compilation, all-target lint, initramfs shells and the raw/disk composition guard regressions. Its full Rust suite reported 1,892 passes and 13 failures tracked by #839; short run `d2741be012` was queued on pvetest1.
 - **fix:** #841 and #842 finish failed composed-disk cleanup outside the volume manager, reject v2 metadata writes to an orphaned directory store during unseal, and exercise unseal against a slab with an embedded metadata region. The batch check found and fixed disk-compose compilation and lint errors (#844, #845).

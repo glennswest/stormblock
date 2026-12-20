@@ -163,7 +163,25 @@ pub async fn copy_writable(
 ) -> Result<Copied, String> {
     let name = snapshot_name(&v.id, now());
     let snap = peer_snapshot(c, base, &v.id, &name).await?;
-    let r = copy_one(state, c, base, &as_snapshot(v, &snap), None, &std::sync::RwLock::new(Donors::default()), pace, hooks).await;
+    // The peer publishes its volume read table after acknowledging the
+    // snapshot. Wait for the exact legs surface the copy needs, so a slow
+    // table refresh cannot turn a durable snapshot into a spurious 404.
+    let ready = async {
+        let url = format!("{base}/api/v1/volumes/{snap}/legs?start=0&limit=1");
+        loop {
+            let r = c.get(&url).send().await.map_err(|e| format!("{url}: {e}"))?;
+            match r.status().as_u16() {
+                200 => break Ok(()),
+                404 | 503 => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                code => break Err(format!("{url}: HTTP {code}")),
+            }
+        }
+    };
+    let r = match tokio::time::timeout(std::time::Duration::from_secs(30), ready).await {
+        Ok(Ok(())) => copy_one(state, c, base, &as_snapshot(v, &snap), None, &std::sync::RwLock::new(Donors::default()), pace, hooks).await,
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(format!("the peer did not publish snapshot {snap} within 30 seconds")),
+    };
     match peer_drop(c, base, &snap).await {
         Ok(()) => r,
         Err(e) => {
