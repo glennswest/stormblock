@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **test:** #852 passed fresh-VM `sh check.sh` at `b634eb27` (job `92f1f4887e`): release compile, all-target Clippy, initramfs checks, 1,907 Rust tests and runtime tests. Short node run `00e26d3b10` is queued; the image stage still selects stale source (stormcentral#2352).
 - **fix:** #852 builds legacy metadata-slab durability reports from a detached snapshot, so cold extent-map paging, per-slab scans and record encoding do not hold the volume manager; a mixed-format slow-pager regression guards manager progress.
 - **test:** #793 read-projection follow-up `5ddd5a53` passed fresh-VM `sh check.sh` job `11cd06f021`: release compilation, all-target Clippy, initramfs checks, 1,906/1,906 Rust tests, and runtime tests. The image stage still selects an older source (stormcentral#2352), and pvetest2/forge1 workload acceptance remains unverified.
 - **fix:** #793 moves Kubernetes volume list and detail projections to the published catalog, releases the manager before a sealed volume source reads its name, and keeps format-v2 durability scans outside the manager; sealed digest GETs verify against the published handle after reading. Kubernetes PATCH replies and the apiserver reconciler wait for their own published generation. A lock-held regression covers the Kubernetes list and detail routes.
