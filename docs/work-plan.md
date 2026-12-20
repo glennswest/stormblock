@@ -17,6 +17,13 @@
 
 ## #793 field acceptance — 2026-12-20
 
+- This pass addresses the remaining #851 source hold as part of #793: detach
+  a record-input view under a short manager guard, then do cold-map paging,
+  legacy encoding and format migration after releasing it. Keep concurrent
+  detached record builds in generation order and preserve the published
+  catalog's ordering. Add a slow metadata regression, then run one full
+  fresh-VM check and one node test round. Field acceptance on pvetest2 and
+  forge1 still needs the current image and concurrent workload evidence.
 - This source audit also found Kubernetes volume GETs taking the manager for
   full inventory projections, sealed-source setup awaiting a name under the
   manager, and background format-v2 durability scans holding it. These now
