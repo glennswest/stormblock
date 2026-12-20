@@ -414,7 +414,9 @@ trusted keys (rotation, one per release line) picks the right one.
   requests can continue while a GPT device is slow. Source slot entries are
   read before composition takes the global extent-map and slab-registry write
   guards; a changed table is reread before sharing its slots. Source volumes
-  are held against deletion until the disk composition completes.
+  are held against deletion until the disk composition completes. If GPT
+  readback fails, deletion writes freed slot entries and persists the removal
+  after the volume manager is released.
 - Pallet listings carry `signature`: `unsigned`, `ed25519:<key id>` or
   `malformed: …`.
 

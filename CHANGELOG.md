@@ -4,6 +4,9 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-20
+- **fix:** #841 and #842 finish failed composed-disk cleanup outside the volume manager, reject v2 metadata writes to an orphaned directory store during unseal, and exercise unseal against a slab with an embedded metadata region. The batch check found and fixed disk-compose compilation and lint errors (#844, #845).
+
 ### 2026-12-19
 - **fix:** #793 and #843 prepare composed volumes' source slot entries before taking global extent-map and slab-registry write guards, retry stale table epochs off-lock, and apply share counts in memory; detached metadata persistence writes them after releasing the guards. Source holds prevent a concurrent delete while composition runs.
 - **fix:** #793, #841 and #842 move API disk composition's GPT golden writes, seal flushes and GPT/pallet readback, and API unseal's durable record write, outside the volume-manager mutex. Unseal keeps the write gate closed until persistence finishes and restores the seal and digest on failure. Slow-device and failed-persist regressions cover the manager boundary.

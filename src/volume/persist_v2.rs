@@ -792,14 +792,10 @@ async fn apply_store(b: &Batch, state: &Arc<std::sync::Mutex<V2State>>) -> std::
     // A cached directory store can outlive its pathname after the data
     // directory is moved or replaced. A successful write to that orphaned
     // file is not a durable record the next start can find.
-    if g.is_some() {
-        if let Opener::Dir(path) = &b.opener {
-            if !path.is_file() {
-                return Err(std::io::Error::other(format!(
-                    "metadata store {} is no longer a regular file", path.display()
-                )));
-            }
-        }
+    if g.is_some() && let Opener::Dir(path) = &b.opener && !path.is_file() {
+        return Err(std::io::Error::other(format!(
+            "metadata store {} is no longer a regular file", path.display()
+        )));
     }
     if g.is_none() {
         *g = Some(b.opener.open().await?);

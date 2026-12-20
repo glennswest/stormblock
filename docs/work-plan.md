@@ -10,12 +10,17 @@
   readback.
 - The API disk composition path now plans under the volume manager, then
   mints and seals GPT goldens and reads back GPT and pallet contents without
-  holding it (#841). A composition gate prevents duplicate golden minting.
+  holding it (#841). Failed composition also finishes slot-table writes and
+  persists deletion after releasing the manager. A composition gate prevents
+  duplicate golden minting.
 - The API and Kubernetes unseal paths keep writes gated until the unsealed
   record is durable, but release the manager for device I/O; a failed record
-  restores the seal and digest (#842). Slow-device and failed-record tests
+  restores the seal and digest (#842). A cached v2 directory file must still
+  have its pathname when a new record is written; writing to an orphaned
+  file cannot count as persistence. Slow-device and failed-record tests
   cover these paths.
-- Source is awaiting the build and review lockdown to lift. #793 remains
+- #841 and #842 source is on main through `77d39e8d`; the batch check is in
+  progress. #793 remains
   open for live pvetest2/forge1 list p99, STALLED and lockwatch proof. The
   test outcomes and image stage from the earlier batch remain asynchronous.
 
