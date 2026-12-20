@@ -119,6 +119,10 @@ A volume's placement is visible per slab and per drive (`placement` on
 `GET /api/v1/volumes/{id}`, #136, and `?placement=true` on the list); the
 console's stormblock plugin reads it for its Volumes view (stormconsole#29,
 closed).
+Volume listing and placement GETs use the latest complete in-memory table.
+Successful API mutations wait for their requested table publication before
+answering; concurrent mutations arriving during a refresh cause another
+publication pass. Readers do not take the volume-manager or extent-map lock.
 
 ### Failure domains
 

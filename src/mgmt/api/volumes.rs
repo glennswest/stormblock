@@ -466,6 +466,9 @@ pub struct ReadTable {
     latest: std::sync::RwLock<Option<Arc<PublishedVolumes>>>,
     started: std::sync::atomic::AtomicBool,
     queued: std::sync::atomic::AtomicBool,
+    requested: std::sync::atomic::AtomicU64,
+    completed: std::sync::atomic::AtomicU64,
+    publish_done: tokio::sync::Notify,
     ready: tokio::sync::Notify,
     refresh: tokio::sync::Mutex<()>,
     detail_interest: std::sync::Mutex<std::collections::HashMap<Vec<VolumeId>, std::time::Instant>>,
@@ -692,8 +695,8 @@ async fn refresh_details(state: &Arc<AppState>) -> Result<(), String> {
 }
 
 /// API mutations request a fresh table after their engine critical section.
-/// The publisher continues if the bounded wait expires; a list still reads
-/// the last complete version while that work is in flight.
+/// The write response waits for its publication, while reads always use the
+/// last complete table without waiting for the publisher.
 pub(crate) async fn publish_after_write(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
@@ -709,14 +712,36 @@ pub(crate) async fn publish_after_write(
 
 /// Coalesce writer notifications from the management and serving APIs.
 pub(crate) async fn request_read_table_publish(state: Arc<AppState>) {
+    let ticket = state.volume_read_table.requested.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if !state.volume_read_table.queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        let (done, wait) = tokio::sync::oneshot::channel();
+        let publisher = state.clone();
         tokio::spawn(async move {
-            let _ = refresh_read_table(&state).await;
-            state.volume_read_table.queued.store(false, std::sync::atomic::Ordering::SeqCst);
-            let _ = done.send(());
+            let state = publisher;
+            loop {
+                let target = state.volume_read_table.requested.load(std::sync::atomic::Ordering::SeqCst);
+                if let Err(e) = refresh_read_table(&state).await {
+                    tracing::warn!("volume read table after write: {e}");
+                }
+                state.volume_read_table.completed.store(target, std::sync::atomic::Ordering::SeqCst);
+                state.volume_read_table.publish_done.notify_waiters();
+                if state.volume_read_table.requested.load(std::sync::atomic::Ordering::SeqCst) == target {
+                    state.volume_read_table.queued.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if state.volume_read_table.requested.load(std::sync::atomic::Ordering::SeqCst) == target
+                        || state.volume_read_table.queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
         });
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), wait).await;
+    }
+    // Register before checking the counter, so a publisher completion cannot
+    // fall between the check and the notification subscription.
+    loop {
+        let notified = state.volume_read_table.publish_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if state.volume_read_table.completed.load(std::sync::atomic::Ordering::SeqCst) >= ticket { break; }
+        notified.await;
     }
 }
 

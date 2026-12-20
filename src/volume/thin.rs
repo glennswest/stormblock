@@ -4246,15 +4246,22 @@ mod tests {
         let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(slabs));
         let gem = Arc::new(crate::lockwatch::TrackedRwLock::new(GlobalExtentMap::new()));
         let volume = ThinVolume::new("short-transfers".into(), 2 << 20, 1 << 20);
-        let handle = ThinVolumeHandle::new(volume, gem, registry, PlacementPolicy::default());
+        let handle = ThinVolumeHandle::new(volume, gem.clone(), registry.clone(), PlacementPolicy::default());
+        // A failed short read marks this handle's only leg unusable. Test the
+        // write failure on an independent mapped extent instead.
+        let zero_handle = ThinVolumeHandle::new(
+            ThinVolume::new("short-zeroing".into(), 2 << 20, 1 << 20),
+            gem, registry, PlacementPolicy::default(),
+        );
         handle.write(0, &[0x5a; 4096]).await.unwrap();
+        zero_handle.write(0, &[0x5a; 4096]).await.unwrap();
 
         short.mode.store(1, Ordering::Relaxed);
         let err = handle.write(1, &[0x33; 512]).await.expect_err("short read must fail padded write");
         assert!(err.to_string().contains("short read"), "{err}");
 
         short.mode.store(2, Ordering::Relaxed);
-        let err = handle.write_zeroes(0, 4096).await.expect_err("short write must fail zeroing");
+        let err = zero_handle.write_zeroes(0, 4096).await.expect_err("short write must fail zeroing");
         assert!(err.to_string().contains("short write"), "{err}");
     }
 

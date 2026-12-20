@@ -1,5 +1,22 @@
 # stormblock — work plan
 
+## Batch 2026-12-19: #834, #829, #830, #831, #832, #793
+
+- **#834:** Main compilation and all-target clippy were restored and proved
+  on fresh build VM `614a5b149a`; the issue and its compiler follow-ups are
+  closed. The full nextest run found separate test failures for triage.
+- **#829, #830, #832:** Their production changes are on main. The shared
+  build compiled all test targets; the erase short-transfer and StormFS
+  commit regressions passed. Image and machine verification are asynchronous.
+- **#831:** The short-transfer test now uses a second volume for its short
+  write phase, because the short-read phase correctly fails the first
+  volume's only leg.
+- **#793:** A successful write now waits for its table publication, including
+  a second pass when another write lands during a refresh. GETs still use
+  the last complete table without global locks. Field acceptance remains
+  list p99 under 10 ms, no stormpump `STALLED`, and lockwatch proof on
+  pvetest2 and forge1.
+
 ## #834 — restore main compilation (2026-12-19)
 
 - [x] Close both erase-word regression delimiters from the master's

@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #793 makes successful API writes wait for their requested published volume generation, so a following GET sees the completed mutation while GETs continue reading the in-memory table without global locks. Coalesced writes that arrive during a refresh request another pass. #831 separates short-read and short-write fault injection so a failed leg in the first case cannot mask the second.
 - **fix:** #834 restores compilation of the erase-word, short-transfer, golden-slot, versioned-commit and volume API paths, clears all-target lint and read-ahead test compile errors, and makes the system-data shell test check record changes without depending on earlier timestamp collisions. Fresh VM build `614a5b149a` confirmed release compilation, all-target clippy and initramfs shell tests; nextest failures remain under test-failure triage.
 - **fix:** #832 moves StormFS chunk allocation, free and versioned-commit slot-table I/O outside global write guards; slab capacity expansion checks complete zeroing and header writes before publishing capacity. A gated slow-device regression checks unrelated extent-map and registry readers through each operation.
 - **fix:** #828 rejects short metadata v2 superblock, log and tree writes before publishing a durable seal record; recovery refuses unreadable superblocks, log records and tree pages instead of treating a short transfer as an unformatted store or a torn tail.
