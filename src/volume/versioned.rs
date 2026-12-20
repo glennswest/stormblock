@@ -312,7 +312,7 @@ pub async fn commit(
     loop {
         let (target, incoming) = {
             let g = gem.read().await;
-            let target: Vec<_> = (first..last).map(|v| g.lookup(req.volume, v).cloned()).collect();
+            let target: Vec<_> = (first..last).map(|v| g.lookup(req.volume, v)).collect();
             let incoming = if let Some(s) = &req.staged {
                 let staged_first = s.offset / req.slot_size;
                 let mut found = Vec::with_capacity((last - first) as usize);
@@ -350,10 +350,10 @@ pub async fn commit(
 
         let mut g = gem.write().await;
         let mut reg = registry.write().await;
-        let unchanged = (first..last).zip(&target).all(|(v, loc)| same_location(g.lookup(req.volume, v), loc.as_ref()))
+        let unchanged = (first..last).zip(&target).all(|(v, loc)| same_location(g.lookup(req.volume, v).as_ref(), loc.as_ref()))
             && req.staged.as_ref().is_none_or(|s| {
                 let start = s.offset / req.slot_size;
-                incoming.iter().enumerate().all(|(i, (_, loc))| same_location(g.lookup(s.volume, start + i as u64), Some(loc)))
+                incoming.iter().enumerate().all(|(i, (_, loc))| same_location(g.lookup(s.volume, start + i as u64).as_ref(), Some(loc)))
             });
         if !unchanged {
             continue;

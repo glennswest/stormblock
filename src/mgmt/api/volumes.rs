@@ -1503,7 +1503,7 @@ async fn create_volume(
             Some(h) => h.allocated().await,
             None => 0,
         };
-        let d = describe(&vm, &vol_id).await;
+        let d = describe(&vm, &vol_id, None).await;
         let resp = VolumeResponse {
             placement: None,
             usage: Default::default(),
@@ -1988,7 +1988,7 @@ async fn seal_volume(
     let mut vm = state.volume_manager.lock().await;
     match vm.seal_volume_checked(vol_id, fs).await {
         Ok(()) => {
-            let d = describe(&vm, &vol_id).await;
+            let d = describe(&vm, &vol_id, None).await;
             drop(vm);
             // Its sealer, and the builder's provenance with it (#816). A
             // seal of a volume sealed already keeps who sealed it first;
@@ -2109,7 +2109,7 @@ async fn volume_digest(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
-    let (vol_id, row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
+    let (vol_id, _row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
     let dev: Arc<dyn BlockDevice> = h.clone();
     if !h.is_sealed() {
         return ApiError::conflict(format!(
@@ -2567,7 +2567,7 @@ async fn clone_volume(
             if req.owner.is_some() {
                 let _ = vm.set_owner(c.volume_id, req.owner.clone()).await;
             }
-            let d = describe(&vm, &c.volume_id).await;
+            let d = describe(&vm, &c.volume_id, None).await;
             let allocated = match vm.get_volume_handle(&c.volume_id) {
                 Some(h) => h.allocated().await,
                 None => 0,
@@ -3581,7 +3581,7 @@ async fn create_snapshot(
             let handle = vm.get_volume_handle(&snap_id).unwrap();
             let allocated = handle.allocated().await;
             let vsize = handle.capacity_bytes();
-            let d = describe(&vm, &snap_id).await;
+            let d = describe(&vm, &snap_id, None).await;
             let resp = VolumeResponse {
                 placement: None,
                 usage: Default::default(),
@@ -3675,7 +3675,7 @@ async fn resize_volume(
             let name = handle.name().await;
             let allocated = handle.allocated().await;
             let vsize = handle.capacity_bytes();
-            let d = describe(&vm, &vol_id).await;
+            let d = describe(&vm, &vol_id, None).await;
             let resp = VolumeResponse {
                 placement: None,
                 usage: Default::default(),

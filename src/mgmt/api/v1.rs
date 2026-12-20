@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::drive::BlockDevice;
 use crate::mgmt::ublk_export::{should_offer_ublk, WantTransport};
 use crate::mgmt::AppState;
+use crate::volume::catalog::VolumeView;
 use crate::volume::VolumeId as EngineVolumeId;
 
 pub type Epoch = u64;

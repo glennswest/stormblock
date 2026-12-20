@@ -140,7 +140,8 @@ async fn published_volume_geometry(state: &AppState, volume: VolumeId) -> Result
     let Some(handle) = state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&volume)) else {
         return Err(ApiError::not_found(format!("volume {} not found", volume.0)));
     };
-    Ok((handle.lock().await.slot_size(), handle.capacity_bytes()))
+    let slot_size = handle.lock().await.slot_size();
+    Ok((slot_size, handle.capacity_bytes()))
 }
 
 // ---- allocate -----------------------------------------------------------

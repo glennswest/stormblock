@@ -1463,7 +1463,7 @@ async fn claim_boothost(
     // something this tag has booted.
     let clone_name = format!("{BOOTHOST_NS}-{tag}");
     let clone_names: Vec<String> = names.iter().map(|n| format!("{BOOTHOST_NS}-{n}")).collect();
-    let predecessors: Vec<VolumeId> = super::volumes::current_inventory(state).await
+    let predecessors: Vec<VolumeId> = super::volumes::current_inventory(&state).await
         .into_iter()
         .filter(|(_, name, _, _)| clone_names.contains(name))
         .map(|(id, ..)| id)
