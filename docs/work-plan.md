@@ -9,8 +9,11 @@
   remain available during its table write. Build `9a1a6d8189` found three
   Rust 2021 compile errors; `6f659b9d` fixes them. Build `4c526c52a9`
   compiled the release target but found six all-target lint findings in the
-  new disk-share code; the final code fix addresses them. The pvetest2/forge1
-  list p99, stormpump `STALLED`
+  new disk-share code; `5d7a97cc` addresses them. Build `7116a126bf` then
+  passed release compilation, clippy and initramfs shells, and ran 1,905 Rust
+  tests (1,892 pass, 13 fail). One new slow-device test had no persistence
+  slab configured; its fixture is corrected for the next full check. The
+  other failures are tracked by #839. The pvetest2/forge1 list p99, stormpump `STALLED`
   and lockwatch workload proof for #793 remains unverified.
 - #843 follows the same disk path: composed source slots are preread outside
   the global extent-map and slab-registry guards; stale entries are retried

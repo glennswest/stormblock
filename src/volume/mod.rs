@@ -6484,10 +6484,12 @@ mod redundancy_tests {
         });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         dev.below.store(slab.data_offset(), SeqCst);
+        let slab_id = slab.slab_id();
         let mut manager = VolumeManager::new(slot);
         manager.add_slab(slab).await;
         let member = manager.create_volume_any("member", slot).await.unwrap();
         manager.get_volume_handle(&member).unwrap().write(0, &[3; 4096]).await.unwrap();
+        manager.persist_to_slab(slab_id);
         let gem = manager.gem.clone();
         let registry = manager.registry.clone();
         let vm = Arc::new(crate::lockwatch::TrackedMutex::new(manager));
