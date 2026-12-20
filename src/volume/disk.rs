@@ -296,6 +296,19 @@ struct DiskPlan {
     tail: Vec<u8>,
 }
 
+struct DiskSourceHolds {
+    holds: crate::volume::holds::ServeHolds,
+    sources: Vec<VolumeId>,
+}
+
+impl Drop for DiskSourceHolds {
+    fn drop(&mut self) {
+        for id in &self.sources {
+            self.holds.release(id.0, "disk composition");
+        }
+    }
+}
+
 impl VolumeManager {
     /// Compose a pallet as a sealed volume, sharing its members' slots.
     ///
@@ -591,8 +604,17 @@ impl VolumeManager {
         // The golden names identify a layout. Only one caller may mint a
         // missing pair; this gate never holds the volume-manager mutex.
         let _compose = COMPOSE_DISK_GATE.lock().await;
-        let DiskPlan { spec, laid, slot, lba, total, gpt, disk_guid, parts, layout_hex, role, head_name, tail_name, head, tail } =
-            vm.lock().await.plan_disk(spec).await?;
+        let (plan, _source_holds) = {
+            let manager = vm.lock().await;
+            let plan = manager.plan_disk(spec).await?;
+            let holds = manager.holds();
+            let sources: Vec<VolumeId> = plan.laid.iter().map(|l| l.volume).collect();
+            for id in &sources {
+                holds.hold(id.0, "disk composition");
+            }
+            (plan, DiskSourceHolds { holds, sources })
+        };
+        let DiskPlan { spec, laid, slot, lba, total, gpt, disk_guid, parts, layout_hex, role, head_name, tail_name, head, tail } = plan;
         let mut minted = false;
         let head_id = match {
             let m = vm.lock().await;

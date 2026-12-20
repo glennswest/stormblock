@@ -2574,7 +2574,18 @@ impl VolumeManager {
         declared_size: Option<u64>,
         placements: &[(VolumeId, u64)],
     ) -> Result<VolumeId, VolumeError> {
-        let (components, extent_size, gem, registry) = {
+        struct SourceHolds {
+            holds: holds::ServeHolds,
+            ids: Vec<VolumeId>,
+        }
+        impl Drop for SourceHolds {
+            fn drop(&mut self) {
+                for id in &self.ids {
+                    self.holds.release(id.0, "disk composition");
+                }
+            }
+        }
+        let (components, extent_size, gem, registry, _source_holds) = {
             let manager = vm.lock().await;
             manager.refuse_if_undurable().await?;
             let mut components = Vec::with_capacity(placements.len());
@@ -2595,7 +2606,12 @@ impl VolumeManager {
                     "the components have different extent sizes ({many:?}): a composition shares their extents"
                 ))),
             };
-            (components, extent_size, manager.gem.clone(), manager.registry.clone())
+            let holds = manager.holds();
+            let ids: Vec<VolumeId> = placements.iter().map(|(id, _)| *id).collect();
+            for id in &ids {
+                holds.hold(id.0, "disk composition");
+            }
+            (components, extent_size, manager.gem.clone(), manager.registry.clone(), SourceHolds { holds, ids })
         };
         for component in &components {
             gem::ensure_resident(&gem, component.source).await
@@ -6343,6 +6359,8 @@ mod redundancy_tests {
         assert!(vm.try_lock().is_ok(), "slot-table read does not hold the volume manager");
         assert!(gem.try_read().is_ok(), "slot-table read does not hold the extent map");
         assert!(registry.try_read().is_ok(), "slot-table read does not hold the slab registry");
+        assert!(matches!(vm.lock().await.delete_volume(member).await, Err(VolumeError::InUse { .. })),
+            "a source cannot be deleted while its map is being composed");
         hit.store(false, SeqCst);
         hang.store(true, SeqCst);
         dev.read_hang.store(false, SeqCst);
