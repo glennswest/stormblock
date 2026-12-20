@@ -821,7 +821,7 @@ impl VolumeManager {
             let mut guid = disk_guid;
             if spec.fresh_guid {
                 guid = Uuid::new_v4();
-                crate::fs::disk::stamp_gpt(&dev, lba64, guid).await.map_err(VolumeError::Drive)?;
+                crate::fs::disk::stamp_gpt(&dev, lba as u64, guid).await.map_err(VolumeError::Drive)?;
                 written = 2 * slot;
             }
             // Read the table back through the map, and each pallet's manifest

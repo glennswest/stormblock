@@ -4424,7 +4424,7 @@ async fn compose_disk(
         Err(e) => return ApiError::bad_request(e),
     };
 
-    let mut vm = state.volume_manager.lock().await;
+    let vm = state.volume_manager.lock().await;
     let mut partitions = Vec::with_capacity(req.partitions.len());
     for p in &req.partitions {
         let id = match vm.find_volume(&p.volume).await {
