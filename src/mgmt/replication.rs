@@ -1728,13 +1728,13 @@ async fn copy_into(
             // The digest it was read back with, checked now, or the one of
             // the bytes written, which the digester reads back later (#810).
             vm.set_seal_digest(id, Some(here));
-            if let Err(e) = vm.seal_volume_checked(id, v.fs.clone()).await {
-                drop(vm);
-                return fail(format!("seal: {e}")).await;
-            }
         }
     }
-    if !v.sealed {
+    if v.sealed {
+        if let Err(e) = crate::volume::VolumeManager::seal_volume_checked_detached(&state.volume_manager, id, v.fs.clone()).await {
+            return fail(format!("seal: {e}")).await;
+        }
+    } else {
         crate::volume::VolumeManager::persist_detached(&state.volume_manager).await;
     }
     times.seal = t.elapsed().as_secs_f64();

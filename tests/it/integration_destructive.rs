@@ -833,7 +833,7 @@ async fn a_sealed_volumes_digest_is_every_byte_and_kept_for_its_seal() {
         }
     };
     assert_eq!(digest("").await.0, 409, "unsealed: no digest");
-    n.state.volume_manager.lock().await.seal_volume(vid, None).await.unwrap();
+    assert_eq!(call(&n, reqwest::Method::POST, &format!("/volumes/{id}/seal"), Some(ADMIN), Some(json!({"force": true}))).await, 200);
 
     let (s, first) = digest("").await;
     assert_eq!(s, 200, "{first}");
@@ -851,7 +851,7 @@ async fn a_sealed_volumes_digest_is_every_byte_and_kept_for_its_seal() {
     assert_eq!(digest("").await.0, 409);
     dev.write(0, &bytes(0x7E)).await.unwrap();
     dev.flush().await.unwrap();
-    n.state.volume_manager.lock().await.seal_volume(vid, None).await.unwrap();
+    assert_eq!(call(&n, reqwest::Method::POST, &format!("/volumes/{id}/seal"), Some(ADMIN), Some(json!({"force": true}))).await, 200);
     let (_, resealed) = digest("").await;
     assert_eq!(resealed["sha256"], hex::encode(Sha256::digest(bytes(0x7E))));
     assert_eq!(resealed["cached"], false);

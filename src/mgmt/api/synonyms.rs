@@ -1428,7 +1428,7 @@ async fn claim_boothost(
                 Ok(c) => c,
                 Err(e) => return super::fstemplates::err(e),
             };
-            if let Err(e) = state.volume_manager.lock().await.seal_volume(c.volume_id, None).await {
+            if let Err(e) = crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, c.volume_id, None).await {
                 return ApiError::internal(format!("sealing {name}: {e}"));
             }
             let target = Target::Volume { id: c.volume_id };

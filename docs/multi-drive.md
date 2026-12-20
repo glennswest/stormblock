@@ -122,7 +122,9 @@ closed).
 Volume listing and placement GETs use the latest complete in-memory table.
 Successful API mutations wait for their requested table publication before
 answering; concurrent mutations arriving during a refresh cause another
-publication pass. Readers do not take the volume-manager or extent-map lock.
+publication pass. The request's metadata persist precedes publication.
+Readers do not take the volume-manager or extent-map lock. Sealing flushes
+data and writes the sealed record after releasing the volume manager.
 
 ### Failure domains
 

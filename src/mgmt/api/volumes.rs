@@ -694,23 +694,8 @@ async fn refresh_details(state: &Arc<AppState>) -> Result<(), String> {
     Ok(())
 }
 
-/// API mutations request a fresh table after their engine critical section.
-/// The write response waits for its publication, while reads always use the
-/// last complete table without waiting for the publisher.
-pub(crate) async fn publish_after_write(
-    State(state): State<Arc<AppState>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let write = request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD;
-    let response = next.run(request).await;
-    if write && response.status().is_success() {
-        request_read_table_publish(state).await;
-    }
-    response
-}
-
-/// Coalesce writer notifications from the management and serving APIs.
+/// Coalesce writer notifications after their detached metadata persist.
+/// The request tracker calls this before a successful mutation is answered.
 pub(crate) async fn request_read_table_publish(state: Arc<AppState>) {
     let ticket = state.volume_read_table.requested.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if !state.volume_read_table.queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -2010,9 +1995,9 @@ async fn seal_volume(
         tracing::error!("{why}");
         return ApiError::internal(why);
     }
-    let mut vm = state.volume_manager.lock().await;
-    match vm.seal_volume_checked(vol_id, fs).await {
+    match crate::volume::VolumeManager::seal_volume_checked_detached(&state.volume_manager, vol_id, fs).await {
         Ok(()) => {
+            let vm = state.volume_manager.lock().await;
             let d = describe(&vm, &vol_id, None).await;
             drop(vm);
             // Its sealer, and the builder's provenance with it (#816). A
@@ -2399,7 +2384,7 @@ async fn sign_pallet_volume(
         return undo(ApiError::internal(format!("flushing the signed superblock: {e}"))).await;
     }
     drop(dev);
-    if let Err(e) = state.volume_manager.lock().await.seal_volume(new, fs).await {
+    if let Err(e) = crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, new, fs).await {
         return undo(ApiError::internal(format!("sealing the signed pallet: {e}"))).await;
     }
     let sb = stormblock_pallet_format::Superblock::parse(&header).expect("signed above");

@@ -274,7 +274,7 @@ pub async fn make(
         return Err(undo(MakeError(500, "the snapshot vanished".into())).await);
     };
     let fs = crate::fs::disk::probe(&dev).await;
-    if let Err(e) = state.volume_manager.lock().await.seal_volume(snap, fs).await {
+    if let Err(e) = crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, snap, fs).await {
         return Err(undo(MakeError(500, format!("seal: {e}"))).await);
     }
     let size = dev.capacity_bytes();

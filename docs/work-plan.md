@@ -2,6 +2,13 @@
 
 ## Batch 2026-12-19: #834, #829, #830, #831, #832, #793
 
+- The shared `22134e64f6` check compiled, passed all-target clippy and all
+  initramfs shell tests, then ran 1,899 Rust tests: 1,870 passed, 29 failed.
+  #831's short-transfer regression passed. The #793 failures exposed table
+  publication before deferred metadata persist and seal/import device flushes
+  under the manager lock; the follow-up source moves publication and sealing
+  across those boundaries. The other failures remain recorded by the build
+  service for the next validation batch.
 - **#834:** Main compilation and all-target clippy were restored and proved
   on fresh build VM `614a5b149a`; the issue and its compiler follow-ups are
   closed. The full nextest run found separate test failures for triage.

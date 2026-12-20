@@ -367,7 +367,8 @@ impl Restore {
         for s in &self.staged {
             let Some((id, dev)) = &s.vol else { continue };
             dev.flush().await.map_err(|e| anyhow!("{}: flush: {e}", s.golden.name))?;
-            state.volume_manager.lock().await.seal_volume(*id, None).await.map_err(|e| anyhow!("{}: seal: {e}", s.golden.name))?;
+            crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, *id, None).await
+                .map_err(|e| anyhow!("{}: seal: {e}", s.golden.name))?;
             let sha = crate::mgmt::goldens::digest(dev.clone()).await.map_err(|e| anyhow!("{}: digest: {e}", s.golden.name))?;
             ensure!(
                 sha == s.golden.device_sha256,

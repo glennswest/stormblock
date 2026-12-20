@@ -784,13 +784,11 @@ async fn stream_raw(
             return Err(e);
         }
     };
-    {
-        let mut vm = state.volume_manager.lock().await;
-        if spec.seal {
-            vm.seal_volume(vol_id, fs).await.map_err(|e| format!("seal: {e}"))?;
-        } else if fs.is_some() {
-            vm.set_fs_info(vol_id, fs).await.map_err(|e| e.to_string())?;
-        }
+    if spec.seal {
+        crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, vol_id, fs)
+            .await.map_err(|e| format!("seal: {e}"))?;
+    } else if fs.is_some() {
+        state.volume_manager.lock().await.set_fs_info(vol_id, fs).await.map_err(|e| e.to_string())?;
     }
     record_golden(state, spec, vol_id, digest).await;
     Ok(())
@@ -978,13 +976,11 @@ async fn write_and_seal(
             return Err(e);
         }
     };
-    {
-        let mut vm = state.volume_manager.lock().await;
-        if spec.seal {
-            vm.seal_volume(vol_id, fs).await.map_err(|e| format!("seal: {e}"))?;
-        } else if fs.is_some() {
-            vm.set_fs_info(vol_id, fs).await.map_err(|e| e.to_string())?;
-        }
+    if spec.seal {
+        crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, vol_id, fs)
+            .await.map_err(|e| format!("seal: {e}"))?;
+    } else if fs.is_some() {
+        state.volume_manager.lock().await.set_fs_info(vol_id, fs).await.map_err(|e| e.to_string())?;
     }
     record_golden(state, spec, vol_id, digest).await;
     Ok(())

@@ -905,6 +905,18 @@ impl VolumeManager {
         self.seal_volume_checked(id, fs).await
     }
 
+    /// The shared-manager seal path: validate slots and flush data outside
+    /// the manager's mutex, then write the sealed record after releasing it.
+    pub async fn seal_volume_detached(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        id: VolumeId,
+        fs: Option<FsInfo>,
+    ) -> Result<(), VolumeError> {
+        Self::check_golden_slots_unlocked(vm, id).await
+            .map_err(VolumeError::AllocatorError)?;
+        Self::seal_volume_checked_detached(vm, id, fs).await
+    }
+
     /// Seal a volume whose slots the caller has just checked with
     /// [`check_golden_slots_unlocked`](Self::check_golden_slots_unlocked)
     /// (#418).
@@ -936,6 +948,53 @@ impl VolumeManager {
             self.digest_wake.notify_one();
         }
         Ok(())
+    }
+
+    /// Seal an API volume without holding the manager across its data flush
+    /// or the durable record write. The short `try_lock` is deliberate: a
+    /// concurrent clone/delete may hold the manager while waiting for this
+    /// volume's write gate. On contention, release the gate and retry the
+    /// flush so no intervening write is omitted from the seal.
+    pub async fn seal_volume_checked_detached(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        id: VolumeId,
+        fs: Option<FsInfo>,
+    ) -> Result<(), VolumeError> {
+        let handle = vm.lock().await.volumes.get(&id)
+            .cloned().ok_or(VolumeError::VolumeNotFound(id))?;
+        loop {
+            let writes = handle.hold_seal_writes().await;
+            handle.flush().await.map_err(VolumeError::Drive)?;
+            if let Ok(mut manager) = vm.try_lock() {
+                if !manager.volumes.get(&id).is_some_and(|current| Arc::ptr_eq(current, &handle)) {
+                    return Err(VolumeError::VolumeNotFound(id));
+                }
+                handle.set_sealed(true);
+                if let Some(fs) = fs.clone() {
+                    manager.fs_info.insert(id, fs);
+                }
+                drop(manager);
+                drop(writes);
+                // A failed record may have reached one metadata copy. Keep
+                // the runtime handle write-protected in that case.
+                Self::persist_detached_checked(vm).await.map_err(|e| {
+                    VolumeError::Drive(DriveError::Io(std::io::Error::other(format!(
+                        "volume {}: seal record was not written to every metadata copy ({e}); volume remains write-protected", id.0
+                    ))))
+                })?;
+                let mut manager = vm.lock().await;
+                if manager.volumes.get(&id).is_some_and(|current| Arc::ptr_eq(current, &handle))
+                    && !manager.digests.contains_key(&id)
+                    && manager.origin(&id) != crate::volume::metadata::Origin::Release
+                {
+                    manager.to_digest.insert(id);
+                    manager.digest_wake.notify_one();
+                }
+                return Ok(());
+            }
+            drop(writes);
+            tokio::task::yield_now().await;
+        }
     }
 
     /// The logical block size a volume is presented at (#228).

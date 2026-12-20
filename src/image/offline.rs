@@ -158,7 +158,7 @@ pub async fn import_golden(vm: &Arc<VmLock>, file: &Path) -> Result<Imported, St
     if !bad.is_empty() {
         return undo(format!("{}: the image does not read cleanly ({})", file.display(), bad.join("; "))).await;
     }
-    if let Err(e) = vm.lock().await.seal_volume(id, fs).await {
+    if let Err(e) = crate::volume::VolumeManager::seal_volume_detached(vm, id, fs).await {
         return undo(format!("seal {name}: {e}")).await;
     }
     Ok(Imported { id, name, sha256, imported: true, written })

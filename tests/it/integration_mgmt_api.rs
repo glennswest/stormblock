@@ -528,12 +528,9 @@ async fn mgmt_volume_access_is_a_setting_sealing_overrides() {
     assert_eq!(body["writable"], true);
 
     // Sealing wins over the setting without disturbing it.
-    state
-        .volume_manager
-        .lock().await
-        .seal_volume(stormblock::volume::VolumeId(id), None)
-        .await
-        .unwrap();
+    let sealed = client.post(format!("{base_url}/api/v1/volumes/{id}/seal"))
+        .json(&serde_json::json!({"force": true})).send().await.unwrap();
+    assert_eq!(sealed.status(), 200);
     let body: serde_json::Value = client
         .get(format!("{base_url}/api/v1/volumes/{id}/access"))
         .send().await.unwrap().json().await.unwrap();
