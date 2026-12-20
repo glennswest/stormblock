@@ -2447,20 +2447,55 @@ impl VolumeManager {
             .get(&id)
             .ok_or(VolumeError::VolumeNotFound(id))?
             .clone();
+        let report = Self::retier_work(handle, self.gem.clone(), self.registry.clone(), id, tier).await?;
+        self.persist().await;
+        tracing::info!(volume = %id, tier = %tier, moved = report.moved,
+            copied = report.copied, failed = report.failed, "retier complete");
+        Ok(report)
+    }
+
+    /// Run the extent copy without holding the manager. A retier can take
+    /// minutes, and an API inventory must not queue behind that work.
+    pub async fn retier_volume_unlocked(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        id: VolumeId,
+        tier: StorageTier,
+    ) -> Result<RetierReport, VolumeError> {
+        let (handle, gem, registry, _op) = {
+            let m = vm.lock().await;
+            let handle = m.volumes.get(&id).ok_or(VolumeError::VolumeNotFound(id))?.clone();
+            let op = m.begin_op(id, "retier")
+                .map_err(|running| VolumeError::Busy(format!("volume {id} has a {running} running")))?;
+            (handle, m.gem.clone(), m.registry.clone(), op)
+        };
+        let report = Self::retier_work(handle, gem, registry, id, tier).await?;
+        Self::persist_detached_checked(vm).await.map_err(|e| persist_failed(id, "retier", e))?;
+        tracing::info!(volume = %id, tier = %tier, moved = report.moved,
+            copied = report.copied, failed = report.failed, "retier complete");
+        Ok(report)
+    }
+
+    async fn retier_work(
+        handle: Arc<ThinVolumeHandle>,
+        gem: Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
+        registry: Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
+        id: VolumeId,
+        tier: StorageTier,
+    ) -> Result<RetierReport, VolumeError> {
         let role = handle.placement_role();
 
         let dest = {
-            let reg = self.registry.read().await;
+            let reg = registry.read().await;
             reg.best_slab_for_tier_in_role(tier, role, handle.extent_size())
                 .ok_or_else(|| VolumeError::InvalidSize(format!(
                     "no {tier} slab in the {role} role to move to"
                 )))?
         };
 
-        gem::ensure_resident(&self.gem, id).await.map_err(|e| VolumeError::InvalidSize(e.to_string()))?;
+        gem::ensure_resident(&gem, id).await.map_err(|e| VolumeError::InvalidSize(e.to_string()))?;
         let todo: Vec<u64> = {
-            let gem = self.gem.read().await;
-            gem.volume_extents(&id)
+            let map = gem.read().await;
+            map.volume_extents(&id)
                 .map(|it| {
                     it.filter(|(_, loc)| loc.legs().any(|l| l.slab_id != dest))
                         .map(|(vext, _)| vext)
@@ -2492,12 +2527,6 @@ impl VolumeManager {
             tokio::task::yield_now().await;
         }
 
-        self.persist().await;
-        tracing::info!(
-            volume = %id, tier = %tier,
-            moved = report.moved, copied = report.copied, failed = report.failed,
-            "retier complete"
-        );
         Ok(report)
     }
 

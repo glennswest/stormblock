@@ -11128,3 +11128,8 @@ composed disk over NVMe/TCP.
 - **A head golden alone is not a readable GPT** — its alternate LBA points
   past the golden's end. Read the header at LBA 1 directly, or read the
   composed disk.
+## 2026-12-20 — #793 manager-lock follow-up
+
+- [x] Move API retier and release demotion extent copies and persistence outside the volume-manager mutex.
+- [x] Drop the manager before compose response allocation and post-rebuild health reads.
+- [ ] Field acceptance: pvetest2 and forge1 concurrent workload, 10,000 volumes/1,000 drives, list p99 below 10 ms, no stormpump `STALLED`, and no lockwatch hold above 50 ms. Image/test requests are pending platform scheduling.

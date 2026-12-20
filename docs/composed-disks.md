@@ -307,6 +307,8 @@ there for the ladder to fall back to. Demotion works on the same sharing:
 `POST /api/v1/volumes/{id}/tier` on last month's disk copies what this month's
 still uses and moves what it does not (see the retier report's `copied`, which
 is the count that becomes non-zero once disks share their goldens).
+The background tier move holds a claim on that volume while it copies extents;
+other volumes' management requests do not wait behind the copy.
 
 ## 5. What is checked, and by what
 

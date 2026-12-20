@@ -983,8 +983,7 @@ async fn publish(State(state): State<Arc<AppState>>, Json(req): Json<PublishRequ
             let vm_handle = state.volume_manager.clone();
             let prev_id = VolumeId(prev.volume_id);
             tokio::spawn(async move {
-                let mut vm = vm_handle.lock().await;
-                if let Err(e) = vm.retier_volume(prev_id, tier).await {
+                if let Err(e) = crate::volume::VolumeManager::retier_volume_unlocked(&vm_handle, prev_id, tier).await {
                     tracing::error!(volume = %prev_id, "demotion failed: {e}");
                 }
             });

@@ -1315,8 +1315,7 @@ async fn retier_volume(
     // it happen, and "retier complete" is logged when it is.
     let vm_handle = state.volume_manager.clone();
     tokio::spawn(async move {
-        let mut vm = vm_handle.lock().await;
-        if let Err(e) = vm.retier_volume(vol_id, tier).await {
+        if let Err(e) = crate::volume::VolumeManager::retier_volume_unlocked(&vm_handle, vol_id, tier).await {
             tracing::error!(volume = %vol_id, "retier failed: {e}");
         }
     });
@@ -1368,10 +1367,22 @@ async fn compose_volume(
     // What it cost is the interesting number, so report it: a composition
     // that shares everything allocates nothing of its own.
     let vm = state.volume_manager.lock().await;
-    let (virtual_size, allocated) = match vm.get_volume_handle(&id) {
-        Some(h) => (h.capacity_bytes(), h.allocated().await),
-        None => (0, 0),
-    };
+    let handle = vm.get_volume_handle(&id);
+    let virtual_size = handle.as_ref().map_or(0, |h| h.capacity_bytes());
+    let redundancy = vm.redundancy(&id).map(|r| r.spelling()).unwrap_or_else(|| "none".into());
+    let layout = handle.as_ref().filter(|h| h.redundancy().is_none()).map(|h| h.layout().as_str());
+    let lba = vm.lba(&id).unwrap_or(crate::volume::Lba::DEFAULT);
+    let extent_size = handle.as_ref().map_or(0, |h| h.extent_size());
+    let origin = vm.origin(&id).as_str();
+    let secret = vm.is_secret(&id);
+    let namespace = vm.namespace(&id).to_string();
+    let rollback = vm.rollback(&id).cloned();
+    let seal = vm.seal_digest(&id).map(|s| s.json());
+    let role = handle.as_ref().map(|h| h.placement_role().to_string())
+        .unwrap_or_else(|| crate::drive::slab::SlabRole::System.to_string());
+    let volume_count = vm.volume_ids().len();
+    drop(vm);
+    let allocated = match handle { Some(h) => h.allocated().await, None => 0 };
 
     let resp = VolumeResponse {
         placement: None,
@@ -1389,27 +1400,24 @@ async fn compose_volume(
         shared_human: human_size(0),
         array_id: None,
         fs_uuid: None,
-        redundancy: vm.redundancy(&id).map(|r| r.spelling()).unwrap_or_else(|| "none".into()),
-        layout: vm.get_volume_handle(&id).filter(|h| h.redundancy().is_none()).map(|h| h.layout().as_str()),
+        redundancy,
+        layout,
         health: "healthy".into(),
         physical_bytes: allocated,
         parent: placements.first().map(|(p, _)| p.0),
         sealed: false,
-        lba: vm.lba(&id).unwrap_or(crate::volume::Lba::DEFAULT),
-        extent_size: vm.get_volume_handle(&id).map(|h| h.extent_size()).unwrap_or(0),
-        origin: vm.origin(&id).as_str(),
-        secret: vm.is_secret(&id),
-        namespace: vm.namespace(&id).to_string(),
-        rollback: vm.rollback(&id).cloned(),
-        seal: vm.seal_digest(&id).map(|s| s.json()),
+        lba,
+        extent_size,
+        origin,
+        secret,
+        namespace,
+        rollback,
+        seal,
         sealed_by: None,
         provenance: None,
         access: crate::volume::Access::ReadWrite.to_string(),
         writable: true,
-        role: vm
-            .get_volume_handle(&id)
-            .map(|h| h.placement_role().to_string())
-            .unwrap_or_else(|| crate::drive::slab::SlabRole::System.to_string()),
+        role,
         fs: None,
         // A composed disk belongs to no claim. It is an image being
         // assembled out of other volumes, not storage anything asked for,
@@ -1417,7 +1425,7 @@ async fn compose_volume(
         // orphan question answer wrongly in the safe-looking direction.
         owner: None,
     };
-    metrics::gauge!("stormblock_volumes_total").set(vm.volume_ids().len() as f64);
+    metrics::gauge!("stormblock_volumes_total").set(volume_count as f64);
     (axum::http::StatusCode::CREATED, Json(resp)).into_response()
 }
 
@@ -3473,7 +3481,8 @@ async fn restripe_volume(
     // operation claim keep it to one restripe at a time.
     match crate::volume::VolumeManager::restripe_unlocked(&state.volume_manager, VolumeId(uuid), policy).await {
         Ok(report) => {
-            let health = state.volume_manager.lock().await.health(&VolumeId(uuid)).await;
+            let handle = { state.volume_manager.lock().await.get_volume_handle(&VolumeId(uuid)) };
+            let health = match handle { Some(h) => Some(h.health().await), None => None };
             Json(serde_json::json!({ "id": uuid, "report": report, "health": health })).into_response()
         }
         Err(crate::volume::VolumeError::VolumeNotFound(_)) => ApiError::not_found(format!("volume {uuid} not found")),
@@ -3505,7 +3514,8 @@ async fn resync_volume(
     // No manager lock across the rebuild (#364).
     match crate::volume::VolumeManager::resync_volume_unlocked(&state.volume_manager, VolumeId(uuid), q.verify).await {
         Ok(report) => {
-            let health = state.volume_manager.lock().await.health(&VolumeId(uuid)).await;
+            let handle = { state.volume_manager.lock().await.get_volume_handle(&VolumeId(uuid)) };
+            let health = match handle { Some(h) => Some(h.health().await), None => None };
             Json(serde_json::json!({ "id": uuid, "report": report, "health": health })).into_response()
         }
         Err(crate::volume::VolumeError::VolumeNotFound(_)) => ApiError::not_found(format!("volume {uuid} not found")),
@@ -4321,8 +4331,13 @@ pub struct ComposeSlabResponse {
 
 
 /// The ordinary volume response for `id`, or none if it went away.
-async fn volume_response(vm: &crate::volume::VolumeManager, id: VolumeId) -> Option<VolumeResponse> {
-    let handle = vm.get_volume_handle(&id)?;
+async fn volume_response(vm: &crate::lockwatch::TrackedMutex<crate::volume::VolumeManager>, id: VolumeId) -> Option<VolumeResponse> {
+    let catalog = {
+        let manager = vm.lock().await;
+        manager.catalog_cell().latest()?
+    };
+    let vm = catalog.as_ref();
+    let handle = crate::volume::catalog::VolumeView::get_volume_handle(vm, &id)?;
     let name = handle.name().await;
     let allocated = handle.allocated().await;
     let vsize = handle.capacity_bytes();
@@ -4449,8 +4464,7 @@ async fn compose_pallet(
         Ok(r) => r,
         Err(e) => return ApiError::bad_request(format!("failed to compose pallet: {e}")),
     };
-    let vm = state.volume_manager.lock().await;
-    match volume_response(&vm, VolumeId(report.id)).await {
+    match volume_response(&state.volume_manager, VolumeId(report.id)).await {
         Some(volume) => {
             (axum::http::StatusCode::CREATED, Json(ComposePalletResponse { volume, pallet: report })).into_response()
         }
@@ -4515,8 +4529,7 @@ async fn compose_disk(
         Ok(r) => r,
         Err(e) => return ApiError::bad_request(format!("failed to compose disk: {e}")),
     };
-    let vm = state.volume_manager.lock().await;
-    match volume_response(&vm, VolumeId(report.id)).await {
+    match volume_response(&state.volume_manager, VolumeId(report.id)).await {
         Some(volume) => (axum::http::StatusCode::CREATED, Json(ComposeDiskResponse { volume, disk: report })).into_response(),
         None => ApiError::internal("composed disk vanished"),
     }
@@ -4609,8 +4622,7 @@ async fn compose_slab(
         Ok(r) => r,
         Err(e) => return ApiError::bad_request(format!("failed to compose slab: {e}")),
     };
-    let vm = state.volume_manager.lock().await;
-    match volume_response(&vm, VolumeId(report.id)).await {
+    match volume_response(&state.volume_manager, VolumeId(report.id)).await {
         Some(volume) => (axum::http::StatusCode::CREATED, Json(ComposeSlabResponse { volume, slab: report })).into_response(),
         None => ApiError::internal("composed slab vanished"),
     }
