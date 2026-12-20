@@ -17,13 +17,15 @@
 
 ## #793 field acceptance — 2026-12-20
 
-- This pass addresses the remaining #851 source hold as part of #793: detach
-  a record-input view under a short manager guard, then do cold-map paging,
-  legacy encoding and format migration after releasing it. Keep concurrent
-  detached record builds in generation order and preserve the published
-  catalog's ordering. Add a slow metadata regression, then run one full
-  fresh-VM check and one node test round. Field acceptance on pvetest2 and
-  forge1 still needs the current image and concurrent workload evidence.
+- This pass verifies the #793 source already on main and requests its field
+  acceptance. The latest sealed stormblock image contains source `b648b2bb`,
+  while forge1 still runs `e5ed123a`; the new code has not reached that node.
+  Run one full fresh-VM check and one short node test round. The manager-held
+  record-construction gap remains #851: format-v2 batches must be taken in
+  order across detached and inline persists, so its refactor and slow-I/O
+  regression are handled under that issue rather than a local change to the
+  #793 acceptance pass. pvetest2 and forge1 still need the concurrent
+  workload measurement once an image carrying the current source is live.
 - This source audit also found Kubernetes volume GETs taking the manager for
   full inventory projections, sealed-source setup awaiting a name under the
   manager, and background format-v2 durability scans holding it. These now
