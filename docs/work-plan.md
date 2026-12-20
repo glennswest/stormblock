@@ -8,6 +8,8 @@
   opening, and that ISO output ended on a 2 KiB boundary although its file
   device reads 4 KiB blocks. The fixture now waits for full health and ISO
   output pads to a device block; the runtime image test asserts that size.
+  Fresh-VM gate `83eb808eab` at `abd083a3` passed release compilation,
+  all-target Clippy, initramfs checks, all 1,906 Rust tests and runtime tests.
 - Flow-over power-cut verification exposed an emulated-device mismatch: an
   integrity read bypassed acknowledged writes still in the volatile cache.
   It now sees those writes as a physical device does, and the regression
@@ -15,7 +17,7 @@
   now consult current catalog policy after a successful secret write, even
   while the list publisher catches up. The partition integrity test asserts
   the pending-write result. These corrections are on main at `62f9912a`;
-  the runtime corrections are being checked in the next gate.
+  the runtime corrections passed in `83eb808eab`.
 - The #793 publisher deliberately lets GET lag a completed write by one
   generation. The remaining integration tests that inspect placement,
   rollback marks, secret inventory and snapshot changes now poll for the

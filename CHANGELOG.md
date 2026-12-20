@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **test:** Fresh-VM gate `83eb808eab` at `abd083a3` passed release compilation, all-target Clippy, initramfs checks, all 1,906 Rust tests, and the runtime suite including engine startup and ISO readback.
 - **fix:** #839 sizes bootable ISO output to the backing device's block size so GPT and pallet validation can read the last block completely; the runtime regression checks the alignment. Runtime engine tests wait for startup health to leave `starting` before testing slab adoption or create responses.
 - **fix:** #793 and #839 make volatile emulated-device integrity reads observe acknowledged pending writes, matching device read-after-write semantics and restoring flow-over copy verification after power-cut recovery. Secret status and content authorization resolve the current catalog after a successful secret-policy write, closing an asynchronous-publication window that could expose secret bytes. The partition integrity test now checks the pending-write result.
 - **test:** #839 aligns full-suite regressions with asynchronous volume publication and the current immutable-image contract: placement, rollback, secret and snapshot-change checks wait for their published generation; release download fixtures seal their image; digest verification expects a fresh read. Short-transfer injection follows the checkpoint's allocated page, and the power-cut test accepts a flow-over that gives up under concurrent writes.
