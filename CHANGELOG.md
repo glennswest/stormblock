@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **chore:** The #793 source audit recorded compose-disk and unseal manager-lock I/O as follow-up issues #841 and #842 for the next source batch.
 - **test:** Fresh VM check `0258414c10` verified compilation, lint, shell checks and the clone/reset, erase, thin transfer, StormFS guard and compose/claim regressions for this batch; its full Rust suite still has 15 separate failures in the build record.
 - **fix:** #793 makes a boothost claim persist and publish its clone before exposing `last_claim`, and keeps ambiguity errors from the published volume table explicit about every matching id.
 - **fix:** #793 seals composed pallet and slab volumes without holding the volume manager across device flushes. Background imports and boothost claims publish the volume read table after their detached metadata persist; Kubernetes and v1 snapshot seals use the detached path as well. Tests that create volumes through the manager wait for the asynchronous read table before querying it.

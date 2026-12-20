@@ -14,6 +14,8 @@
   p99 under 10 ms with no stormpump `STALLED` or lockwatch stalls on pvetest2
   and forge1; issue stays open. Short test run `e3b7b27a94` was queued on
   pvetest1, and stage build `97bee145ce5f` was requested.
+- The source audit also filed and proposed #841 (compose disk GPT I/O under
+  the manager) and #842 (durable unseal I/O under the manager) as P2 work.
 - The full Rust suite on `0258414c10` ran 1,899 tests: 1,884 passed and
   15 failed. The build service retains those failures for follow-up; this
   batch does not claim a green full test suite.
