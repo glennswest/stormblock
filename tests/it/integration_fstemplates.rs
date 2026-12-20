@@ -1921,6 +1921,12 @@ async fn a_volume_is_found_by_name_and_an_ambiguous_name_is_refused() {
         let mut vm = state.volume_manager.lock().await;
         (vm.create_volume_any("twin", 1 << 20).await.unwrap(), vm.create_volume_any("twin", 1 << 20).await.unwrap())
     };
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if c.get(format!("{url}/api/v1/volumes/twin")).send().await.unwrap().status() == 409 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("directly created twins reached the read table");
     for r in [
         c.get(format!("{url}/api/v1/volumes/twin")).send().await.unwrap(),
         c.delete(format!("{url}/api/v1/volumes/twin")).send().await.unwrap(),

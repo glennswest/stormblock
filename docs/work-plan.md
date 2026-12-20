@@ -2,6 +2,10 @@
 
 ## Batch 2026-12-19: #834, #829, #830, #831, #832, #793
 
+- The follow-up after build `35a188aa95` moves pallet/slab seal flushes
+  outside the manager and publishes background imports and claims after
+  persistence. The build compiled and passed clippy and shell checks; 1,877
+  of 1,899 Rust tests passed. The remaining test findings are being triaged.
 - The shared `22134e64f6` check compiled, passed all-target clippy and all
   initramfs shell tests, then ran 1,899 Rust tests: 1,870 passed, 29 failed.
   #831's short-transfer regression passed. The #793 failures exposed table

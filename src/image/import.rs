@@ -414,12 +414,14 @@ impl Imports {
             // said only after that persist, so a caller that sees it sees a
             // record that is written.
             let vm = state.volume_manager.clone();
+            let publish_state = state.clone();
             let work = {
                 let (state, st) = (state.clone(), st.clone());
                 crate::lockwatch::spawn_owing(async move { run(&state, &spec, &st).await }, move || async move {
                     if let Err(e) = crate::volume::VolumeManager::persist_detached_checked(&vm).await {
                         tracing::error!("import: its changes were not written to the volume metadata: {e}");
                     }
+                    crate::mgmt::api::volumes::request_read_table_publish(publish_state).await;
                 })
             };
             let outcome = match work.await {

@@ -518,7 +518,14 @@ pub(crate) async fn apply_volume_spec(state: &AppState, id: VolumeId, spec: Volu
         vm.set_redundancy(id, policy).await.map_err(|e| conflict(e.to_string()))?;
     }
     if let Some(sealed) = spec.sealed {
-        let r = if sealed { vm.seal_volume(id, None).await } else { vm.unseal_volume(id).await };
+        let r = if sealed {
+            drop(vm);
+            let result = crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, id, None).await;
+            vm = state.volume_manager.lock().await;
+            result
+        } else {
+            vm.unseal_volume(id).await
+        };
         r.map_err(|e| conflict(e.to_string()))?;
     }
     if let Some(a) = spec.access {

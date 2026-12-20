@@ -2599,8 +2599,9 @@ async fn create_snapshot(
             let mut vm = state.volume_manager.lock().await;
             match vm.create_snapshot(EngineVolumeId(src), &req.name).await {
                 Ok(id) => {
-                    if let Err(e) = vm.seal_volume(id, None).await {
-                        let _ = vm.delete_volume(id).await;
+                    drop(vm);
+                    if let Err(e) = crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, id, None).await {
+                        let _ = state.volume_manager.lock().await.delete_volume(id).await;
                         return Err(V1Error::Internal(format!("sealing snapshot: {e}")));
                     }
                     Some(id.0)
@@ -2845,11 +2846,12 @@ async fn create_group_snapshot(
         let mut vm = state.volume_manager.lock().await;
         match vm.create_snapshots_atomic(&locally_backed).await {
             Ok(ids) => {
+                drop(vm);
                 for ((_, name), snap_id) in locally_backed.iter().zip(ids) {
                     // Sealed after the fence, not inside it: the fence is
                     // what makes the members one point in time, and sealing
                     // changes no extent (#111).
-                    if let Err(e) = vm.seal_volume(snap_id, None).await {
+                    if let Err(e) = crate::volume::VolumeManager::seal_volume_detached(&state.volume_manager, snap_id, None).await {
                         return Err(V1Error::Internal(format!("sealing group member: {e}")));
                     }
                     local_snaps.insert(name.clone(), snap_id.0);

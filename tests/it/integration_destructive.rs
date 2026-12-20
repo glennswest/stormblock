@@ -169,7 +169,16 @@ async fn volume(n: &Node, name: &str, sealed: bool) -> String {
     if sealed {
         vm.seal_volume(id, None).await.unwrap();
     }
-    id.0.to_string()
+    drop(vm);
+    let key = id.0.to_string();
+    // This helper writes the manager directly, outside an API request. Its
+    // published read table catches up on the background refresh.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while call(n, reqwest::Method::GET, &format!("/volumes/{key}"), Some(NODE), None).await != 200 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("directly created volume reached the read table");
+    key
 }
 
 fn audit(n: &Node) -> Vec<Value> {

@@ -965,12 +965,14 @@ async fn claim(state: Arc<AppState>, namespace: &str, name: &str, req: ClaimRequ
                 "`extra` and `target` go with a media image (#739): `\"image\": \"media/<name>:<ref>\"`".to_string(),
             );
         }
+        let publish_state = state.clone();
         let claimed = crate::lockwatch::spawn_owing(
             async move { claim_boothost(state, &name, mac.as_deref(), serial.as_deref(), extra, maint, reached).await },
             move || async move {
                 if let Err(e) = crate::volume::VolumeManager::persist_detached_checked(&vm).await {
                     tracing::error!("boot claim: its clones were not written to the volume metadata: {e}");
                 }
+                super::volumes::request_read_table_publish(publish_state).await;
             },
         );
         return match claimed.await {

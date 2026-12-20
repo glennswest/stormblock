@@ -294,7 +294,7 @@ impl VolumeManager {
     /// the check where it landed), a golden of gigabytes each, and with the
     /// manager held through that forge stopped answering for a minute under
     /// a release's compose. Planned under the lock, digested with none,
-    /// created under it, written and checked with none, sealed under it.
+    /// created under it, then written, checked and sealed with none.
     pub async fn compose_pallet_unlocked(
         vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
         spec: PalletVolumeSpec,
@@ -310,7 +310,19 @@ impl VolumeManager {
             (id, m.get_volume_handle(&id).ok_or(VolumeError::VolumeNotFound(id))?)
         };
         let result = plan.fill(&built, id, handle, &gem, &registry).await;
-        vm.lock().await.finish_pallet(&plan, id, result).await
+        match result {
+            Ok(report) => {
+                let fs = FsInfo {
+                    kind: "pallet".into(), journal: false,
+                    features: Some(format!("lba={}", plan.lba)),
+                    sixty_four_bit: false, metadata_csum: false, csum_seed: false,
+                    label: plan.pallet_name.clone(), uuid: None,
+                };
+                Self::seal_volume_detached(vm, id, Some(fs)).await?;
+                Ok(report)
+            }
+            Err(e) => vm.lock().await.finish_pallet(&plan, id, Err(e)).await,
+        }
     }
 
     /// What a compose reads and writes, resolved before anything exists, so a
@@ -846,7 +858,7 @@ impl VolumeManager {
     /// bookkeeping (#418): laying a slab inside the volume, probing and
     /// stamping its clones and flushing it is I/O, and with the manager held
     /// through it nothing else on the node answered. Planned under the lock,
-    /// created under it, filled with none, sealed under it.
+    /// created under it, filled and sealed with none.
     pub async fn compose_slab_unlocked(
         vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
         spec: SlabVolumeSpec,
@@ -861,7 +873,24 @@ impl VolumeManager {
             (id, m.get_volume_handle(&id).ok_or(VolumeError::VolumeNotFound(id))?)
         };
         let result = plan.fill(id, handle, &gem, &registry).await;
-        vm.lock().await.finish_slab(plan, id, result).await
+        match result {
+            Ok(report) => {
+                let fs = FsInfo {
+                    kind: match plan.spec.role {
+                        SlabRole::System => "slab".into(),
+                        SlabRole::Data => "data-slab".into(),
+                    },
+                    journal: false,
+                    features: Some(format!("slot={}", plan.slot)),
+                    sixty_four_bit: false, metadata_csum: false, csum_seed: false,
+                    label: plan.spec.name,
+                    uuid: Some(report.slab_uuid),
+                };
+                Self::seal_volume_detached(vm, id, Some(fs)).await?;
+                Ok(report)
+            }
+            Err(e) => vm.lock().await.finish_slab(plan, id, Err(e)).await,
+        }
     }
 
     async fn plan_slab(&self, spec: SlabVolumeSpec) -> Result<SlabPlan, VolumeError> {
