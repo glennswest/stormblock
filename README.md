@@ -1171,7 +1171,9 @@ the list cannot be read (no good read in 90 s), a stormcentral credential
 (`O=stormcentral:credential`, CN `sc-cred-…`) and a named forge client are
 refused; the node's own certificates are checked against the last list read.
 Health: `revoked_clients: {listed, known, error}`. `docs/auth.md` has the
-details.
+details. `deploy/crds.yaml` includes a Role scoped to `get` on this one
+ConfigMap and binds the engine ServiceAccount in `storm-block` and
+`kube-system`; stormcos must deploy that RBAC for named clients to work.
 
 ### Named forge client certificates (#772)
 

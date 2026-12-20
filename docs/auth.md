@@ -713,8 +713,13 @@ younger than 90 s:
   it from starting.
 
 Health says the list's state: `revoked_clients: {listed, known, error}`.
-Reading it needs `get` on that one ConfigMap for the engine's identity, and
-stormcentral needs `update` on it (stormcos RBAC).
+Reading it needs `get` on that one ConfigMap for the engine's identity. The
+scoped `Role` and `RoleBinding` in `deploy/crds.yaml` bind both the
+`storm-block/stormblock` and `kube-system/stormblock` ServiceAccounts; stormcos
+must deploy that manifest for the grant to take effect. stormcentral needs
+`create`, `get`, `update` and `patch` on the ConfigMap for first revocation and
+later changes (stormcos RBAC). An HTTP 403 is an unreadable list and keeps
+named clients refused; a readable 404 is an empty list.
 
 ### Named forge client certificates (#772)
 

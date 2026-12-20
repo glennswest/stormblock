@@ -324,6 +324,37 @@ roleRef:
 subjects:
   - { kind: ServiceAccount, name: stormblock, namespace: kube-system }
 ---
+# The engine's live client-certificate revocation list (#773, #856). Keep
+# this grant to one named ConfigMap: a missing list is an empty list, while
+# an unreadable one makes named clients fail closed.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: stormcos:stormblock-revoked-clients
+  namespace: storm-block
+  labels:
+    addonmanager.kubernetes.io/mode: Reconcile
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["stormblock-revoked-clients"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: stormcos:stormblock-revoked-clients
+  namespace: storm-block
+  labels:
+    addonmanager.kubernetes.io/mode: Reconcile
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: stormcos:stormblock-revoked-clients
+subjects:
+  - { kind: ServiceAccount, name: stormblock, namespace: storm-block }
+  - { kind: ServiceAccount, name: stormblock, namespace: kube-system }
+---
 # A Replication's credentialSecret / caSecret (stormblock#660): read in the
 # engine's own namespace only. A Secret elsewhere needs a Role like this one
 # there.

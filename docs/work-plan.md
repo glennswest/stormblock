@@ -1105,7 +1105,7 @@ Check: check.sh ALL PASS at a186b5e0 (1692 tests); 437a42bc failed clippy (an if
 
 Forge1 health on both 192.168.31.203 and .204 reports `HTTP 403`: `system:serviceaccount:storm-block:stormblock` cannot `get configmaps` in `storm-block`. The engine's TLS SANs already include both addresses. The separate stormcert listener on :9098 has a serving certificate that omits .203.
 
-Plan: add a narrowly scoped ConfigMap reader Role and RoleBinding to this repo's Kubernetes manifest source; keep the engine's fail-closed revocation behavior and its 404-as-empty rule. Hand the manifest copy and deployment to stormcos#1723. Hand the stormcert SAN configuration to stormcos's node-service owner. Verify the manifest and live health, then request one build and one test round for the completed source change. Close #856 only after a named certificate gets the volume list from forge1 on a release carrying the fix.
+Source: the scoped ConfigMap reader Role and RoleBinding are in `deploy/crds.yaml`; the engine's fail-closed revocation behavior and its 404-as-empty rule stay in force. Stormcos#1723 must copy and deploy the grant. The stormcert SAN configuration belongs to stormcos's node-service owner. Verify the manifest and live health, then request one build and one test round for the completed source change. Close #856 only after a named certificate gets the volume list from forge1 on a release carrying the fix.
 
 ## #773 — refuse a revoked node-CA client certificate from a live list (2026-12-03)
 

@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **fix:** #856 adds the scoped revocation-list ConfigMap reader Role for the engine's `storm-block` and `kube-system` ServiceAccounts. Forge1's live 403 identifies missing RBAC; the stormcert serving certificate's missing `.203` SAN remains a stormcos node-service deployment fix.
 - **test:** #852 passed fresh-VM `sh check.sh` at `b634eb27` (job `92f1f4887e`): release compile, all-target Clippy, initramfs checks, 1,907 Rust tests and runtime tests. Short node run `00e26d3b10` is queued; the image stage still selects stale source (stormcentral#2352).
 - **fix:** #852 builds legacy metadata-slab durability reports from a detached snapshot, so cold extent-map paging, per-slab scans and record encoding do not hold the volume manager; a mixed-format slow-pager regression guards manager progress.
 - **test:** #793 read-projection follow-up `5ddd5a53` passed fresh-VM `sh check.sh` job `11cd06f021`: release compilation, all-target Clippy, initramfs checks, 1,906/1,906 Rust tests, and runtime tests. The image stage still selects an older source (stormcentral#2352), and pvetest2/forge1 workload acceptance remains unverified.
