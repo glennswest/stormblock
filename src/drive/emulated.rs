@@ -768,12 +768,10 @@ impl BlockDevice for EmulatedDevice {
     }
 
     async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
-        self.check(offset, buf.len() as u64)?;
-        if let Store::Memory(shards) = &self.inner.store {
-            self.inner.reads.fetch_add(1, Ordering::Relaxed);
-            Self::mem_read(shards, offset, buf);
-            return Ok(buf.len());
-        }
+        // This device's cache is a volatile *write* cache. A physical drive
+        // returns its most recent writes to an integrity read even before a
+        // flush; bypassing them makes flow-over readback compare its copy
+        // against old backing bytes and reject every live move.
         self.read(offset, buf).await
     }
 
@@ -894,6 +892,9 @@ mod tests {
         let mut b = vec![0u8; 8192];
         d.read(0, &mut b).await.unwrap();
         assert!(b[..4096].iter().all(|&x| x == 0) && b[4096..4196].iter().all(|&x| x == 2) && b[4196..].iter().all(|&x| x == 1));
+        let mut uncached = vec![0u8; b.len()];
+        d.read_uncached(0, &mut uncached).await.unwrap();
+        assert_eq!(uncached, b, "an integrity read sees the drive's pending writes");
         // A cut that keeps nothing: what was flushed, and only that.
         assert_eq!(crash(&name, 1, 0.0), Some(3));
         d.read(0, &mut b).await.unwrap();

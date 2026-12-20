@@ -8419,18 +8419,6 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
                             .await;
                         times = t;
                         for ((vol, vext, leg, f), res) in held.into_iter().zip(outs) {
-                            // A coalesced publish can lose its source-table
-                            // epoch repeatedly while the node is writing.
-                            // Retry that one leg with the fence we already
-                            // own; otherwise the flow can spin through its
-                            // unchanged pass and abandon a readable claim.
-                            let res = match res {
-                                Err(PlacementError::Busy { .. }) => engine
-                                    .migrate_leg_unlocked(gem, registry, vol, vext, leg, dest, &f)
-                                    .await
-                                    .map(|m| crate::placement::WindowMove::Moved { dest_slot: m.dest_slot }),
-                                other => other,
-                            };
                             drop(f);
                             let res = match res {
                                 Ok(crate::placement::WindowMove::Zeroed) => {

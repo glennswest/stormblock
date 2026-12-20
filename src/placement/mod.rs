@@ -995,12 +995,7 @@ impl PlacementEngine {
             let still = g.lookup(volume_id, vext_idx).and_then(|l| l.leg_on(old.slab_id)) == Some(old);
             let shares = r.get(&old.slab_id)
                 .and_then(|s| s.get_slot_preread(old.slot_idx, &pre))
-                .filter(|s| s.state.is_owned()).map(|s| s.ref_count)
-                // A resumed flow-over opens a fresh clone of the claim. Its
-                // slot table can predate writes whose durable map lives on
-                // the local disk. That map is the authority for the count;
-                // the source bytes were read and checked above.
-                .or_else(|| g.lookup(volume_id, vext_idx).map(|l| l.ref_count));
+                .filter(|s| s.state.is_owned()).map(|s| s.ref_count);
             if pre.epoch != table.epoch() {
                 drop(r);
                 drop(g);
@@ -1227,12 +1222,10 @@ impl PlacementEngine {
                 continue;
             }
             let shares: Vec<Option<u32>> = written.iter().map(|(i, _)| {
-                let (vol, vext, old, _) = items[*i];
+                let old = items[*i].2;
                 r.get(&old.slab_id).and_then(|s|
                     preread.get(&old.slab_id).and_then(|pre| s.get_slot_preread(old.slot_idx, pre)))
                     .filter(|s| s.state.is_owned()).map(|s| s.ref_count)
-                    .or_else(|| g.lookup(vol, vext).filter(|l| l.leg_on(old.slab_id) == Some(old))
-                        .map(|l| l.ref_count))
             }).collect();
             if shares.iter().any(Option::is_none) || preread.iter().any(|(id, pre)|
                 r.get(id).is_none_or(|s| pre.epoch != s.table().epoch())) {
