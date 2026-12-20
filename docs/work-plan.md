@@ -8,7 +8,17 @@
   use the published catalog or detach work from the manager. The lock-held
   regression covers the Kubernetes list and detail API. Legacy format-v1
   durability scans and detached persist record construction still hold the
-  manager while reading large metadata; they require a separate source fix.
+  manager while reading large metadata; they are filed and queued as #852
+  and #851 respectively.
+- This follow-up is on main at `9511841d`, with the Kubernetes writer's
+  read-after-write publication fix at `5ddd5a53`. Fresh-VM `sh check.sh`
+  job `11cd06f021` passed release compilation, all-target Clippy,
+  initramfs checks, all 1,906 Rust tests and runtime tests. The short test
+  run `22c7a0cc49` was requested on pvetest1. The component image request
+  returned build `1d133c7b1daf` at stale source `1a8e1081be81` instead
+  of main `5ddd5a53`; stormcentral#2352 tracks the stage source mismatch.
+  pvetest2/forge1 workload p99, `STALLED` and lockwatch acceptance remain
+  unmeasured; the master has the field request.
 - The published volume read table and the source lock fixes remain on main
   through `309552fe`. Fresh-VM `sh check.sh` job `f2bd0029b6` passed release
   compilation, all-target Clippy, initramfs checks, all 1,906 Rust tests
