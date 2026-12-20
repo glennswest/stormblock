@@ -6222,7 +6222,6 @@ mod redundancy_tests {
         inner: Arc<dyn crate::drive::BlockDevice>,
         hang: Arc<std::sync::atomic::AtomicBool>,
         hit: Arc<std::sync::atomic::AtomicBool>,
-        read_hang: std::sync::atomic::AtomicBool,
         below: std::sync::atomic::AtomicU64,
     }
 
@@ -6244,13 +6243,6 @@ mod redundancy_tests {
             self.inner.device_type()
         }
         async fn read(&self, offset: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
-            use std::sync::atomic::Ordering::SeqCst;
-            if offset < self.below.load(SeqCst) && self.read_hang.load(SeqCst) {
-                self.hit.store(true, SeqCst);
-                while self.read_hang.load(SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }
             self.inner.read(offset, buf).await
         }
         async fn write(&self, offset: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> {
@@ -6284,7 +6276,7 @@ mod redundancy_tests {
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let dev = Arc::new(TableHang {
             inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
-            read_hang: AtomicBool::new(false), below: AtomicU64::new(0),
+            below: AtomicU64::new(0),
         });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         dev.below.store(slab.data_offset(), SeqCst);
@@ -6332,7 +6324,7 @@ mod redundancy_tests {
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let dev = Arc::new(TableHang {
             inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
-            read_hang: AtomicBool::new(false), below: AtomicU64::new(0),
+            below: AtomicU64::new(0),
         });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         let mut manager = VolumeManager::new(slot);
@@ -6346,24 +6338,11 @@ mod redundancy_tests {
         spec.partitions.push(crate::volume::disk::DiskPartition::new(member));
 
         dev.below.store(u64::MAX, SeqCst);
-        dev.read_hang.store(true, SeqCst);
+        hang.store(true, SeqCst);
         let task = {
             let vm = vm.clone();
             tokio::spawn(async move { VolumeManager::compose_disk_unlocked(&vm, spec).await })
         };
-        let start = std::time::Instant::now();
-        while !hit.load(SeqCst) {
-            assert!(start.elapsed() < std::time::Duration::from_secs(10), "compose reaches slot-table read");
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(vm.try_lock().is_ok(), "slot-table read does not hold the volume manager");
-        assert!(gem.try_read().is_ok(), "slot-table read does not hold the extent map");
-        assert!(registry.try_read().is_ok(), "slot-table read does not hold the slab registry");
-        assert!(matches!(vm.lock().await.delete_volume(member).await, Err(VolumeError::InUse { .. })),
-            "a source cannot be deleted while its map is being composed");
-        hit.store(false, SeqCst);
-        hang.store(true, SeqCst);
-        dev.read_hang.store(false, SeqCst);
         let start = std::time::Instant::now();
         while !hit.load(SeqCst) {
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "compose reaches GPT write");
@@ -6372,9 +6351,60 @@ mod redundancy_tests {
         assert!(vm.try_lock().is_ok(), "GPT write does not hold the volume manager");
         assert!(gem.try_read().is_ok(), "GPT write does not hold the extent map");
         assert!(registry.try_read().is_ok(), "GPT write does not hold the slab registry");
+        assert!(matches!(vm.lock().await.delete_volume(member).await, Err(VolumeError::InUse { .. })),
+            "a source cannot be deleted while its map is being composed");
         hang.store(false, SeqCst);
         let report = task.await.unwrap().unwrap();
         assert!(report.gpt_minted);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disk_compose_writes_share_counts_without_global_guards() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        let d = dir();
+        let slot = 64 * 1024u64;
+        let path = d.join("compose-shares.bin").to_str().unwrap().to_string();
+        let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
+        let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let dev = Arc::new(TableHang {
+            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0),
+        });
+        let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
+        let slab_id = slab.slab_id();
+        dev.below.store(slab.data_offset(), SeqCst);
+        let mut manager = VolumeManager::new(slot);
+        manager.add_slab(slab).await;
+        let member = manager.create_volume_any("member", slot).await.unwrap();
+        manager.get_volume_handle(&member).unwrap().write(0, &[3; 4096]).await.unwrap();
+        let gem = manager.gem.clone();
+        let registry = manager.registry.clone();
+        let vm = Arc::new(crate::lockwatch::TrackedMutex::new(manager));
+        let spec = |name| {
+            let mut s = crate::volume::disk::DiskSpec::new(name);
+            s.partitions.push(crate::volume::disk::DiskPartition::new(member));
+            s
+        };
+        VolumeManager::compose_disk_unlocked(&vm, spec("first-disk")).await.unwrap();
+        vm.lock().await.persist_to_slab(slab_id);
+
+        hang.store(true, SeqCst);
+        let task = {
+            let vm = vm.clone();
+            let second = spec("second-disk");
+            tokio::spawn(async move { VolumeManager::compose_disk_unlocked(&vm, second).await })
+        };
+        let start = std::time::Instant::now();
+        while !hit.load(SeqCst) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "composition persists shared slot entries");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(vm.try_lock().is_ok(), "slot-table write does not hold the manager");
+        assert!(gem.try_read().is_ok(), "slot-table write does not hold the extent map");
+        assert!(registry.try_read().is_ok(), "slot-table write does not hold the slab registry");
+        hang.store(false, SeqCst);
+        let report = task.await.unwrap().unwrap();
+        assert!(!report.gpt_minted);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -6393,7 +6423,7 @@ mod redundancy_tests {
         let path = d.join("node-data.bin").to_str().unwrap().to_string();
         let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let dev = Arc::new(TableHang { inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), read_hang: AtomicBool::new(false), below: AtomicU64::new(0) });
+        let dev = Arc::new(TableHang { inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0) });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         dev.below.store(slab.data_offset(), SeqCst);
         let slab_id = slab.slab_id();

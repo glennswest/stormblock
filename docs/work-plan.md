@@ -5,8 +5,9 @@
 - #843 follows the same disk path: composed source slots are preread outside
   the global extent-map and slab-registry guards; stale entries are retried
   before any composed map or share count is published. The slow-device
-  regression checks both guards during a blocked table read and refuses a
-  concurrent source delete. Source holds span disk minting through readback.
+  regressions check both guards during blocked GPT and slot-table writes and
+  refuse a concurrent source delete. Source holds span disk minting through
+  readback.
 - The API disk composition path now plans under the volume manager, then
   mints and seals GPT goldens and reads back GPT and pallet contents without
   holding it (#841). A composition gate prevents duplicate golden minting.
