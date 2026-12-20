@@ -10,7 +10,12 @@
   manager. Release availability and Stormdist root presence use current
   catalog handles instead of a possibly lagging API table. This addresses
   four of the #839 failure paths without making volume-list GET wait for a
-  publisher. Build and pvetest2/forge1 workload acceptance remain separate.
+  publisher. Main `e38f55fd` compiled, passed all-target lint and initramfs
+  checks in fresh-VM job `638450887f`; the full suite had 1,896 passes and 10
+  failures. The array, RAID shelf and Stormdist regressions pass, while the
+  release download test still rejects its unsealed image. The short run
+  `e30fa6f556` is queued on pvetest1 and image stage `1f32bab88dde` was
+  requested. pvetest2/forge1 workload acceptance remains unverified.
 - The latest source audit found that generic successful API writes still
   awaited a full read-table refresh after durable persistence. Management and
   serve writes now queue the refresh and answer immediately; boothost claims

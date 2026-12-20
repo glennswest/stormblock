@@ -6,6 +6,7 @@
 
 ### 2026-12-20
 - **fix:** #793 and #839 format new array slabs before taking the volume manager and publish their array mapping before the create response; CLI startup persists the registered slab after dropping the manager. Release availability and Stormdist root presence use current catalog handles so an asynchronous list refresh cannot misreport a completed write.
+- **test:** Fresh-VM check `638450887f` at `e38f55fd` passed release compilation, all-target lint and initramfs checks; 1,896 of 1,906 Rust tests passed. Array, RAID shelf and Stormdist regressions now pass; 10 full-suite failures remain tracked by #839. Short run `e30fa6f556` and image stage `1f32bab88dde` were requested.
 - **fix:** #793 queues the volume read-table refresh after successful management and serve writes instead of waiting for a full 10,000-volume scan before responding. Boothost claims retain publication ordering before their completion marker.
 - **fix:** #793 replication waits for a peer's newly created snapshot legs to appear in its asynchronous read table before copying; the slow-claim regression waits for the sealed GPT row's published generation.
 - **test:** #793 check `de79f859b2` passed release compilation, all-target lint, initramfs checks, the publication queue, slow-claim and snapshot-replication regressions; 13 other full-suite failures remain tracked by #839. Image stage `909422901dbb` and short test `c12e66681f` were requested for `f54aa7f1`.
