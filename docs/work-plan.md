@@ -1,5 +1,15 @@
 # stormblock — work plan
 
+## #852 legacy durability refresh — 2026-12-20
+
+- Capture legacy metadata report inputs under a short volume-manager guard.
+  Page cold maps, assemble each slab's record and encode it after releasing
+  that guard. Keep legacy capacity and fits rules and the mixed-format v2
+  usage fields. A mixed v1/v2 slow-pager regression verifies that another
+  manager user acquires the lock while a report is loading a cold map.
+- Source change and regression are ready for the batch's fresh-VM `sh check.sh`
+  build and one node test run.
+
 ## #793 field acceptance — 2026-12-20
 
 - This source audit also found Kubernetes volume GETs taking the manager for
@@ -7,9 +17,9 @@
   manager, and background format-v2 durability scans holding it. These now
   use the published catalog or detach work from the manager. The lock-held
   regression covers the Kubernetes list and detail API. Legacy format-v1
-  durability scans and detached persist record construction still hold the
-  manager while reading large metadata; they are filed and queued as #852
-  and #851 respectively.
+  detached persist record construction still holds the manager while reading
+  large metadata; it is filed and queued as #851. The legacy durability
+  refresh is addressed in #852.
 - This follow-up is on main at `9511841d`, with the Kubernetes writer's
   read-after-write publication fix at `5ddd5a53`. Fresh-VM `sh check.sh`
   job `11cd06f021` passed release compilation, all-target Clippy,

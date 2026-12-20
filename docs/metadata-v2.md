@@ -239,6 +239,12 @@ on first open"), and as built:
   too.
   `/api/v1/slabs/durability` reports such a slab `"stale": true` with a
   `stale` note, and does not count it against `ok`.
+- **Legacy durability report.** On a node with a format-v1 metadata slab,
+  the background refresher copies its manager metadata inputs, then loads
+  cold extent maps, divides the records by slab and measures their encoded
+  size after releasing the volume-manager lock. Format-v1 `fits` means the
+  encoded record fits the reserved region; format-v2 retains its page-usage
+  margin and stale reporting.
 - **Order.** Batches are applied in the order their records were taken (a
   ticket per persist), never skipped for a newer one; a batch taken before a
   failure is dropped (the failure makes the next one whole), and a persist

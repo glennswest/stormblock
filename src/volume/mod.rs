@@ -450,6 +450,275 @@ struct Records {
     v2: Option<persist_v2::V2Records>,
 }
 
+/// In-memory inputs for a legacy durability report. Capturing these under the
+/// manager is bounded to cloning; cold-map I/O and record encoding use this
+/// detached value after the manager guard has gone (#852).
+struct LegacyPressureSnapshot {
+    gem: Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
+    registry: Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
+    volumes: HashMap<VolumeId, Arc<ThinVolumeHandle>>,
+    array_slabs: HashMap<RaidArrayId, SlabId>,
+    slot_size: u64,
+    metadata_slabs: Vec<SlabId>,
+    retentions: HashMap<VolumeId, Retention>,
+    parents: HashMap<VolumeId, VolumeId>,
+    templates: HashSet<VolumeId>,
+    fs_info: HashMap<VolumeId, FsInfo>,
+    owners: HashMap<VolumeId, metadata::Owner>,
+    origins: HashMap<VolumeId, metadata::Origin>,
+    schemes: HashMap<VolumeId, metadata::SchemeExt>,
+    secrets: HashSet<VolumeId>,
+    digests: HashMap<VolumeId, metadata::SealDigest>,
+    namespaces: HashMap<VolumeId, String>,
+    rollbacks: HashMap<VolumeId, metadata::RollbackMark>,
+    grows: HashMap<VolumeId, metadata::GrowPolicy>,
+    flowing_into: std::sync::Mutex<Vec<(SlabId, Vec<SlabId>)>>,
+    v2: Arc<std::sync::Mutex<persist_v2::V2State>>,
+}
+
+impl LegacyPressureSnapshot {
+    fn capture(m: &VolumeManager) -> Self {
+        Self {
+            gem: m.gem.clone(),
+            registry: m.registry.clone(),
+            volumes: m.volumes.clone(),
+            array_slabs: m.array_slabs.clone(),
+            slot_size: m.slot_size.clone(),
+            metadata_slabs: m.metadata_slabs.clone(),
+            retentions: m.retentions.clone(),
+            parents: m.parents.clone(),
+            templates: m.templates.clone(),
+            fs_info: m.fs_info.clone(),
+            owners: m.owners.clone(),
+            origins: m.origins.clone(),
+            schemes: m.schemes.clone(),
+            secrets: m.secrets.clone(),
+            digests: m.digests.clone(),
+            namespaces: m.namespaces.clone(),
+            rollbacks: m.rollbacks.clone(),
+            grows: m.grows.clone(),
+            v2: m.v2.clone(),
+            flowing_into: std::sync::Mutex::new(m.flowing_into.lock().unwrap().clone()),
+        }
+    }
+
+    fn array_of_slab(&self, slab: &SlabId) -> Option<RaidArrayId> {
+        self.array_slabs.iter().find_map(|(array, id)| (id == slab).then_some(*array))
+    }
+
+    async fn metadata_pressure(&self) -> Vec<MetadataPressure> {
+        if let Err(e) = gem::ensure_all_resident(&self.gem).await {
+            tracing::error!("metadata pressure: loading extent maps: {e}");
+        }
+        let records = self.per_slab_metadata().await;
+        let reg = self.registry.read().await;
+        let mut out = Vec::new();
+        for (slab_id, meta) in records {
+            if reg.get(&slab_id).is_some_and(|s| s.format_version() == crate::drive::slab::SLAB_VERSION_2) {
+                let usage = self.v2.lock().unwrap_or_else(|e| e.into_inner()).usage(persist_v2::Sink::Slab(slab_id));
+                let (needed, capacity) = match usage {
+                    Some(u) => (u.pages_used * metav2::PAGE, u.pages_total * metav2::PAGE),
+                    None => (0, reg.get(&slab_id).map(|s| s.metadata_capacity()).unwrap_or(0)),
+                };
+                out.push(MetadataPressure {
+                    slab_id: slab_id.0.to_string(), volumes: meta.volumes.len(),
+                    needed_bytes: needed, capacity_bytes: capacity,
+                    fits: capacity > 0 && needed * 10 <= capacity * 9, stale: false,
+                });
+                continue;
+            }
+            let needed = MetadataStore::encode(&meta).map(|b| b.len() as u64).unwrap_or(0);
+            let capacity = reg.get(&slab_id).map(|s| s.metadata_capacity()).unwrap_or(0);
+            out.push(MetadataPressure {
+                slab_id: slab_id.0.to_string(), volumes: meta.volumes.len(),
+                needed_bytes: needed, capacity_bytes: capacity,
+                fits: capacity > 0 && needed <= capacity, stale: false,
+            });
+        }
+        out
+    }
+
+    async fn per_slab_metadata(&self) -> Vec<(SlabId, metadata::VolumeMetadata)> {
+        if self.metadata_slabs.is_empty() {
+            return Vec::new();
+        }
+        let full = self.snapshot_metadata().await;
+        // One metadata slab carries everything — unless it is dedicated, which
+        // carries only what is pinned to it (#150).
+        if self.metadata_slabs.len() == 1 && !self.registry.read().await.is_dedicated(&self.metadata_slabs[0]) {
+            let mut full = full;
+            // A v1 record's one extent size is its slab's (#156).
+            if let Some(sz) = self.registry.read().await.get(&self.metadata_slabs[0]).map(|s| s.slot_size()) {
+                full.extent_size = sz;
+            }
+            return vec![(self.metadata_slabs[0], full)];
+        }
+        let pins: HashMap<VolumeId, SlabId> = self
+            .volumes
+            .iter()
+            .filter_map(|(id, h)| h.pinned_slab().map(|p| (*id, p)))
+            .collect();
+
+        let mut roles: HashMap<VolumeId, SlabRole> = HashMap::new();
+        for (id, handle) in &self.volumes {
+            roles.insert(*id, handle.placement_role());
+        }
+        let touched: HashMap<VolumeId, HashSet<SlabId>> = {
+            let gem = self.gem.read().await;
+            self.volumes
+                .keys()
+                .map(|id| {
+                    let slabs = gem
+                        .get_volume_map(id)
+                        .map(|m| m.all_legs().map(|l| l.slab_id).collect())
+                        .unwrap_or_default();
+                    (*id, slabs)
+                })
+                .collect()
+        };
+        let reg = self.registry.read().await;
+        // Where a volume with no extents is recorded: the first metadata
+        // slab whose role matches it.
+        let sizes: HashMap<VolumeId, u64> = self.volumes.iter().map(|(id, h)| (*id, h.extent_size())).collect();
+        let home = |vid: &VolumeId| -> Option<SlabId> {
+            if let Some(p) = pins.get(vid) {
+                return self.metadata_slabs.contains(p).then_some(*p);
+            }
+            let want = roles.get(vid).copied().unwrap_or_default();
+            let ok = |s: &SlabId| reg.role_of(s) == want && !reg.is_dedicated(s);
+            // Where its first write would land: a slab of its size (#156).
+            let size = sizes.get(vid).copied().unwrap_or(0);
+            self.metadata_slabs
+                .iter()
+                .copied()
+                .find(|s| ok(s) && reg.size_ok(s, size))
+                .or_else(|| self.metadata_slabs.iter().copied().find(|s| ok(s)))
+        };
+        let array_of: HashMap<SlabId, RaidArrayId> = self
+            .array_slabs
+            .iter()
+            .map(|(array, slab)| (*slab, *array))
+            .collect();
+
+        let flowing = self.flowing_into.lock().unwrap().clone();
+        let flows_into = |slab_id: &SlabId, on: &HashSet<SlabId>| {
+            flowing.iter().any(|(dest, sources)| dest == slab_id && sources.iter().any(|s| on.contains(s)))
+        };
+
+        self.metadata_slabs
+            .iter()
+            .map(|slab_id| {
+                let volumes: Vec<_> = full
+                    .volumes
+                    .iter()
+                    .filter(|v| match touched.get(&v.id) {
+                        Some(on) if !on.is_empty() => on.contains(slab_id) || flows_into(slab_id, on),
+                        _ => home(&v.id) == Some(*slab_id),
+                    })
+                    .cloned()
+                    .collect();
+                let arrays: Vec<_> = match array_of.get(slab_id) {
+                    Some(array_id) => full
+                        .arrays
+                        .iter()
+                        .filter(|a| a.array_id == *array_id)
+                        .cloned()
+                        .collect(),
+                    None => Vec::new(),
+                };
+                (
+                    *slab_id,
+                    metadata::VolumeMetadata {
+                        // A v1 record's one extent size is its slab's (#156).
+                        extent_size: reg.get(slab_id).map(|s| s.slot_size()).unwrap_or(full.extent_size),
+                        arrays,
+                        volumes,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    async fn snapshot_metadata(&self) -> metadata::VolumeMetadata {
+        // Gather per-volume info before taking gem/registry locks so we never
+        // hold them across a volume-handle await (I/O paths lock the volume
+        // first, then gem/registry).
+        let mut vol_info = Vec::with_capacity(self.volumes.len());
+        for (id, handle) in &self.volumes {
+            vol_info.push((
+                *id,
+                handle.name().await,
+                handle.capacity_bytes(),
+                handle.redundancy(),
+                handle.failed_slabs(),
+                handle.is_sealed(),
+                handle.access(),
+                handle.pinned_slab(),
+                handle.lba(),
+                handle.extent_size(),
+            ));
+        }
+
+        let gem = self.gem.read().await;
+        let reg = self.registry.read().await;
+        let arrays = self
+            .array_slabs
+            .iter()
+            .map(|(array_id, slab_id)| metadata::ArrayRecord {
+                array_id: *array_id,
+                total_capacity: reg
+                    .get(slab_id)
+                    .map(|s| s.total_slots() * s.slot_size())
+                    .unwrap_or(0),
+            })
+            .collect();
+        let volumes = vol_info
+            .into_iter()
+            .map(|(id, name, virtual_size, redundancy, failed_slabs, sealed, access, pinned, lba, extent_size)| metadata::VolumeRecord {
+                id,
+                name,
+                virtual_size,
+                // A pin travels as the array the slab is (#150).
+                array_id: pinned.and_then(|p| self.array_of_slab(&p)),
+                retention: self.retentions.get(&id).copied().unwrap_or_default(),
+                parent: self.parents.get(&id).copied(),
+                sealed,
+                template: self.templates.contains(&id),
+                access,
+                fs: self.fs_info.get(&id).cloned(),
+                owner: self.owners.get(&id).cloned(),
+                origin: self.origins.get(&id).copied().unwrap_or_default(),
+                tier: self.volumes.get(&id).map(|h| h.preferred_tier()).filter(|t| *t != StorageTier::Hot),
+                digest: self.digests.get(&id).copied(),
+                scheme: self.schemes.get(&id).copied().or_else(|| metadata::SchemeExt::of_policy(&redundancy)),
+                layout: self.volumes.get(&id).map(|h| h.layout()).unwrap_or_default(),
+                secret: self.secrets.contains(&id),
+                namespace: self.namespaces.get(&id).cloned(),
+                rollback: self.rollbacks.get(&id).cloned(),
+                grow: self.grows.get(&id).copied(),
+                lba,
+                extents: gem
+                    .get_volume_map(&id)
+                    .map(|m| m.extents.to_btree())
+                    .unwrap_or_default(),
+                redundancy,
+                parity: gem
+                    .get_volume_map(&id)
+                    .map(|m| m.parity.clone())
+                    .unwrap_or_default(),
+                failed_slabs,
+                extent_size,
+            })
+            .collect();
+        metadata::VolumeMetadata {
+            extent_size: self.slot_size,
+            arrays,
+            volumes,
+        }
+    }
+
+}
+
 /// How many times a delete reads its slot entries again, with the extent map
 /// and registry let go, before it reads what is left under them (#805).
 pub const PREREAD_TRIES: u32 = 3;
@@ -4191,8 +4460,9 @@ impl VolumeManager {
         out
     }
 
-    /// The normal format-v2 health scan holds no volume-manager mutex. The
-    /// legacy format-v1 fallback still needs its encoded per-slab record.
+    /// The normal format-v2 health scan holds no volume-manager mutex. A
+    /// legacy format-v1 report takes a short metadata snapshot, then pages
+    /// and encodes the per-slab records after releasing the manager (#852).
     pub async fn metadata_pressure_unlocked(
         vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
     ) -> (Option<String>, Vec<MetadataPressure>) {
@@ -4205,8 +4475,11 @@ impl VolumeManager {
             .is_none_or(|s| s.format_version() != crate::drive::slab::SLAB_VERSION_2));
         if v1 {
             drop(reg);
-            let m = vm.lock().await;
-            return (m.durability_fault(), m.metadata_pressure().await);
+            let snapshot = {
+                let m = vm.lock().await;
+                LegacyPressureSnapshot::capture(&m)
+            };
+            return (fault, snapshot.metadata_pressure().await);
         }
         let st = v2.lock().unwrap_or_else(|e| e.into_inner());
         (fault, Self::metadata_pressure_v2(&slabs, &reg, &st))
@@ -5682,6 +5955,63 @@ async fn raise_shares(reg: &mut SlabRegistry, view: &gem::SlotView, rebuilt: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SlowPressurePager {
+        map: gem::VolumeExtentMap,
+        started: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl gem::Pager for SlowPressurePager {
+        async fn load(&self, _: VolumeId) -> std::io::Result<gem::VolumeExtentMap> {
+            self.started.store(true, std::sync::atomic::Ordering::Release);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Ok(self.map.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_legacy_pressure_pages_cold_maps_without_manager_lock() {
+        use crate::drive::filedev::FileDevice;
+        use crate::drive::slab::{SlabFormat, SLAB_VERSION, SLAB_VERSION_2};
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = VolumeManager::new(4096);
+        let mut ids = Vec::new();
+        for (name, version) in [("legacy", SLAB_VERSION), ("current", SLAB_VERSION_2)] {
+            let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_with_capacity(
+                dir.path().join(name).to_str().unwrap(), 64 << 20,
+            ).await.unwrap());
+            let mut opts = SlabFormat::new(4096, StorageTier::Hot).with_version(version);
+            opts.metadata_bytes = 8192;
+            let slab = Slab::format_with(dev, opts).await.unwrap();
+            ids.push(slab.slab_id());
+            manager.add_slab(slab).await;
+        }
+        manager.persist_to_slabs(ids.clone());
+        let cold_id = VolumeId::new();
+        let mut map = GlobalExtentMap::new();
+        map.insert(cold_id, 0, gem::ExtentLocation::new(ids[0], 0));
+        let saved = map.get_volume_map(&cold_id).unwrap().clone();
+        assert!(map.evict(cold_id));
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        map.set_pager(Some(Arc::new(SlowPressurePager { map: saved, started: started.clone() })));
+        manager.gem = Arc::new(crate::lockwatch::TrackedRwLock::new(map));
+        let vm = Arc::new(crate::lockwatch::TrackedMutex::new(manager));
+        let task = {
+            let vm = vm.clone();
+            tokio::spawn(async move { VolumeManager::metadata_pressure_unlocked(&vm).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !started.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("legacy refresh did not page the cold map");
+        tokio::time::timeout(std::time::Duration::from_millis(100), vm.lock()).await
+            .expect("legacy durability refresh held the volume manager");
+        let (_, report) = task.await.unwrap();
+        assert_eq!(report.len(), 2);
+        assert!(report.iter().all(|row| row.volumes == 0 && !row.stale));
+    }
 
     struct SlowRepairWrites {
         inner: Arc<dyn crate::drive::BlockDevice>,
