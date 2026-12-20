@@ -110,7 +110,13 @@ async fn rollback_copies_are_said_and_pruned_to_the_newest_of_each_name() {
     // mark on a person's `data@east` is cleared.
     assert_eq!(stormblock::mgmt::rollback::mark_by_name(&state).await, 3);
     assert!(state.volume_manager.lock().await.rollback(&east).is_none(), "data@east is no rollback copy");
-    let rb = names(&c, format!("{base}/api/v1/volumes?kind=rollback")).await;
+    let rb = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let rows = names(&c, format!("{base}/api/v1/volumes?kind=rollback")).await;
+            if rows.len() == 7 { break rows; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.expect("rollback marks were not published");
     assert_eq!(
         rb,
         [

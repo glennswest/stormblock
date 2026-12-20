@@ -66,13 +66,31 @@ async fn add_drive(c: &reqwest::Client, api: &str, dir: &TempDir, name: &str, sh
 /// The slabs a volume's data legs are on.
 async fn slabs_of(c: &reqwest::Client, api: &str, id: VolumeId) -> BTreeSet<String> {
     let (_, v) = call(c, reqwest::Method::GET, format!("{api}/volumes/{}", id.0), None).await;
-    v["placement"]["slabs"]
-        .as_array()
-        .unwrap()
-        .iter()
+    let Some(slabs) = v["placement"]["slabs"].as_array() else { return BTreeSet::new() };
+    slabs.iter()
         .filter(|s| s["legs"].as_u64().unwrap_or(0) + s["parity_legs"].as_u64().unwrap_or(0) > 0)
         .map(|s| s["id"].as_str().unwrap().to_string())
         .collect()
+}
+
+async fn slabs_until(c: &reqwest::Client, api: &str, id: VolumeId, ready: impl Fn(&BTreeSet<String>) -> bool) -> BTreeSet<String> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let slabs = slabs_of(c, api, id).await;
+            if ready(&slabs) { return slabs; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.expect("volume placement was not published")
+}
+
+async fn volume_until(c: &reqwest::Client, api: &str, id: VolumeId, ready: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (_, volume) = call(c, reqwest::Method::GET, format!("{api}/volumes/{}", id.0), None).await;
+            if ready(&volume) { return volume; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.expect("volume row was not published")
 }
 
 async fn wait_done(c: &reqwest::Client, api: &str, id: VolumeId) -> Value {
@@ -123,7 +141,7 @@ async fn a_volume_moves_onto_a_named_drive_while_written_and_stays_there() {
     assert!(s == 200 || s == 201, "{v}");
     let disk = vid(&v);
     write(&state, disk, 0..16, 1).await;
-    let from = slabs_of(&c, &api, disk).await;
+    let from = slabs_until(&c, &api, disk, |slabs| slabs.len() == 1).await;
     assert_eq!(from.len(), 1, "{from:?}");
     let from = from.into_iter().next().unwrap();
     let to_slab = [&s0, &s1, &s2].into_iter().find(|s| **s != from).unwrap().clone();
@@ -161,15 +179,15 @@ async fn a_volume_moves_onto_a_named_drive_while_written_and_stays_there() {
     assert!(done["moved"].as_u64().unwrap() >= 1, "{done:#}");
     assert!(done["target"].as_str().unwrap().contains(&to_drive), "{done:#}");
     check(&state, disk, 0..16, 50).await;
-    assert_eq!(slabs_of(&c, &api, disk).await, [to_slab.clone()].into());
+    assert_eq!(slabs_until(&c, &api, disk, |slabs| slabs.len() == 1 && slabs.contains(&to_slab)).await, [to_slab.clone()].into());
 
     // The volume says where it is going, and its new extents keep there.
-    let (_, got) = call(&c, reqwest::Method::GET, format!("{api}/volumes/{}", disk.0), None).await;
+    let got = volume_until(&c, &api, disk, |v| v["target"]["to"]["drive"] == to_drive && v["move"]["state"] == "done").await;
     assert_eq!(got["target"]["to"]["drive"], to_drive, "{got:#}");
     assert_eq!(got["move"]["state"], "done");
     write(&state, disk, 16..28, 7).await;
     check(&state, disk, 16..28, 7).await;
-    assert_eq!(slabs_of(&c, &api, disk).await, [to_slab.clone()].into(), "new extents stay on the drive");
+    assert_eq!(slabs_until(&c, &api, disk, |slabs| slabs.len() == 1 && slabs.contains(&to_slab)).await, [to_slab.clone()].into(), "new extents stay on the drive");
     // A tier move would undo it: refused while the target stands.
     let (s, e) = call(&c, reqwest::Method::POST, format!("{api}/volumes/{}/tier", disk.0), Some(json!({ "tier": "hot" }))).await;
     assert_eq!(s, 409, "{e}");
@@ -180,10 +198,10 @@ async fn a_volume_moves_onto_a_named_drive_while_written_and_stays_there() {
     let done = wait_done(&c, &api, disk).await;
     assert_eq!(done["state"], "done", "{done:#}");
     assert_eq!(done["to_move"], 28, "{done:#}");
-    let now = slabs_of(&c, &api, disk).await;
+    let now = slabs_until(&c, &api, disk, |slabs| !slabs.is_empty() && !slabs.contains(&to_slab)).await;
     assert!(!now.contains(&to_slab), "{now:?}");
     write(&state, disk, 28..32, 9).await;
-    assert!(!slabs_of(&c, &api, disk).await.contains(&to_slab));
+    assert!(!slabs_until(&c, &api, disk, |slabs| !slabs.is_empty() && !slabs.contains(&to_slab)).await.contains(&to_slab));
     check(&state, disk, 0..16, 50).await;
     check(&state, disk, 16..28, 7).await;
     check(&state, disk, 28..32, 9).await;
@@ -193,7 +211,7 @@ async fn a_volume_moves_onto_a_named_drive_while_written_and_stays_there() {
     assert_eq!(s, 200, "{r}");
     assert_eq!(r["released"], true);
     assert!(stormblock::volume::target::of(&disk).is_none());
-    let (_, got) = call(&c, reqwest::Method::GET, format!("{api}/volumes/{}", disk.0), None).await;
+    let got = volume_until(&c, &api, disk, |v| v.get("target").is_none()).await;
     assert!(got.get("target").is_none(), "{got:#}");
 
     // A mirror cannot be moved onto one drive: its legs stay apart.
@@ -208,7 +226,7 @@ async fn a_volume_moves_onto_a_named_drive_while_written_and_stays_there() {
     assert_eq!(s, 202, "{e}");
     let done = wait_done(&c, &api, mirror).await;
     assert_eq!(done["state"], "done", "{done:#}");
-    assert_eq!(slabs_of(&c, &api, mirror).await, [s1.clone(), s2.clone()].into());
+    assert_eq!(slabs_until(&c, &api, mirror, |slabs| slabs.len() == 2 && slabs.contains(&s1) && slabs.contains(&s2)).await, [s1.clone(), s2.clone()].into());
     check(&state, mirror, 0..8, 3).await;
 
     // Asked at creation (stormstorage#106): every extent on the slab named.
@@ -222,7 +240,7 @@ async fn a_volume_moves_onto_a_named_drive_while_written_and_stays_there() {
     assert!(s == 200 || s == 201, "{v}");
     let leg = vid(&v);
     write(&state, leg, 0..8, 11).await;
-    assert_eq!(slabs_of(&c, &api, leg).await, [s2.clone()].into());
+    assert_eq!(slabs_until(&c, &api, leg, |slabs| slabs.len() == 1 && slabs.contains(&s2)).await, [s2.clone()].into());
     // A target that cannot be had is no volume at all.
     let (s, e) = call(
         &c,
@@ -257,7 +275,7 @@ async fn a_volume_moves_onto_a_named_drive_while_written_and_stays_there() {
         let id = state.volume_manager.lock().await.find_volume(name).await.unwrap();
         write(&state, id, 0..8, seed).await;
         check(&state, id, 0..8, seed).await;
-        assert_eq!(slabs_of(&c, &api, id).await, [slab.clone()].into(), "{name}");
+        assert_eq!(slabs_until(&c, &api, id, |slabs| slabs.len() == 1 && slabs.contains(slab)).await, [slab.clone()].into(), "{name}");
     }
     let refused = [
         (json!({ "slab_id": uuid::Uuid::new_v4().to_string() }), 8 * MIB, 404),
@@ -308,12 +326,13 @@ async fn requests_to_move_one_volume_at_once_start_one_move() {
         assert_eq!(accepted.len(), 1, "round {round}: one move: {answers:?}");
         assert_eq!(refused, asks.len() - 1, "round {round}: {answers:?}");
         let to = accepted[0].clone();
-        let (_, got) = call(&c, reqwest::Method::GET, format!("{api}/volumes/{}", disk.0), None).await;
+        let got = volume_until(&c, &api, disk, |v| v["target"]["to"]["drive"] == to).await;
         assert_eq!(got["target"]["to"]["drive"], to, "round {round}: the target is the accepted move's: {got:#}");
         let done = wait_done(&c, &api, disk).await;
         assert_eq!(done["state"], "done", "round {round}: {done:#}");
         assert!(done["target"].as_str().unwrap().contains(&to), "{done:#}");
-        assert_eq!(slabs_of(&c, &api, disk).await, [slab_of(&to)].into(), "round {round}: on the accepted drive");
+        let target_slab = slab_of(&to);
+        assert_eq!(slabs_until(&c, &api, disk, |slabs| slabs.len() == 1 && slabs.contains(&target_slab)).await, [target_slab].into(), "round {round}: on the accepted drive");
         check(&state, disk, 0..16, 3).await;
         // Back off it for the next round, so every round moves something.
         let (s, e) = call(&c, reqwest::Method::DELETE, format!("{api}/volumes/{}/move?release=true", disk.0), None).await;

@@ -71,6 +71,16 @@ async fn placement(c: &reqwest::Client, api: &str, id: VolumeId) -> Value {
     call(c, reqwest::Method::GET, format!("{api}/volumes/{}", id.0), None).await.1["placement"].clone()
 }
 
+async fn placement_until(c: &reqwest::Client, api: &str, id: VolumeId, ready: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let p = placement(c, api, id).await;
+            if ready(&p) { return p; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.expect("published placement did not catch up")
+}
+
 /// Legs per shelf, from a volume's placement.
 fn legs_by_shelf(p: &Value) -> std::collections::BTreeMap<String, u64> {
     let mut m = std::collections::BTreeMap::new();
@@ -120,7 +130,7 @@ async fn a_node_with_several_drives_places_fails_rebuilds_and_grows() {
     assert_eq!(plain["layout"], "affine", "{plain}");
     let plain = VolumeId(plain["id"].as_str().unwrap().parse().unwrap());
     fill(&state, plain, 16, 1).await;
-    let p = placement(&c, &api, plain).await;
+    let p = placement_until(&c, &api, plain, |p| p["drives"].as_array().is_some_and(|d| d.len() == 1)).await;
     assert_eq!(p["drives"].as_array().unwrap().len(), 1, "16 extents on one drive: {p:#}");
     // One that asks to spread: each extent on the most-free slab.
     let (s, scratch) = call(&c, reqwest::Method::POST, format!("{api}/volumes"), Some(json!({ "name": "scratch", "size": "32M", "placement": "spread" }))).await;
@@ -128,7 +138,7 @@ async fn a_node_with_several_drives_places_fails_rebuilds_and_grows() {
     assert_eq!(scratch["layout"], "spread");
     let scratch = VolumeId(scratch["id"].as_str().unwrap().parse().unwrap());
     fill(&state, scratch, 16, 9).await;
-    let p = placement(&c, &api, scratch).await;
+    let p = placement_until(&c, &api, scratch, |p| p["drives"].as_array().is_some_and(|d| d.len() == 3)).await;
     // The emptiest each time: the three drives `plain` is not on (16 slots
     // emptier than its drive, which 16 extents over three never reach).
     assert_eq!(p["drives"].as_array().unwrap().len(), 3, "16 extents over the three emptier drives: {p:#}");
@@ -140,7 +150,11 @@ async fn a_node_with_several_drives_places_fails_rebuilds_and_grows() {
     assert!(s == 200 || s == 201, "{m}");
     let m = VolumeId(m["id"].as_str().unwrap().parse().unwrap());
     fill(&state, m, 8, 50).await;
-    let by = legs_by_shelf(&placement(&c, &api, m).await);
+    let by = legs_by_shelf(&placement_until(&c, &api, m, |p| {
+        if p["slabs"].as_array().is_none() { return false; }
+        let by = legs_by_shelf(p);
+        by.get("A") == Some(&8) && by.get("B") == Some(&8)
+    }).await);
     assert_eq!(by.get("A"), Some(&8));
     assert_eq!(by.get("B"), Some(&8));
 
@@ -189,13 +203,16 @@ async fn a_node_with_several_drives_places_fails_rebuilds_and_grows() {
     // The mirror is rebuilt around it; nothing of either volume is left on it.
     let d0_path = dir.path().join("d0.img").to_string_lossy().to_string();
     for (id, name) in [(m, "m"), (plain, "plain"), (scratch, "scratch")] {
-        let p = placement(&c, &api, id).await;
+        let p = placement_until(&c, &api, id, |p| p["slabs"].as_array().is_some_and(|slabs| {
+            slabs.iter().all(|s| s["drive"]["path"] != d0_path.as_str())
+        })).await;
         assert!(
             p["slabs"].as_array().unwrap().iter().all(|s| s["drive"]["path"] != d0_path.as_str()),
             "{name} still has legs on the failed drive: {p:#}"
         );
     }
-    let p = placement(&c, &api, m).await;
+    let p = placement_until(&c, &api, m, |p| p["legs"]["health"] == "healthy"
+        && p["legs"]["missing"] == 0).await;
     assert_eq!(p["legs"]["missing"], 0, "{p:#}");
     assert_eq!(p["legs"]["health"], "healthy");
     let by = legs_by_shelf(&p);

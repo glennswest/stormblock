@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **test:** #839 aligns full-suite regressions with asynchronous volume publication and the current immutable-image contract: placement, rollback, secret and snapshot-change checks wait for their published generation; release download fixtures seal their image; digest verification expects a fresh read. Short-transfer injection follows the checkpoint's allocated page, and the power-cut test accepts a flow-over that gives up under concurrent writes.
 - **fix:** #793 and #839 format new array slabs before taking the volume manager and publish their array mapping before the create response; CLI startup persists the registered slab after dropping the manager. Release availability and Stormdist root presence use current catalog handles so an asynchronous list refresh cannot misreport a completed write.
 - **test:** Fresh-VM check `638450887f` at `e38f55fd` passed release compilation, all-target lint and initramfs checks; 1,896 of 1,906 Rust tests passed. Array, RAID shelf and Stormdist regressions now pass; 10 full-suite failures remain tracked by #839. Short run `e30fa6f556` and image stage `1f32bab88dde` were requested.
 - **fix:** #793 queues the volume read-table refresh after successful management and serve writes instead of waiting for a full 10,000-volume scan before responding. Boothost claims retain publication ordering before their completion marker.

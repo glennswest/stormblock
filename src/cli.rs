@@ -13946,7 +13946,11 @@ file = "{state}"
                 super::flow_slabs(succ.gem(), succ.registry(), data_src, data_dest, persist, None, 0).await
             };
             tokio::select! {
-                r = flow_both => panic!("{t}: the flow-over was meant to be cut: {r:?}"),
+                // Concurrent writers may make the flow-over give up before
+                // this progress threshold. That is also an unfinished
+                // handover: a power cut must still preserve acknowledged
+                // writes on the source slabs. Completing the move is not.
+                r = flow_both => assert!(r.is_none(), "{t}: the flow-over completed before the requested cut"),
                 _ = cut.notified() => {}
             }
             let left = super::extents_on(succ.gem(), sys_src).await + super::extents_on(succ.gem(), data_src).await;

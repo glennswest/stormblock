@@ -1,5 +1,17 @@
 # stormblock — work plan
 
+## #839 full-suite finding — 2026-12-20
+
+- The #793 publisher deliberately lets GET lag a completed write by one
+  generation. The remaining integration tests that inspect placement,
+  rollback marks, secret inventory and snapshot changes now poll for the
+  generation containing the state they assert. Release download fixtures
+  seal the image first, as the download route requires; digest checks expect
+  fresh reads under the sealed-integrity rule. The metadata short-transfer
+  fault now follows the allocated checkpoint page, and a flow-over that gives
+  up under concurrent writes remains a valid power-cut point. The whole
+  change is written before its one fresh-VM check.
+
 ## #793 manager I/O follow-up — 2026-12-19
 
 - Full-suite source follow-up: new RAID arrays formatted their slab under the

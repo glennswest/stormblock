@@ -2144,7 +2144,8 @@ mod tests {
             self.inner.read(offset, buf).await
         }
         async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
-            if self.short_write_at.load(Ordering::Relaxed) == offset {
+            let short_at = self.short_write_at.load(Ordering::Relaxed);
+            if short_at == offset || short_at == u64::MAX - 1 {
                 return Ok(buf.len() - 1);
             }
             self.inner.write(offset, buf).await
@@ -2183,7 +2184,10 @@ mod tests {
         let failure = MetaV2::open(dev.clone(), 0, size).await.err().expect("short log read fails recovery");
         assert!(failure.to_string().contains("short metadata read"));
         dev.short_read_at.store(u64::MAX, Ordering::Relaxed);
-        dev.short_write_at.store(PAGE, Ordering::Relaxed);
+        // Checkpoint allocates a tree page before publishing its next
+        // superblock; the page number depends on prior log replay. Fail its
+        // first write regardless of that allocation.
+        dev.short_write_at.store(u64::MAX - 1, Ordering::Relaxed);
         assert!(store.checkpoint().await.unwrap_err().to_string().contains("short write"));
         assert!(!store.overlay.is_empty(), "failed checkpoint keeps its pending record");
     }

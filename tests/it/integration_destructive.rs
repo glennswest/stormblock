@@ -850,7 +850,9 @@ async fn a_sealed_volumes_digest_is_every_byte_and_kept_for_its_seal() {
     assert_eq!(first["size_bytes"], 4 * MIB);
     assert_eq!(first["cached"], false);
     let (_, again) = digest("").await;
-    assert_eq!((again["sha256"].clone(), again["cached"].clone()), (first["sha256"].clone(), json!(true)), "kept for the seal");
+    // Each verification reads the current legs: a sealed drive can return
+    // different bytes without a seal-epoch change (#828).
+    assert_eq!((again["sha256"].clone(), again["cached"].clone()), (first["sha256"].clone(), json!(false)), "read again for this seal");
     let (_, refreshed) = digest("?refresh=true").await;
     assert_eq!((refreshed["sha256"].clone(), refreshed["cached"].clone()), (first["sha256"].clone(), json!(false)));
     assert_eq!(call(&n, reqwest::Method::GET, "/volumes/golden-x/digest", Some(NODE), None).await, 200, "by name too");

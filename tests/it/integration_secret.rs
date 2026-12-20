@@ -64,7 +64,15 @@ async fn a_secret_volume_is_never_copied_or_exposed_and_is_erased_when_deleted()
     let other = state.volume_manager.lock().await.create_volume_any("other", 8 * MIB).await.unwrap();
     let got: serde_json::Value = c.get(format!("{base}/volumes/{id}")).send().await.unwrap().json().await.unwrap();
     assert_eq!(got["secret"], true, "{got}");
-    let list: serde_json::Value = c.get(format!("{base}/volumes")).send().await.unwrap().json().await.unwrap();
+    let list: serde_json::Value = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let list: serde_json::Value = c.get(format!("{base}/volumes")).send().await.unwrap().json().await.unwrap();
+            if list["items"].as_array().is_some_and(|items| items.iter().any(|x| x["id"] == other.0.to_string())) {
+                break list;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.expect("direct manager create was not published");
     let mine = list["items"].as_array().unwrap().iter().find(|x| x["id"] == id.to_string()).unwrap().clone();
     assert_eq!(mine["secret"], true, "the listing says so: {mine}");
     let o = list["items"].as_array().unwrap().iter().find(|x| x["id"] == other.0.to_string()).unwrap().clone();

@@ -168,7 +168,14 @@ async fn a_full_then_an_incremental_ship() {
     vol.flush().await.unwrap();
     let (_, s2) = call(&c, reqwest::Method::POST, format!("{api}/snapshots"), Some(json!({"name": "s2", "volume_id": vid.0.to_string()}))).await;
     let s2 = s2["id"].as_str().unwrap().to_string();
-    let (_, ch) = call(&c, reqwest::Method::GET, format!("{api}/snapshots/{s2}/changes?base={s1}"), None).await;
+    let ch = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (status, body) = call(&c, reqwest::Method::GET, format!("{api}/snapshots/{s2}/changes?base={s1}"), None).await;
+            if status == 200 { break body; }
+            assert_eq!(status, 404, "{body}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.expect("snapshot changes were not published");
     assert_eq!(
         ch["ranges"],
         json!([{"offset": 2 * MIB, "length": 2 * MIB, "zero": false}, {"offset": 5 * MIB, "length": MIB, "zero": true}, {"offset": 12 * MIB, "length": MIB, "zero": false}]),

@@ -68,6 +68,10 @@ async fn create_volume(base: &str, c: &reqwest::Client, name: &str) -> String {
 }
 
 async fn publish(base: &str, c: &reqwest::Client, version: &str, volume: &str) {
+    let sealed = c.post(format!("{base}/api/v1/volumes/{volume}/seal"))
+        .json(&serde_json::json!({"force": true}))
+        .send().await.unwrap();
+    assert_eq!(sealed.status(), 200, "seal the immutable release image");
     let resp = c
         .post(format!("{base}/api/v1/releases"))
         .json(&serde_json::json!({
