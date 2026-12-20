@@ -411,7 +411,9 @@ trusted keys (rotation, one per release line) picks the right one.
   The disk compose API writes and seals its two GPT goldens, then reads the
   composed GPT and pallet manifests back before returning. These device
   operations run without holding the volume manager, so unrelated volume
-  requests can continue while a GPT device is slow.
+  requests can continue while a GPT device is slow. Source slot entries are
+  read before composition takes the global extent-map and slab-registry write
+  guards; a changed table is reread before sharing its slots.
 - Pallet listings carry `signature`: `unsigned`, `ed25519:<key id>` or
   `malformed: …`.
 

@@ -2601,10 +2601,27 @@ impl VolumeManager {
             gem::ensure_resident(&gem, component.source).await
                 .map_err(|e| VolumeError::InvalidSize(e.to_string()))?;
         }
-        let vol = {
-            let mut map = gem.write().await;
-            let mut slabs = registry.write().await;
-            compose::compose_volume(name, declared_size, extent_size, &components, &mut map, &mut slabs).await?
+        let mut retries = 0;
+        let vol = loop {
+            let mut pre: HashMap<SlabId, crate::drive::slottable::Preread> = HashMap::new();
+            for component in &components {
+                for (slab, read) in Self::preread_with(&gem, &registry, component.source).await? {
+                    match pre.get_mut(&slab) {
+                        Some(existing) if existing.epoch == read.epoch => existing.entries.extend(read.entries),
+                        _ => { pre.insert(slab, read); }
+                    }
+                }
+            }
+            let attempt = {
+                let mut map = gem.write().await;
+                let mut slabs = registry.write().await;
+                compose::compose_volume_prepared(name, declared_size, extent_size, &components, &mut map, &mut slabs, &pre)?
+            };
+            if let Some(vol) = attempt { break vol; }
+            retries += 1;
+            if retries % 16 == 0 {
+                tracing::warn!(name, retries, "composed volume: slot entries changed; rereading without global guards");
+            }
         };
         let id = vol.id();
         {
@@ -6189,6 +6206,7 @@ mod redundancy_tests {
         inner: Arc<dyn crate::drive::BlockDevice>,
         hang: Arc<std::sync::atomic::AtomicBool>,
         hit: Arc<std::sync::atomic::AtomicBool>,
+        read_hang: std::sync::atomic::AtomicBool,
         below: std::sync::atomic::AtomicU64,
     }
 
@@ -6210,6 +6228,13 @@ mod redundancy_tests {
             self.inner.device_type()
         }
         async fn read(&self, offset: u64, buf: &mut [u8]) -> crate::drive::DriveResult<usize> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if offset < self.below.load(SeqCst) && self.read_hang.load(SeqCst) {
+                self.hit.store(true, SeqCst);
+                while self.read_hang.load(SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
             self.inner.read(offset, buf).await
         }
         async fn write(&self, offset: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> {
@@ -6242,7 +6267,8 @@ mod redundancy_tests {
         let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let dev = Arc::new(TableHang {
-            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0),
+            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
+            read_hang: AtomicBool::new(false), below: AtomicU64::new(0),
         });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         dev.below.store(slab.data_offset(), SeqCst);
@@ -6289,28 +6315,45 @@ mod redundancy_tests {
         let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let dev = Arc::new(TableHang {
-            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0),
+            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
+            read_hang: AtomicBool::new(false), below: AtomicU64::new(0),
         });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         let mut manager = VolumeManager::new(slot);
         manager.add_slab(slab).await;
         let member = manager.create_volume_any("disk-member", slot).await.unwrap();
+        manager.get_volume_handle(&member).unwrap().write(0, &[3; 4096]).await.unwrap();
+        let gem = manager.gem.clone();
+        let registry = manager.registry.clone();
         let vm = Arc::new(crate::lockwatch::TrackedMutex::new(manager));
         let mut spec = crate::volume::disk::DiskSpec::new("composed-disk");
         spec.partitions.push(crate::volume::disk::DiskPartition::new(member));
 
         dev.below.store(u64::MAX, SeqCst);
-        hang.store(true, SeqCst);
+        dev.read_hang.store(true, SeqCst);
         let task = {
             let vm = vm.clone();
             tokio::spawn(async move { VolumeManager::compose_disk_unlocked(&vm, spec).await })
         };
         let start = std::time::Instant::now();
         while !hit.load(SeqCst) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "compose reaches slot-table read");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(vm.try_lock().is_ok(), "slot-table read does not hold the volume manager");
+        assert!(gem.try_read().is_ok(), "slot-table read does not hold the extent map");
+        assert!(registry.try_read().is_ok(), "slot-table read does not hold the slab registry");
+        hit.store(false, SeqCst);
+        hang.store(true, SeqCst);
+        dev.read_hang.store(false, SeqCst);
+        let start = std::time::Instant::now();
+        while !hit.load(SeqCst) {
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "compose reaches GPT write");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert!(vm.try_lock().is_ok(), "GPT I/O does not hold the volume manager");
+        assert!(vm.try_lock().is_ok(), "GPT write does not hold the volume manager");
+        assert!(gem.try_read().is_ok(), "GPT write does not hold the extent map");
+        assert!(registry.try_read().is_ok(), "GPT write does not hold the slab registry");
         hang.store(false, SeqCst);
         let report = task.await.unwrap().unwrap();
         assert!(report.gpt_minted);
@@ -6332,7 +6375,7 @@ mod redundancy_tests {
         let path = d.join("node-data.bin").to_str().unwrap().to_string();
         let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let dev = Arc::new(TableHang { inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0) });
+        let dev = Arc::new(TableHang { inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), read_hang: AtomicBool::new(false), below: AtomicU64::new(0) });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         dev.below.store(slab.data_offset(), SeqCst);
         let slab_id = slab.slab_id();

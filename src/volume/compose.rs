@@ -92,6 +92,49 @@ pub(crate) async fn share_into(
     Ok(count)
 }
 
+/// Share from a complete slot-table snapshot. A changed table epoch or new
+/// source leg requests another preread before either map is mutated.
+fn share_into_prepared(
+    dest_id: VolumeId,
+    slot_size: u64,
+    components: &[Component],
+    gem: &mut GlobalExtentMap,
+    registry: &mut SlabRegistry,
+    pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
+) -> Result<Option<usize>, VolumeError> {
+    let mut shared: HashMap<SlabId, Vec<u64>> = HashMap::new();
+    for component in components {
+        if let Some(map) = gem.get_volume_map(&component.source) {
+            for leg in map.all_legs() {
+                shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
+            }
+        }
+    }
+    let mut prepared = HashMap::new();
+    for (slab_id, slots) in &shared {
+        if let Some(slab) = registry.get(slab_id) {
+            let Some(entries) = slab.prepared_slots(slots, pre.get(slab_id)).map_err(VolumeError::Drive)? else {
+                return Ok(None);
+            };
+            prepared.insert(*slab_id, entries);
+        }
+    }
+    let mut count = 0;
+    for component in components {
+        let base_vext = component.at / slot_size;
+        count += gem.gather_into(component.source, dest_id, base_vext).len();
+    }
+    for (slab_id, slots) in shared {
+        if let Some(slab) = registry.get_mut(&slab_id) {
+            slab.inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
+        } else {
+            tracing::warn!(volume = %dest_id, slab = %slab_id, extents = slots.len(),
+                "slab not in registry while composing — its extents are unprotected");
+        }
+    }
+    Ok(Some(count))
+}
+
 /// Share the `pairs` of `source`'s extents into `dest` (#812), raising
 /// the slabs' reference counts as [`share_into`] does. `Ok(None)`, changing
 /// nothing, when the source has parity groups or a pair names an extent it
@@ -230,6 +273,85 @@ pub async fn compose_volume(
             path: format!("volume:{dest_id}"),
         },
     })
+}
+
+/// Compose from entries read before taking the extent-map and registry guards.
+pub fn compose_volume_prepared(
+    name: &str,
+    declared_size: Option<u64>,
+    slot_size: u64,
+    components: &[Component],
+    gem: &mut GlobalExtentMap,
+    registry: &mut SlabRegistry,
+    pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
+) -> Result<Option<ThinVolume>, VolumeError> {
+    if components.is_empty() {
+        return Err(VolumeError::InvalidSize(
+            "a composed volume needs at least one component".into(),
+        ));
+    }
+
+    // Alignment first: an unaligned offset is not a smaller mistake than an
+    // overlap, it is the same one arriving later.
+    for c in components {
+        if c.at % slot_size != 0 {
+            return Err(VolumeError::InvalidSize(format!(
+                "component at {} is not a multiple of the {slot_size}-byte slot: \
+                 an extent map cannot express it",
+                c.at
+            )));
+        }
+        if c.span == 0 {
+            return Err(VolumeError::InvalidSize(format!(
+                "component at {} claims no space", c.at
+            )));
+        }
+    }
+
+    // Overlap, against every earlier component rather than only the previous
+    // one — the list is not required to be in order.
+    for (i, a) in components.iter().enumerate() {
+        for b in &components[i + 1..] {
+            if a.at < b.end() && b.at < a.end() {
+                return Err(VolumeError::InvalidSize(format!(
+                    "components overlap: {}..{} and {}..{} would share slots \
+                     and each believe it owned them",
+                    a.at, a.end(), b.at, b.end()
+                )));
+            }
+        }
+    }
+
+    let end = components.iter().map(|c| c.end()).max().unwrap_or(0);
+    let virtual_size = match declared_size {
+        Some(s) if s < end => {
+            return Err(VolumeError::InvalidSize(format!(
+                "declared size {s} is smaller than the components, which reach {end}"
+            )))
+        }
+        Some(s) => s,
+        None => end,
+    };
+
+    let dest_id = VolumeId::new();
+    if share_into_prepared(dest_id, slot_size, components, gem, registry, pre)?.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some(ThinVolume {
+        id: dest_id,
+        name: name.to_string(),
+        virtual_size,
+        slot_size,
+        purpose: VolumePurpose::Partition,
+        device_id: DeviceId {
+            wwn: String::new(),
+            uuid: dest_id.0,
+            serial: format!("comp-{}", &dest_id.0.simple().to_string()[..8]),
+            model: "ThinVolume".to_string(),
+            path: format!("volume:{dest_id}"),
+        },
+    }))
 }
 
 #[cfg(test)]

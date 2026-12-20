@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
+- **fix:** #793 and #843 prepare composed volumes' source slot entries before taking global extent-map and slab-registry write guards, retry stale table epochs off-lock, and apply share counts in memory; detached metadata persistence writes them after releasing the guards.
 - **fix:** #793, #841 and #842 move API disk composition's GPT golden writes, seal flushes and GPT/pallet readback, and API unseal's durable record write, outside the volume-manager mutex. Unseal keeps the write gate closed until persistence finishes and restores the seal and digest on failure. Slow-device and failed-persist regressions cover the manager boundary.
 - **chore:** The #793 source audit recorded compose-disk and unseal manager-lock I/O as follow-up issues #841 and #842 for the next source batch.
 - **test:** Fresh VM check `0258414c10` verified compilation, lint, shell checks and the clone/reset, erase, thin transfer, StormFS guard and compose/claim regressions for this batch; its full Rust suite still has 15 separate failures in the build record.
