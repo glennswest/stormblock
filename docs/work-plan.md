@@ -1,5 +1,20 @@
 # stormblock — work plan
 
+## #793 field acceptance — 2026-12-20
+
+- The published volume read table and the source lock fixes remain on main
+  through `309552fe`. Fresh-VM `sh check.sh` job `f2bd0029b6` passed release
+  compilation, all-target Clippy, initramfs checks, all 1,906 Rust tests
+  and the runtime suite. The synthetic 10,000-volume/1,000-drive concurrent
+  publication and lock-held GET regressions are included.
+- Image stage `574aaaac73e3` was requested but no image at this source is
+  registered yet; short test `a8260010bd` is queued on pvetest1. pvetest2
+  currently has an image-gate recovery hold (stormcentral#1601), and the
+  forge engine's volume API is unreachable to that gate. No pvetest2/forge1
+  workload p99 below 10 ms, absence of stormpump `STALLED`, or absence of
+  lockwatch holds over 50 ms has been measured. The field acceptance remains
+  open; the blocker is routed to the master without parking on testing.
+
 ## Batch #824, #825, #826, #827, #821 acceptance — 2026-12-20
 
 - Production changes are on main: durability publication `d1277edb` (#824),
