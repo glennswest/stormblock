@@ -6255,6 +6255,7 @@ mod redundancy_tests {
         inner: Arc<dyn crate::drive::BlockDevice>,
         hang: Arc<std::sync::atomic::AtomicBool>,
         hit: Arc<std::sync::atomic::AtomicBool>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
         below: std::sync::atomic::AtomicU64,
     }
 
@@ -6280,6 +6281,9 @@ mod redundancy_tests {
         }
         async fn write(&self, offset: u64, buf: &[u8]) -> crate::drive::DriveResult<usize> {
             use std::sync::atomic::Ordering::SeqCst;
+            if offset < self.below.load(SeqCst) && self.fail.load(SeqCst) {
+                return Err(DriveError::Io(std::io::Error::other("injected metadata write failure")));
+            }
             if offset < self.below.load(SeqCst) && self.hang.load(SeqCst) {
                 self.hit.store(true, SeqCst);
                 while self.hang.load(SeqCst) {
@@ -6301,6 +6305,7 @@ mod redundancy_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn detached_unseal_keeps_manager_free_while_metadata_device_waits() {
+        use crate::drive::slab::SlabFormat;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
         let d = dir();
         let slot = 4096u64;
@@ -6309,9 +6314,11 @@ mod redundancy_tests {
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let dev = Arc::new(TableHang {
             inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
+            fail: Arc::new(AtomicBool::new(false)),
             below: AtomicU64::new(0),
         });
-        let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
+        let slab = Slab::format_with(dev.clone(), SlabFormat::new(slot, StorageTier::Hot)
+            .with_auto_metadata(8 * 1024 * 1024)).await.unwrap();
         dev.below.store(slab.data_offset(), SeqCst);
         let slab_id = slab.slab_id();
         let mut manager = VolumeManager::new(slot);
@@ -6357,6 +6364,7 @@ mod redundancy_tests {
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let dev = Arc::new(TableHang {
             inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
+            fail: Arc::new(AtomicBool::new(false)),
             below: AtomicU64::new(0),
         });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
@@ -6401,7 +6409,8 @@ mod redundancy_tests {
         let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let dev = Arc::new(TableHang {
-            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0),
+            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
+            fail: Arc::new(AtomicBool::new(false)), below: AtomicU64::new(0),
         });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         let slab_id = slab.slab_id();
@@ -6456,7 +6465,8 @@ mod redundancy_tests {
         let path = d.join("node-data.bin").to_str().unwrap().to_string();
         let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
         let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let dev = Arc::new(TableHang { inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0) });
+        let dev = Arc::new(TableHang { inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
+            fail: Arc::new(AtomicBool::new(false)), below: AtomicU64::new(0) });
         let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
         dev.below.store(slab.data_offset(), SeqCst);
         let slab_id = slab.slab_id();
