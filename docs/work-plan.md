@@ -10,10 +10,10 @@
 - Source and regression are on main at `2d01f09a`, with a Clippy fix at
   `b634eb27`. Fresh-VM `sh check.sh` job `92f1f4887e` passed the release
   compile, all-target Clippy, initramfs checks, 1,907 Rust tests and runtime
-  tests. Short node run `00e26d3b10` is queued on pvetest1. Image stage
-  `d8a67e0b0adc` selected stale source `1a8e1081be81` instead of the new
-  main commit; stormcentral#2352 tracks the stage source mismatch, so an
-  image boot of this fix is not yet verified.
+  tests. Short node run `00e26d3b10` is queued on pvetest1. Stormcentral#2352
+  is closed: the latest sealed Stormblock image names source `b648b2bb`,
+  which contains the #852 fix. The queued node run and an image boot remain
+  unverified; no live manager-progress result is claimed.
 
 ## #793 field acceptance — 2026-12-20
 
