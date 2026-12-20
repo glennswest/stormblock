@@ -5,7 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19
-- **fix:** #834 restores compilation of the erase-word, short-transfer, golden-slot, versioned-commit and volume API paths, and clears the all-target lint and read-ahead test compile errors after the recent source changes.
+- **fix:** #834 restores compilation of the erase-word, short-transfer, golden-slot, versioned-commit and volume API paths, clears all-target lint and read-ahead test compile errors, and corrects the system-data shell test's boot/install record counts.
 - **fix:** #832 moves StormFS chunk allocation, free and versioned-commit slot-table I/O outside global write guards; slab capacity expansion checks complete zeroing and header writes before publishing capacity. A gated slow-device regression checks unrelated extent-map and registry readers through each operation.
 - **fix:** #828 rejects short metadata v2 superblock, log and tree writes before publishing a durable seal record; recovery refuses unreadable superblocks, log records and tree pages instead of treating a short transfer as an unformatted store or a torn tail.
 - **fix:** #828 fences StormFS allocate, trim, deallocate and versioned commits against sealing, rejecting direct extent-map changes to sealed or read-only volumes; commit protects its staged source too. Chunk zeroing rejects short device writes before publishing a mapping.

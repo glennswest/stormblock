@@ -101,9 +101,9 @@ check "  stormdrive's own file is never rewritten" '{"version": 1, "by": "stormd
 echo '{"slabs": ["/dev/sda"]}' > "$WORK/run/handover.json"
 sleep 1
 run
-# (Three installing boots above: three boot records, three install records.)
-check "a boot that did not install adds a boot record" 4 "$(ls "$WORK/sd/history/boots" | wc -l)"
-check "and no install record" 3 "$(ls "$WORK/sd/history/installs" | wc -l)"
+# Four installing boots above: four boot records and four install records.
+check "a boot that did not install adds a boot record" 5 "$(ls "$WORK/sd/history/boots" | wc -l)"
+check "and no install record" 4 "$(ls "$WORK/sd/history/installs" | wc -l)"
 
 # Pruning: the newest N.
 for t in 20200101T000000Z 20200102T000000Z 20200103T000000Z; do echo '{}' > "$WORK/sd/history/boots/$t.json"; done
