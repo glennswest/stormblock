@@ -15,6 +15,12 @@
   slab configured; its fixture is corrected for the next full check. The
   other failures are tracked by #839. The pvetest2/forge1 list p99, stormpump `STALLED`
   and lockwatch workload proof for #793 remains unverified.
+- Final source `95bf0437` passed release compilation, all-target clippy,
+  initramfs shells and the named raw/disk composition guard regressions in
+  `a9d0ebff47`. The full Rust suite had 1,892 passes and 13 failures; #839
+  tracks those failures. Image stage `4582271fc228` was requested and short
+  run `d2741be012` queued on pvetest1. The pvetest2/forge1 field workload
+  for #793 was routed to the master without parking the issue on testing.
 - #843 follows the same disk path: composed source slots are preread outside
   the global extent-map and slab-registry guards; stale entries are retried
   before any composed map or share count is published. The slow-device
