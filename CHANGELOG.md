@@ -5,7 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
-- **fix:** #793 moves Kubernetes volume list and detail projections to the published catalog, releases the manager before a sealed volume source reads its name, and keeps format-v2 durability scans outside the manager; sealed digest GETs verify against the published handle after reading. A lock-held regression covers the Kubernetes list and detail routes.
+- **fix:** #793 moves Kubernetes volume list and detail projections to the published catalog, releases the manager before a sealed volume source reads its name, and keeps format-v2 durability scans outside the manager; sealed digest GETs verify against the published handle after reading. Kubernetes PATCH replies and the apiserver reconciler wait for their own published generation. A lock-held regression covers the Kubernetes list and detail routes.
 - **test:** #793 manager-lock follow-up `f85ca4e3` passed fresh-VM `sh check.sh` job `89138bcfe6`: release compilation, all-target Clippy, initramfs checks, 1,906/1,906 Rust tests and runtime tests. The pvetest2/forge1 field workload remains unverified.
 - **fix:** #793 runs API tier moves and release demotion outside the volume-manager lock, and releases that lock before compose response allocation and resync health scans.
 - **test:** #793's published-read and lock regressions passed fresh-VM `sh check.sh` at `309552fe` (job `f2bd0029b6`): release compile, all-target Clippy, initramfs checks, 1,906 Rust tests and runtime tests. The pvetest2/forge1 10 ms p99, no `STALLED` and lockwatch field acceptance remains unverified.

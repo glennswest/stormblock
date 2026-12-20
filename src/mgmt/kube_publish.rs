@@ -522,6 +522,9 @@ fn mine(obj: &Value, node: &str) -> bool {
 async fn volumes(state: &Arc<AppState>, p: &mut Publisher, s: &mut Summary) -> Result<(), String> {
     let node = state.local_node_name();
     let there = listed(state, "volumes").await?;
+    // The apiserver reconciler makes writer decisions, including after a
+    // direct engine create. It needs the newest published generation.
+    crate::mgmt::api::volumes::request_read_table_publish(state.clone()).await;
     let mut here = volume_objects(state, None).await;
     // Spec changes asked on the apiserver first; the objects after them.
     let mut changed: Vec<String> = Vec::new();
@@ -563,6 +566,7 @@ async fn volumes(state: &Arc<AppState>, p: &mut Publisher, s: &mut Summary) -> R
         changed.push(name);
     }
     if !changed.is_empty() {
+        crate::mgmt::api::volumes::request_read_table_publish(state.clone()).await;
         here = volume_objects(state, None).await;
     }
     let names: BTreeSet<String> = here.iter().filter_map(|v| v["metadata"]["name"].as_str().map(str::to_string)).collect();

@@ -588,7 +588,9 @@ async fn patch_volume(
         Ok(r) => r,
         Err(r) => return r.into_response(),
     };
-    // The object after the manager is let go (#571).
+    // PATCH promises the updated object in its reply. Wait for this writer's
+    // publication, while GETs continue serving the previous complete table.
+    super::volumes::request_read_table_publish(state.clone()).await;
     match volume_objects(&state, Some(id)).await.pop() {
         Some(mut v) => {
             if let Some(r) = resized {
