@@ -721,13 +721,8 @@ impl VolumeManager {
     }
 
     async fn cleanup_failed_disk(vm: &crate::lockwatch::TrackedMutex<VolumeManager>, id: VolumeId) {
-        match VolumeManager::preread_unlocked(vm, id).await {
-            Ok(pre) => {
-                if let Err(e) = vm.lock().await.delete_volume_preread(id, None, Some(pre)).await {
-                    tracing::warn!(volume = %id, "failed composed disk could not be removed: {e}");
-                }
-            }
-            Err(e) => tracing::warn!(volume = %id, "failed composed disk cleanup preread failed: {e}"),
+        if let Err(e) = VolumeManager::delete_composed_disk_detached(vm, id).await {
+            tracing::warn!(volume = %id, "failed composed disk could not be removed: {e}");
         }
     }
 
@@ -751,9 +746,7 @@ impl VolumeManager {
             return Err(VolumeError::AllocatorError(format!("GPT golden record was not written: {e}")));
         }
         if let Err(e) = crate::drive::write_exact(handle.as_ref(), at, bytes).await {
-            if let Ok(pre) = VolumeManager::preread_unlocked(vm, id).await {
-                let _ = vm.lock().await.delete_volume_preread(id, None, Some(pre)).await;
-            }
+            Self::cleanup_failed_disk(vm, id).await;
             return Err(VolumeError::Drive(e));
         }
         VolumeManager::seal_volume_detached(vm, id, Some(fs)).await?;

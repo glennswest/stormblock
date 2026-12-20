@@ -3049,6 +3049,29 @@ impl VolumeManager {
         erase: Option<crate::drive::erase::EraseLevel>,
         pre: Option<HashMap<SlabId, crate::drive::slottable::Preread>>,
     ) -> Result<Scrubbed, VolumeError> {
+        let (scrubbed, finishers) = self.delete_volume_preread_deferred(id, erase, pre).await?;
+        Self::finish_deleted_slots(id, finishers).await;
+        self.persist().await;
+        Ok(scrubbed)
+    }
+
+    async fn finish_deleted_slots(id: VolumeId, finishers: Vec<crate::drive::slab::FreeFinisher>) {
+        for f in finishers {
+            let slab = f.slab();
+            if let Err(e) = f.finish().await {
+                tracing::warn!(volume = %id, slab = %slab, "deleting volume: its freed slots' entries not written ({e}); kept out of use until the next start recounts them");
+            }
+        }
+    }
+
+    /// Apply the in-memory deletion and return device work to be finished
+    /// after the caller releases the manager.
+    async fn delete_volume_preread_deferred(
+        &mut self,
+        id: VolumeId,
+        erase: Option<crate::drive::erase::EraseLevel>,
+        pre: Option<HashMap<SlabId, crate::drive::slottable::Preread>>,
+    ) -> Result<(Scrubbed, Vec<crate::drive::slab::FreeFinisher>), VolumeError> {
         // Never under something serving it (#267): a ublk device mounted
         // under running containers read zeros and other volumes' data once
         // its volume was deleted and its slots reused.
@@ -3147,15 +3170,25 @@ impl VolumeManager {
         // the node-data set while its server was stuck, and every volume's
         // I/O waited behind it. The slots it let go are reused only once
         // their entries are written.
-        for f in res? {
-            let slab = f.slab();
-            if let Err(e) = f.finish().await {
-                tracing::warn!(volume = %id, slab = %slab, "deleting volume: its freed slots' entries not written ({e}); kept out of use until the next start recounts them");
-            }
-        }
+        Ok((Scrubbed { volume: id, level, slots, bytes }, res?))
+    }
 
-        self.persist().await;
-        Ok(Scrubbed { volume: id, level, slots, bytes })
+    /// Remove a failed composed disk without waiting for slot-table writes
+    /// or metadata flushes while holding the volume manager.
+    pub async fn delete_composed_disk_detached(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        id: VolumeId,
+    ) -> Result<(), VolumeError> {
+        let pre = Self::preread_unlocked(vm, id).await?;
+        let finishers = {
+            let mut manager = vm.lock().await;
+            let (_, finishers) = manager.delete_volume_preread_deferred(id, None, Some(pre)).await?;
+            finishers
+        };
+        Self::finish_deleted_slots(id, finishers).await;
+        Self::persist_detached_checked(vm).await.map_err(|e| {
+            VolumeError::AllocatorError(format!("failed composed disk deletion was not written: {e}"))
+        })
     }
 
     /// Grow a volume to `new_size` bytes.
