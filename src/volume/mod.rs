@@ -483,7 +483,7 @@ impl LegacyPressureSnapshot {
             registry: m.registry.clone(),
             volumes: m.volumes.clone(),
             array_slabs: m.array_slabs.clone(),
-            slot_size: m.slot_size.clone(),
+            slot_size: m.slot_size,
             metadata_slabs: m.metadata_slabs.clone(),
             retentions: m.retentions.clone(),
             parents: m.parents.clone(),
