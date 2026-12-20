@@ -616,10 +616,11 @@ impl VolumeManager {
         };
         let DiskPlan { spec, laid, slot, lba, total, gpt, disk_guid, parts, layout_hex, role, head_name, tail_name, head, tail } = plan;
         let mut minted = false;
-        let head_id = match {
+        let existing_head = {
             let m = vm.lock().await;
             m.find_volume(&head_name).await.map(|id| (id, m.is_sealed(&id)))
-        } {
+        };
+        let head_id = match existing_head {
             Some((id, true)) => id,
             Some((id, false)) => return Err(invalid(format!("{head_name} exists ({id}) and is not sealed"))),
             None => {
@@ -631,10 +632,11 @@ impl VolumeManager {
                 }).await?
             }
         };
-        let tail_id = match {
+        let existing_tail = {
             let m = vm.lock().await;
             m.find_volume(&tail_name).await.map(|id| (id, m.is_sealed(&id)))
-        } {
+        };
+        let tail_id = match existing_tail {
             Some((id, true)) => id,
             Some((id, false)) => return Err(invalid(format!("{tail_name} exists ({id}) and is not sealed"))),
             None => {
