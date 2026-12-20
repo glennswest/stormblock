@@ -573,7 +573,7 @@ mod tests {
         let mgr = crate::volume::VolumeManager::new(4096);
         std::fs::create_dir(dir.path().join(PENDING)).unwrap();
         let (_, found) = find(&mgr, &[], Some(&store)).await;
-        assert!(matches!(found, Some((_, Err(_))), "an unreadable pending word cannot be absent");
+        assert!(matches!(found, Some((_, Err(_)))), "an unreadable pending word cannot be absent");
         std::fs::remove_dir(dir.path().join(PENDING)).unwrap();
 
         let word = Word { volume: VOLUME.into(), id: Some("word-1".into()), appliance: None };
@@ -585,7 +585,7 @@ mod tests {
         std::fs::write(dir.path().join("synonyms.json"), b"invalid json").unwrap();
         let (_, ran) = run_word(
             crate::volume::VolumeManager::new(4096), Some(&store),
-            Some((PENDING_SOURCE.into(), Ok(Some(word))),
+            Some((PENDING_SOURCE.into(), Ok(Some(word)))),
         ).await.unwrap();
         assert!(matches!(ran, Ran::Refused(_)), "unknown appliance status cannot authorize erase");
     }

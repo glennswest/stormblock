@@ -1,5 +1,15 @@
 # stormblock — work plan
 
+## #834 — restore main compilation (2026-12-19)
+
+- [x] Close both erase-word regression delimiters from the master's
+  `wip/master-erase-word-paren` branch.
+- [x] Forward `optimal_io_size` in the erase and thin-volume short-I/O test
+  devices; collect golden legs before releasing the map guard; type the
+  published volume alias map explicitly.
+- [ ] Run the pushed `check.sh` build, then resume the 14.20 image and test
+  checks when the fresh build VM is available.
+
 ## #832 — StormFS slot-table lock boundary (2026-12-19)
 
 - [x] Allocate slots in memory under the registry guard; replenish capacity,

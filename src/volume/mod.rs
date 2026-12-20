@@ -790,10 +790,13 @@ impl VolumeManager {
         let _pin = gem::pin_resident(gem).await.map_err(|e| format!("the maps do not load: {e}"))?;
         let legs: Vec<(u64, gem::Leg)> = {
             let g = gem.read().await;
-            match g.volume_extents(&id) {
-                Some(it) => it.flat_map(|(v, loc)| loc.legs().map(move |l| (v, l)).collect::<Vec<_>>()).collect(),
-                None => return Ok(0),
+            let mut legs = Vec::new();
+            if let Some(extents) = g.volume_extents(&id) {
+                for (vext, location) in extents {
+                    legs.extend(location.legs().map(|leg| (vext, leg)));
+                }
             }
+            legs
         };
         let mut bad: Vec<(u64, gem::Leg, crate::drive::slab::Slot, u64)> = Vec::new();
         for (vext, leg, slot, epoch) in Self::golden_slot_snapshot(registry, &legs).await? {

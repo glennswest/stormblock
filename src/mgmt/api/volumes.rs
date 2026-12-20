@@ -650,7 +650,7 @@ async fn refresh_read_table(state: &Arc<AppState>) -> Result<(), String> {
 
 async fn refresh_details(state: &Arc<AppState>) -> Result<(), String> {
     let groups = state.volume_read_table.active_detail_groups();
-    let aliases = {
+    let aliases: std::collections::HashMap<String, Option<VolumeId>> = {
         let v1 = state.v1.lock().await;
         v1.volumes.iter().map(|(key, rec)| (key.clone(), rec.local_id.map(VolumeId)))
             .chain(v1.snapshots.iter().map(|(key, rec)| (key.clone(), rec.local_id.map(VolumeId))))

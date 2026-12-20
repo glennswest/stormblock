@@ -4215,6 +4215,7 @@ mod tests {
         fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
         fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
         fn block_size(&self) -> u32 { self.inner.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
         fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
         async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
             let n = self.inner.read(offset, buf).await?;
