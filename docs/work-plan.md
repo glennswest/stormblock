@@ -1101,6 +1101,12 @@ Proof (stormcos#1711 step 3, C2NR0Q2) is stormcos/stormcentral's: put the word i
 
 Check: check.sh ALL PASS at a186b5e0 (1692 tests); 437a42bc failed clippy (an if to collapse), 80693e15 a TLS test's race (a kept connection ended by a trust change met inside `eventually`, fixed in a186b5e0); one run hung on a VM another job destroyed (stormcentral#2058). Test round passed: pvetest2 206c86b1d1 (5 passed, 0 failed). Closed 2026-12-04; the C2NR0Q2 proof is stormcos#1711's, how to run it said there.
 
+## #856 — forge1 named clients blocked by revocation RBAC (2026-12-20, P0)
+
+Forge1 health on both 192.168.31.203 and .204 reports `HTTP 403`: `system:serviceaccount:storm-block:stormblock` cannot `get configmaps` in `storm-block`. The engine's TLS SANs already include both addresses. The separate stormcert listener on :9098 has a serving certificate that omits .203.
+
+Plan: add a narrowly scoped ConfigMap reader Role and RoleBinding to this repo's Kubernetes manifest source; keep the engine's fail-closed revocation behavior and its 404-as-empty rule. Hand the manifest copy and deployment to stormcos#1723. Hand the stormcert SAN configuration to stormcos's node-service owner. Verify the manifest and live health, then request one build and one test round for the completed source change. Close #856 only after a named certificate gets the volume list from forge1 on a release carrying the fix.
+
 ## #773 — refuse a revoked node-CA client certificate from a live list (2026-12-03)
 
 stormcentral#1996's credentials (`CN=sc-cred-<name>`, `O=stormcentral:credential`) come from the apiserver's CSR API. Since #772 they are named clients (scoped, reviewed, refused with no node-CA CRL), but stormcert's CRL (`tls_client_crl`) never lists them: the apiserver's signer issued them, not stormcert. Revoking in stormcentral today removes nothing. The first check.sh (4b97041c) failed only the new test, which had no CRL and no review answer, unlike a stormcos node; fixed.
