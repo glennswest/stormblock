@@ -26,6 +26,11 @@
   regression are handled under that issue rather than a local change to the
   #793 acceptance pass. pvetest2 and forge1 still need the concurrent
   workload measurement once an image carrying the current source is live.
+- Fresh-VM `sh check.sh` at `0b230219` passed as `2987380ac5`: release
+  compilation, all-target Clippy, initramfs checks, 1,907 Rust tests and
+  available runtime tests. One short node run, `4a4c78b8b3`, was accepted on
+  pvetest1 and remains queued. The master has the pvetest2/forge1 workload
+  request; no live p99, `STALLED`, or lockwatch result is claimed.
 - This source audit also found Kubernetes volume GETs taking the manager for
   full inventory projections, sealed-source setup awaiting a name under the
   manager, and background format-v2 durability scans holding it. These now
