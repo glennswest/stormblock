@@ -362,12 +362,24 @@ pub(crate) async fn build_array(
     if !domain.is_empty() {
         state.slab_registry.write().await.label_device(&array.id().path, domain);
     }
-    {
-        let mut vm = state.volume_manager.lock().await;
-        if let Err(e) = vm.add_array_slab(id, array.clone() as Arc<dyn BlockDevice>, dedicated).await {
+    let slot_size = state.volume_manager.lock().await.slot_size();
+    let slab = match crate::volume::VolumeManager::format_array_slab(
+        slot_size, id, array.clone() as Arc<dyn BlockDevice>, dedicated,
+    ).await {
+        Ok(slab) => slab,
+        Err(e) => {
             array.wipe().await;
             return Err(ApiError::internal(e.to_string()));
         }
+    };
+    {
+        let mut vm = state.volume_manager.lock().await;
+        if let Err(e) = vm.attach_array_slab(id, slab).await {
+            drop(vm);
+            array.wipe().await;
+            return Err(ApiError::internal(e.to_string()));
+        }
+        vm.publish_catalog();
     }
     raid_sets::register(state, array.clone()).await;
     Ok(array)

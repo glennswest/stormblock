@@ -55,9 +55,19 @@ async fn forge(State(state): State<Arc<AppState>>) -> Response {
     match sd::load_inventory(&state) {
         Ok(inv) => {
             // A root that is no longer a volume here is said, not dropped.
-            let names: std::collections::HashSet<String> = crate::mgmt::api::volumes::published_rows(&state).await
-                .map(|table| table.rows.iter().filter_map(|row| row["name"].as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
+            // Root presence is a correctness check, not a display-only
+            // listing. A freshly restored root is already in the catalog
+            // when the write returns, even if the API table is one publish
+            // behind it.
+            let mut names = std::collections::HashSet::new();
+            if let Some(catalog) = state.volume_catalog.latest() {
+                use crate::volume::catalog::VolumeView;
+                for id in catalog.volume_ids() {
+                    if let Some(handle) = catalog.get_volume_handle(&id) {
+                        names.insert(handle.name().await);
+                    }
+                }
+            }
             let mut missing = Vec::new();
             for r in &inv.roots {
                 if !names.contains(r) {

@@ -1815,8 +1815,21 @@ impl VolumeManager {
         device: Arc<dyn BlockDevice>,
         dedicated: bool,
     ) -> Result<SlabId, VolumeError> {
+        let slab = Self::format_array_slab(self.slot_size, array_id, device, dedicated).await?;
+        self.attach_array_slab(array_id, slab).await
+    }
+
+    /// Format on the device before taking the volume-manager mutex. Array
+    /// creation can take seconds here on a slow member; only registration
+    /// and the in-memory catalog publication need the manager.
+    pub async fn format_array_slab(
+        slot_size: u64,
+        array_id: RaidArrayId,
+        device: Arc<dyn BlockDevice>,
+        dedicated: bool,
+    ) -> Result<Slab, VolumeError> {
         let cap = device.capacity_bytes();
-        let mut fmt = crate::drive::slab::SlabFormat::new(self.slot_size, StorageTier::Hot)
+        let mut fmt = crate::drive::slab::SlabFormat::new(slot_size, StorageTier::Hot)
             .with_role(SlabRole::Data)
             .with_auto_metadata(cap);
         if dedicated {
@@ -1827,7 +1840,15 @@ impl VolumeManager {
         let slab = Slab::format_with(device, fmt)
             .await
             .map_err(|e| VolumeError::AllocatorError(format!("formatting the slab on array {array_id}: {e}")))?;
+        Ok(slab)
+    }
+
+    /// Register an already formatted slab. The API's deferred persist writes
+    /// its records after releasing the manager; callers can publish a catalog
+    /// before building the immediate create response.
+    pub async fn attach_array_slab(&mut self, array_id: RaidArrayId, slab: Slab) -> Result<SlabId, VolumeError> {
         let slab_id = slab.slab_id();
+        let dedicated = slab.is_dedicated();
         self.registry.write().await.add(slab);
         self.array_slabs.insert(array_id, slab_id);
         if !self.metadata_slabs.contains(&slab_id) {

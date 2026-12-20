@@ -2,6 +2,15 @@
 
 ## #793 manager I/O follow-up — 2026-12-19
 
+- Full-suite source follow-up: new RAID arrays formatted their slab under the
+  volume-manager mutex, and the create response read the previous catalog
+  before request persistence. The formatter now runs before taking the
+  manager; registration publishes the array mapping before the create
+  response. CLI startup performs its metadata persist after releasing the
+  manager. Release availability and Stormdist root presence use current
+  catalog handles instead of a possibly lagging API table. This addresses
+  four of the #839 failure paths without making volume-list GET wait for a
+  publisher. Build and pvetest2/forge1 workload acceptance remain separate.
 - The latest source audit found that generic successful API writes still
   awaited a full read-table refresh after durable persistence. Management and
   serve writes now queue the refresh and answer immediately; boothost claims

@@ -2534,9 +2534,13 @@ map without that lock. Flush and parity resync select slabs or stripes from a
 copied map before doing their work. File, content and pallet
 signature reads resolve a handle from the published catalog before reading
 the volume's bytes.
-Synonym target summaries, release availability and template-orphan listings
-also use published volume rows; their GET paths do not wait for a writer's
-volume-manager lock.
+Synonym target summaries and template-orphan listings also use published
+volume rows. Release availability resolves the same published catalog handle
+as a release download, so a release created just before the table refresh is
+available immediately. Stormdist root presence uses catalog handles for the
+same reason. Array creation formats its slab before taking the volume manager
+and publishes its array-to-slab catalog mapping before returning the create
+response.
 
 Rebuilds read current device bytes when they copy a leg shared by a writable
 clone and a sealed parent. Dirty-stripe and resync parity repair give the

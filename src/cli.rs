@@ -10049,9 +10049,20 @@ async fn startup_arrays_and_volumes(
         // reassembles the array finds them (#252).
         {
             let backing: Arc<dyn BlockDevice> = array.clone();
-            let mut vm = state.volume_manager.lock().await;
-            if let Err(e) = vm.add_array_slab(id, backing, false).await {
-                tracing::error!("formatting the slab on array '{}': {e}", spec.name);
+            let slot_size = state.volume_manager.lock().await.slot_size();
+            match crate::volume::VolumeManager::format_array_slab(slot_size, id, backing, false).await {
+                Ok(slab) => {
+                    let mut vm = state.volume_manager.lock().await;
+                    let defer = vm.defer_persists();
+                    if let Err(e) = vm.attach_array_slab(id, slab).await {
+                        tracing::error!("registering the slab on array '{}': {e}", spec.name);
+                    }
+                    drop(vm);
+                    if defer.owed() {
+                        crate::volume::VolumeManager::persist_detached(&state.volume_manager).await;
+                    }
+                }
+                Err(e) => tracing::error!("formatting the slab on array '{}': {e}", spec.name),
             }
         }
         crate::mgmt::raid_sets::register(state, array.clone()).await;

@@ -195,17 +195,19 @@ struct ReleaseSummary {
 /// The distinction is the whole of #106: eight releases stood in the index
 /// with manifests, digests and download links for bytes that had been
 /// reclaimed. Nothing said which of those a consumer could actually fetch.
-async fn size_of(state: &AppState, r: &Release) -> Option<u64> {
-    let table = super::volumes::published_rows_in(state).await?;
-    let id = r.volume_id.to_string();
-    table.rows.iter().find(|row| row["id"].as_str() == Some(id.as_str()))
-        .and_then(|row| row["virtual_size_bytes"].as_u64())
+fn size_of(state: &AppState, r: &Release) -> Option<u64> {
+    // The download route resolves this same handle. A release made just
+    // before this GET must not be reported archived while the background
+    // listing publisher is still building its next generation.
+    state.volume_catalog.latest()?
+        .get_volume_handle(&VolumeId(r.volume_id))
+        .map(|handle| handle.capacity_bytes())
 }
 
 /// What a release is: something that can be downloaded, or a record of one
 /// that could.
 ///
-/// Derived from the last complete published volume table. A stored flag
+/// Derived from the current volume catalog. A stored flag
 /// would be a second copy of a fact the engine already holds, and it would
 /// be wrong after the volume went. On a node whose slab is not attached yet,
 /// the release is archived until the bytes are back.
@@ -238,7 +240,7 @@ pub async fn published_volumes(state: &AppState) -> std::collections::HashSet<uu
 }
 
 async fn summarise(state: &AppState, r: &Release) -> ReleaseSummary {
-    let size = size_of(state, r).await;
+    let size = size_of(state, r);
     let bytes = size.unwrap_or(0);
     ReleaseSummary {
         version: r.version.clone(),
@@ -466,7 +468,7 @@ async fn get_one(State(state): State<Arc<AppState>>, Path(version): Path<String>
     let releases = load(&state).await;
     match releases.iter().find(|r| r.version == version) {
         Some(r) => {
-            let size = size_of(&state, r).await;
+            let size = size_of(&state, r);
             Json(serde_json::json!({
                 "release": r,
                 "state": state_of(size),
