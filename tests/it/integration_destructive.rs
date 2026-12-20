@@ -1315,7 +1315,7 @@ async fn an_erase_word_is_kept_for_the_next_boot_by_the_api() {
         "asked_at": 1, "asked_by": "admin",
     })).unwrap()).unwrap();
     assert_eq!(get().await["pending"], false, "a local staged word is not durable");
-    std::fs::remove_file(local_word).unwrap();
+    std::fs::remove_file(&local_word).unwrap();
 
     // What the boot would refuse is refused here.
     for bad in [

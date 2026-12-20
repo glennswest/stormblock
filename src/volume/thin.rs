@@ -4250,11 +4250,11 @@ mod tests {
         handle.write(0, &[0x5a; 4096]).await.unwrap();
 
         short.mode.store(1, Ordering::Relaxed);
-        let err = handle.write(1, &[0x33; 512]).await.err().expect("short read must fail padded write");
+        let err = handle.write(1, &[0x33; 512]).await.expect_err("short read must fail padded write");
         assert!(err.to_string().contains("short read"), "{err}");
 
         short.mode.store(2, Ordering::Relaxed);
-        let err = handle.write_zeroes(0, 4096).await.err().expect("short write must fail zeroing");
+        let err = handle.write_zeroes(0, 4096).await.expect_err("short write must fail zeroing");
         assert!(err.to_string().contains("short write"), "{err}");
     }
 
