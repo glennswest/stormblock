@@ -1472,7 +1472,7 @@ impl SlabPlan {
                     let place: std::collections::HashMap<u64, u64> =
                         m.iter().zip(&run).map(|(&v, &s)| (v, base + s)).collect();
                     loop {
-                        let pre = Self::preread_with(&gem, &registry, p.source).await?;
+                        let pre = VolumeManager::preread_with(&gem, &registry, p.source).await?;
                         let attempt = {
                             let mut map = gem.write().await;
                             let mut reg = registry.write().await;
@@ -1492,7 +1492,7 @@ impl SlabPlan {
                     let at = data_offset + run[0] * slot;
                     let comp = Component { source: p.source, at, span: p.size };
                     loop {
-                        let pre = Self::preread_with(&gem, &registry, p.source).await?;
+                        let pre = VolumeManager::preread_with(&gem, &registry, p.source).await?;
                         let attempt = {
                             let mut map = gem.write().await;
                             let mut reg = registry.write().await;
