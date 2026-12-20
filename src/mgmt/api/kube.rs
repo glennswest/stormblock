@@ -524,7 +524,10 @@ pub(crate) async fn apply_volume_spec(state: &AppState, id: VolumeId, spec: Volu
             vm = state.volume_manager.lock().await;
             result
         } else {
-            vm.unseal_volume(id).await
+            drop(vm);
+            let result = crate::volume::VolumeManager::unseal_volume_detached(&state.volume_manager, id).await;
+            vm = state.volume_manager.lock().await;
+            result
         };
         r.map_err(|e| conflict(e.to_string()))?;
     }

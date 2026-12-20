@@ -2461,8 +2461,7 @@ async fn unseal_volume(State(state): State<Arc<AppState>>, Path(id): Path<String
         Ok(v) => v.0,
         Err(r) => return r,
     };
-    let mut vm = state.volume_manager.lock().await;
-    match vm.unseal_volume(VolumeId(uuid)).await {
+    match crate::volume::VolumeManager::unseal_volume_detached(&state.volume_manager, VolumeId(uuid)).await {
         Ok(()) => {
             // Its bytes may change now: what was said of them goes (#816).
             state.provenance.lock().unwrap_or_else(|e| e.into_inner()).forget(&uuid);
@@ -4456,10 +4455,12 @@ async fn compose_disk(
     spec.role = role;
     spec.partitions = partitions;
 
-    let report = match vm.compose_disk(spec).await {
+    drop(vm);
+    let report = match crate::volume::VolumeManager::compose_disk_unlocked(&state.volume_manager, spec).await {
         Ok(r) => r,
         Err(e) => return ApiError::bad_request(format!("failed to compose disk: {e}")),
     };
+    let vm = state.volume_manager.lock().await;
     match volume_response(&vm, VolumeId(report.id)).await {
         Some(volume) => (axum::http::StatusCode::CREATED, Json(ComposeDiskResponse { volume, disk: report })).into_response(),
         None => ApiError::internal("composed disk vanished"),

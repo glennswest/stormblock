@@ -1053,6 +1053,66 @@ impl VolumeManager {
         Ok(())
     }
 
+    /// Open a shared-manager volume only after its unsealed record is durable.
+    /// The seal gate excludes writes while the record is prepared and written,
+    /// while the manager is released for device flushes and metadata writes.
+    pub async fn unseal_volume_detached(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        id: VolumeId,
+    ) -> Result<(), VolumeError> {
+        let handle = vm.lock().await.volumes.get(&id)
+            .cloned().ok_or(VolumeError::VolumeNotFound(id))?;
+        loop {
+            let writes = handle.hold_seal_writes().await;
+            let Ok(mut manager) = vm.try_lock() else {
+                drop(writes);
+                tokio::task::yield_now().await;
+                continue;
+            };
+            if !manager.volumes.get(&id).is_some_and(|current| Arc::ptr_eq(current, &handle)) {
+                return Err(VolumeError::VolumeNotFound(id));
+            }
+            let prior_digest = manager.digests.remove(&id);
+            let queued_digest = manager.to_digest.remove(&id);
+            handle.set_sealed(false);
+            let generation = manager.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let registry = manager.registry.clone();
+            let written = manager.records_written.clone();
+            let on_slab = manager.records_on_slab.clone();
+            let durability = manager.durability.clone();
+            let records = manager.records(generation).await;
+            drop(manager);
+            let result = match records {
+                None => Ok(()),
+                Some(records) => Self::sync_then_write(&registry, &written, &on_slab, records, false).await,
+            };
+            let error = result.as_ref().err().map(|e| e.to_string());
+            Self::persisted(&durability, result);
+            if let Some(error) = error {
+                // A failed write may have reached one metadata copy. Keep
+                // the handle sealed before reopening the write gate.
+                handle.set_sealed(true);
+                drop(writes);
+                let mut manager = vm.lock().await;
+                if manager.volumes.get(&id).is_some_and(|current| Arc::ptr_eq(current, &handle)) {
+                    if let Some(digest) = prior_digest {
+                        manager.digests.insert(id, digest);
+                    }
+                    if queued_digest {
+                        manager.to_digest.insert(id);
+                        manager.digest_wake.notify_one();
+                    }
+                    manager.catalog.publish(catalog::Catalog::of(&manager));
+                }
+                return Err(VolumeError::Drive(DriveError::Io(std::io::Error::other(format!(
+                    "volume {}: unseal record was not written ({error}); volume remains sealed", id.0
+                )))));
+            }
+            drop(writes);
+            return Ok(());
+        }
+    }
+
     /// A volume's scheme is one this engine does not read (#159): no clone,
     /// snapshot or restripe of it, which would copy or rewrite its stripes
     /// as the record's `Parity` says rather than as they are.
@@ -2436,6 +2496,19 @@ impl VolumeManager {
         declared_size: Option<u64>,
         placements: &[(VolumeId, u64)],
     ) -> Result<VolumeId, VolumeError> {
+        let id = self.compose_volume_deferred(name, declared_size, placements).await?;
+        self.persist().await;
+        Ok(id)
+    }
+
+    /// Compose in memory; the shared-manager caller persists after releasing
+    /// its mutex so metadata device writes do not hold unrelated API calls.
+    pub async fn compose_volume_deferred(
+        &mut self,
+        name: &str,
+        declared_size: Option<u64>,
+        placements: &[(VolumeId, u64)],
+    ) -> Result<VolumeId, VolumeError> {
         self.refuse_if_undurable().await?;
         let mut components = Vec::with_capacity(placements.len());
         let mut sizes: Vec<u64> = Vec::new();
@@ -2490,7 +2563,72 @@ impl VolumeManager {
         if let Some((first, _)) = placements.first() {
             self.record_lineage(id, *first);
         }
-        self.persist().await;
+        Ok(id)
+    }
+
+    /// Compose shared slots before taking the manager to publish the new
+    /// handle. Slot-table I/O and metadata persistence run without it.
+    pub async fn compose_volume_unlocked(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        name: &str,
+        declared_size: Option<u64>,
+        placements: &[(VolumeId, u64)],
+    ) -> Result<VolumeId, VolumeError> {
+        let (components, extent_size, gem, registry) = {
+            let manager = vm.lock().await;
+            manager.refuse_if_undurable().await?;
+            let mut components = Vec::with_capacity(placements.len());
+            let mut sizes = Vec::with_capacity(placements.len());
+            for (source, at) in placements {
+                manager.refuse_unknown_scheme(source)?;
+                manager.refuse_secret(source, "composition")?;
+                let handle = manager.volumes.get(source).ok_or(VolumeError::VolumeNotFound(*source))?;
+                components.push(compose::Component { source: *source, at: *at, span: handle.capacity_bytes() });
+                sizes.push(handle.extent_size());
+            }
+            sizes.sort_unstable();
+            sizes.dedup();
+            let extent_size = match sizes.as_slice() {
+                [] => manager.slot_size,
+                [one] => *one,
+                many => return Err(VolumeError::InvalidSize(format!(
+                    "the components have different extent sizes ({many:?}): a composition shares their extents"
+                ))),
+            };
+            (components, extent_size, manager.gem.clone(), manager.registry.clone())
+        };
+        for component in &components {
+            gem::ensure_resident(&gem, component.source).await
+                .map_err(|e| VolumeError::InvalidSize(e.to_string()))?;
+        }
+        let vol = {
+            let mut map = gem.write().await;
+            let mut slabs = registry.write().await;
+            compose::compose_volume(name, declared_size, extent_size, &components, &mut map, &mut slabs).await?
+        };
+        let id = vol.id();
+        {
+            let mut manager = vm.lock().await;
+            let handle = Arc::new(match placements.first() {
+                Some((first, _)) => manager.inherit_handle(vol, first),
+                None => ThinVolumeHandle::with_redundancy(
+                    vol, manager.gem.clone(), manager.registry.clone(),
+                    PlacementPolicy::default(), RedundancyPolicy::none(),
+                ),
+            });
+            manager.volumes.insert(id, handle);
+            manager.present.insert(id);
+            manager.origins.insert(id, crate::volume::metadata::Origin::Node);
+            if let Some((first, _)) = placements.first() {
+                manager.record_lineage(id, *first);
+            }
+        }
+        if let Err(e) = Self::persist_detached_checked(vm).await {
+            if let Ok(pre) = Self::preread_unlocked(vm, id).await {
+                let _ = vm.lock().await.delete_volume_preread(id, None, Some(pre)).await;
+            }
+            return Err(persist_failed(id, "compose", e));
+        }
         Ok(id)
     }
 
@@ -6095,6 +6233,90 @@ mod redundancy_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn detached_unseal_keeps_manager_free_while_metadata_device_waits() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        let d = dir();
+        let slot = 4096u64;
+        let path = d.join("unseal-slab.bin").to_str().unwrap().to_string();
+        let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
+        let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let dev = Arc::new(TableHang {
+            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0),
+        });
+        let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
+        dev.below.store(slab.data_offset(), SeqCst);
+        let slab_id = slab.slab_id();
+        let mut manager = VolumeManager::new(slot);
+        manager.add_slab(slab).await;
+        manager.persist_to_slab(slab_id);
+        let id = manager.create_volume_any("sealed", slot).await.unwrap();
+        let handle = manager.get_volume_handle(&id).unwrap();
+        handle.write(0, &[1; 4096]).await.unwrap();
+        manager.seal_volume(id, None).await.unwrap();
+        let vm = Arc::new(crate::lockwatch::TrackedMutex::new(manager));
+
+        hang.store(true, SeqCst);
+        let task = {
+            let vm = vm.clone();
+            tokio::spawn(async move { VolumeManager::unseal_volume_detached(&vm, id).await })
+        };
+        let start = std::time::Instant::now();
+        while !hit.load(SeqCst) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "unseal reaches metadata write");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(vm.try_lock().is_ok(), "unseal released the volume manager for device I/O");
+        let writer = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.write(0, &[2; 4096]).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!writer.is_finished(), "write gate remains closed until the record is durable");
+        hang.store(false, SeqCst);
+        task.await.unwrap().unwrap();
+        writer.await.unwrap().unwrap();
+        assert!(!handle.is_sealed());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disk_compose_keeps_manager_free_while_gpt_device_waits() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        let d = dir();
+        let slot = 64 * 1024u64;
+        let path = d.join("compose-slab.bin").to_str().unwrap().to_string();
+        let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
+        let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let dev = Arc::new(TableHang {
+            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(), below: AtomicU64::new(0),
+        });
+        let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
+        let mut manager = VolumeManager::new(slot);
+        manager.add_slab(slab).await;
+        let member = manager.create_volume_any("disk-member", slot).await.unwrap();
+        let vm = Arc::new(crate::lockwatch::TrackedMutex::new(manager));
+        let mut spec = crate::volume::disk::DiskSpec::new("composed-disk");
+        spec.partitions.push(crate::volume::disk::DiskPartition::new(member));
+
+        dev.below.store(u64::MAX, SeqCst);
+        hang.store(true, SeqCst);
+        let task = {
+            let vm = vm.clone();
+            tokio::spawn(async move { VolumeManager::compose_disk_unlocked(&vm, spec).await })
+        };
+        let start = std::time::Instant::now();
+        while !hit.load(SeqCst) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "compose reaches GPT write");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(vm.try_lock().is_ok(), "GPT I/O does not hold the volume manager");
+        hang.store(false, SeqCst);
+        let report = task.await.unwrap().unwrap();
+        assert!(report.gpt_minted);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// #761 (forge1 14.11): a container root's delete waited 7+ minutes on
     /// its slot-table write to the node-data set, whose server was stuck,
     /// holding the extent map and the slab registry; every volume's I/O
@@ -6588,6 +6810,41 @@ mod redundancy_tests {
         std::fs::remove_file(&metadata).unwrap();
         std::fs::rename(&saved, &metadata).unwrap();
         mgr.unseal_volume(id).await.unwrap();
+        let record = VolumeManager::load_data_dir(&metadata).await.unwrap().unwrap();
+        let unsealed = record.volumes.iter().find(|v| v.id == id).unwrap();
+        assert!(!unsealed.sealed);
+        assert!(unsealed.digest.is_none());
+        handle.write(0, &[2; 4096]).await.unwrap();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn detached_unseal_restores_digest_and_write_protection_after_failed_record() {
+        let d = dir();
+        let metadata = d.join("meta");
+        let mut mgr = VolumeManager::with_data_dir(4096, metadata.clone()).unwrap();
+        let (slab, _) = file_slab(&d, "detached-unseal", 4096).await;
+        mgr.add_slab(slab).await;
+        let id = mgr.create_volume_any("golden", 4096).await.unwrap();
+        let handle = mgr.get_volume_handle(&id).unwrap();
+        handle.write(0, &[1; 4096]).await.unwrap();
+        mgr.seal_volume(id, None).await.unwrap();
+        let digest = crate::volume::metadata::SealDigest::new([7; 32]);
+        mgr.set_seal_digest(id, Some(digest));
+        mgr.write_records_now().await.unwrap();
+        let vm = crate::lockwatch::TrackedMutex::new(mgr);
+
+        let saved = d.join("meta-saved");
+        std::fs::rename(&metadata, &saved).unwrap();
+        std::fs::write(&metadata, b"blocked").unwrap();
+        assert!(VolumeManager::unseal_volume_detached(&vm, id).await.is_err());
+        assert!(handle.is_sealed());
+        assert_eq!(vm.lock().await.seal_digest(&id), Some(digest));
+        assert!(handle.write(0, &[2; 4096]).await.is_err());
+
+        std::fs::remove_file(&metadata).unwrap();
+        std::fs::rename(&saved, &metadata).unwrap();
+        VolumeManager::unseal_volume_detached(&vm, id).await.unwrap();
         let record = VolumeManager::load_data_dir(&metadata).await.unwrap().unwrap();
         let unsealed = record.volumes.iter().find(|v| v.id == id).unwrap();
         assert!(!unsealed.sealed);

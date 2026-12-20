@@ -1,5 +1,18 @@
 # stormblock — work plan
 
+## #793 manager I/O follow-up — 2026-12-19
+
+- The API disk composition path now plans under the volume manager, then
+  mints and seals GPT goldens and reads back GPT and pallet contents without
+  holding it (#841). A composition gate prevents duplicate golden minting.
+- The API and Kubernetes unseal paths keep writes gated until the unsealed
+  record is durable, but release the manager for device I/O; a failed record
+  restores the seal and digest (#842). Slow-device and failed-record tests
+  cover these paths.
+- Source is awaiting the build and review lockdown to lift. #793 remains
+  open for live pvetest2/forge1 list p99, STALLED and lockwatch proof. The
+  test outcomes and image stage from the earlier batch remain asynchronous.
+
 ## Batch 2026-12-19: #834, #829, #830, #831, #832, #793
 
 - **#834, #829, #830, #831, #832:** Source is on main and issues are closed.

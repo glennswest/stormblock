@@ -268,6 +268,33 @@ pub struct DiskReport {
 
 /// Namespace for every identity derived from a layout.
 const LAYOUT_NS: Uuid = Uuid::from_u128(0x5f0c_a4c2_7c1e_4d3a_9b6b_2e8f_1a7d_3c55);
+static COMPOSE_DISK_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Laid {
+    volume: VolumeId,
+    name: String,
+    type_guid: [u8; 16],
+    attributes: u64,
+    start: u64,
+    span: u64,
+}
+
+struct DiskPlan {
+    spec: DiskSpec,
+    laid: Vec<Laid>,
+    slot: u64,
+    lba: u32,
+    total: u64,
+    gpt: Gpt,
+    disk_guid: Uuid,
+    parts: Vec<DiskPartitionReport>,
+    layout_hex: String,
+    role: Option<SlabRole>,
+    head_name: String,
+    tail_name: String,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
 
 impl VolumeManager {
     /// Compose a pallet as a sealed volume, sharing its members' slots.
@@ -423,7 +450,7 @@ impl VolumeManager {
     /// reused, so a disk costs nothing but its map unless `fresh_guid` asks
     /// for a per-disk identity. The result is sealed as nothing — it is a
     /// node's disk, and the node writes to it.
-    pub async fn compose_disk(&mut self, spec: DiskSpec) -> Result<DiskReport, VolumeError> {
+    async fn plan_disk(&self, spec: DiskSpec) -> Result<DiskPlan, VolumeError> {
         if spec.partitions.is_empty() {
             return Err(invalid("a composed disk needs at least one partition"));
         }
@@ -436,14 +463,6 @@ impl VolumeManager {
         // Lay the partitions out: each on a slot boundary, in order, after the
         // head slot. A partition's span is its volume's whole size — that is
         // what its map brings.
-        struct Laid {
-            volume: VolumeId,
-            name: String,
-            type_guid: [u8; 16],
-            attributes: u64,
-            start: u64,
-            span: u64,
-        }
         let mut role = spec.role;
         let mut laid: Vec<Laid> = Vec::with_capacity(spec.partitions.len());
         let mut cursor = slot;
@@ -557,10 +576,170 @@ impl VolumeManager {
             });
         }
 
-        // The GPT goldens: found by name, or minted.
         let head_name = format!("gpt-{layout_hex}.head.golden");
         let tail_name = format!("gpt-{layout_hex}.tail.golden");
         let (head, tail) = gpt.render();
+        Ok(DiskPlan { spec, laid, slot, lba, total, gpt, disk_guid, parts, layout_hex, role, head_name, tail_name, head, tail })
+    }
+
+    /// API composition: keep GPT writes, seal flushes, and readback outside
+    /// the shared volume-manager mutex.
+    pub async fn compose_disk_unlocked(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        spec: DiskSpec,
+    ) -> Result<DiskReport, VolumeError> {
+        // The golden names identify a layout. Only one caller may mint a
+        // missing pair; this gate never holds the volume-manager mutex.
+        let _compose = COMPOSE_DISK_GATE.lock().await;
+        let DiskPlan { spec, laid, slot, lba, total, gpt, disk_guid, parts, layout_hex, role, head_name, tail_name, head, tail } =
+            vm.lock().await.plan_disk(spec).await?;
+        let mut minted = false;
+        let head_id = match {
+            let m = vm.lock().await;
+            m.find_volume(&head_name).await.map(|id| (id, m.is_sealed(&id)))
+        } {
+            Some((id, true)) => id,
+            Some((id, false)) => return Err(invalid(format!("{head_name} exists ({id}) and is not sealed"))),
+            None => {
+                minted = true;
+                Self::mint_golden_unlocked(vm, &head_name, slot, &head, 0, role, FsInfo {
+                    kind: "gpt".into(), journal: false, features: Some(format!("lba={lba}")),
+                    sixty_four_bit: false, metadata_csum: false, csum_seed: false,
+                    label: String::new(), uuid: Some(disk_guid),
+                }).await?
+            }
+        };
+        let tail_id = match {
+            let m = vm.lock().await;
+            m.find_volume(&tail_name).await.map(|id| (id, m.is_sealed(&id)))
+        } {
+            Some((id, true)) => id,
+            Some((id, false)) => return Err(invalid(format!("{tail_name} exists ({id}) and is not sealed"))),
+            None => {
+                minted = true;
+                Self::mint_golden_unlocked(vm, &tail_name, slot, &tail, slot - gpt.tail_bytes(), role, FsInfo {
+                    kind: "gpt-backup".into(), journal: false, features: Some(format!("lba={lba}")),
+                    sixty_four_bit: false, metadata_csum: false, csum_seed: false,
+                    label: String::new(), uuid: Some(disk_guid),
+                }).await?
+            }
+        };
+        let mut placements = Vec::with_capacity(laid.len() + 2);
+        placements.push((head_id, 0));
+        placements.extend(laid.iter().map(|l| (l.volume, l.start)));
+        placements.push((tail_id, total - slot));
+        let id = VolumeManager::compose_volume_unlocked(vm, &spec.name, Some(total), &placements).await?;
+        let dev = {
+            let m = vm.lock().await;
+            if crate::volume::Lba::valid(lba) {
+                let handle = m.get_volume_handle(&id).ok_or(VolumeError::VolumeNotFound(id))?;
+                if !handle.set_lba(lba) {
+                    return Err(invalid(format!("cannot present disk at {lba}-byte LBAs")));
+                }
+            }
+            m.get_volume(&id).ok_or(VolumeError::VolumeNotFound(id))?
+        };
+        if let Err(e) = VolumeManager::persist_detached_checked(vm).await {
+            Self::cleanup_failed_disk(vm, id).await;
+            return Err(VolumeError::AllocatorError(format!("composed disk record was not written: {e}")));
+        }
+        let shared_bytes = laid.iter().map(|l| l.span).sum::<u64>() + 2 * slot;
+        let lba64 = lba as u64;
+        let result: Result<(Uuid, u64), VolumeError> = async {
+            let mut guid = disk_guid;
+            let mut written = 0;
+            if spec.fresh_guid {
+                guid = Uuid::new_v4();
+                crate::fs::disk::stamp_gpt(&dev, lba64, guid).await.map_err(VolumeError::Drive)?;
+                written = 2 * slot;
+            }
+            let back = Gpt::read(&dev).await.map_err(pallet_err)?;
+            if back.block_size != lba || back.partitions().count() != laid.len() {
+                return Err(VolumeError::AllocatorError(format!(
+                    "composed disk reads back as {} partitions at {}-byte LBAs; expected {} at {lba}",
+                    back.partitions().count(), back.block_size, laid.len()
+                )));
+            }
+            for (i, l) in laid.iter().enumerate() {
+                if l.type_guid == PALLET_TYPE_GUID {
+                    let view = back.view(&dev, parts[i].index).map_err(pallet_err)?;
+                    let p = Pallet::read(&view).await.map_err(|e| {
+                        VolumeError::AllocatorError(format!("partition '{}' does not read as a pallet: {e}", l.name))
+                    })?;
+                    p.verify_manifest().map_err(pallet_err)?;
+                }
+            }
+            Ok((guid, written))
+        }.await;
+        match result {
+            Ok((guid, written)) => {
+                {
+                    let mut m = vm.lock().await;
+                    m.set_fs_info_deferred(id, Some(FsInfo {
+                        kind: "gpt".into(), journal: false, features: Some(format!("lba={lba}")),
+                        sixty_four_bit: false, metadata_csum: false, csum_seed: false,
+                        label: String::new(), uuid: Some(guid),
+                    }))?;
+                }
+                if let Err(e) = VolumeManager::persist_detached_checked(vm).await {
+                    Self::cleanup_failed_disk(vm, id).await;
+                    return Err(VolumeError::AllocatorError(format!("composed disk filesystem record was not written: {e}")));
+                }
+                Ok(DiskReport {
+                    id: id.0, name: spec.name, lba, size_bytes: total, disk_guid: guid,
+                    layout: layout_hex, head_golden: head_id.0, tail_golden: tail_id.0,
+                    gpt_minted: minted, partitions: parts, shared_bytes, written_bytes: written,
+                })
+            }
+            Err(e) => {
+                Self::cleanup_failed_disk(vm, id).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn cleanup_failed_disk(vm: &crate::lockwatch::TrackedMutex<VolumeManager>, id: VolumeId) {
+        match VolumeManager::preread_unlocked(vm, id).await {
+            Ok(pre) => {
+                if let Err(e) = vm.lock().await.delete_volume_preread(id, None, Some(pre)).await {
+                    tracing::warn!(volume = %id, "failed composed disk could not be removed: {e}");
+                }
+            }
+            Err(e) => tracing::warn!(volume = %id, "failed composed disk cleanup preread failed: {e}"),
+        }
+    }
+
+    async fn mint_golden_unlocked(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        name: &str,
+        size: u64,
+        bytes: &[u8],
+        at: u64,
+        role: Option<SlabRole>,
+        fs: FsInfo,
+    ) -> Result<VolumeId, VolumeError> {
+        let (id, handle) = {
+            let mut m = vm.lock().await;
+            let id = m.create_volume_with_deferred(name, size, CreateOptions::default().in_role_opt(role)).await?;
+            let handle = m.get_volume_handle(&id).ok_or(VolumeError::VolumeNotFound(id))?;
+            (id, handle)
+        };
+        if let Err(e) = VolumeManager::persist_detached_checked(vm).await {
+            Self::cleanup_failed_disk(vm, id).await;
+            return Err(VolumeError::AllocatorError(format!("GPT golden record was not written: {e}")));
+        }
+        if let Err(e) = crate::drive::write_exact(handle.as_ref(), at, bytes).await {
+            if let Ok(pre) = VolumeManager::preread_unlocked(vm, id).await {
+                let _ = vm.lock().await.delete_volume_preread(id, None, Some(pre)).await;
+            }
+            return Err(VolumeError::Drive(e));
+        }
+        VolumeManager::seal_volume_detached(vm, id, Some(fs)).await?;
+        Ok(id)
+    }
+
+    pub async fn compose_disk(&mut self, spec: DiskSpec) -> Result<DiskReport, VolumeError> {
+        let DiskPlan { spec, laid, slot, lba, total, gpt, disk_guid, parts, layout_hex, role, head_name, tail_name, head, tail } = self.plan_disk(spec).await?;
         let mut minted = false;
         let head_id = match self.find_volume(&head_name).await {
             Some(id) if self.is_sealed(&id) => id,
@@ -1621,6 +1800,35 @@ mod tests {
         assert_eq!(found[0].attributes.priority, 7);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn shared_manager_disk_composition_mints_once_and_reads_back() {
+        let (mut manager, path) = manager().await;
+        let esp = golden(&mut manager, "shared-esp.golden", 2 * SLOT, 0xE5).await;
+        let vm = crate::lockwatch::TrackedMutex::new(manager);
+        let mut first = DiskSpec::new("shared-node-1.disk");
+        first.partitions.push(DiskPartition {
+            name: Some("EFI".into()), type_guid: Some(type_guid::ESP),
+            ..DiskPartition::new(esp)
+        });
+        let report = VolumeManager::compose_disk_unlocked(&vm, first).await.unwrap();
+        assert!(report.gpt_minted);
+        let dev = vm.lock().await.get_volume(&VolumeId(report.id)).unwrap();
+        let gpt = Gpt::read(&dev).await.unwrap();
+        assert_eq!(gpt.partitions().count(), 1);
+        assert_eq!(Uuid::from_bytes_le(gpt.disk_guid), report.disk_guid);
+
+        let mut second = DiskSpec::new("shared-node-2.disk");
+        second.partitions.push(DiskPartition {
+            name: Some("EFI".into()), type_guid: Some(type_guid::ESP),
+            ..DiskPartition::new(esp)
+        });
+        let reused = VolumeManager::compose_disk_unlocked(&vm, second).await.unwrap();
+        assert!(!reused.gpt_minted);
+        assert_eq!(report.head_golden, reused.head_golden);
+        assert_eq!(report.tail_golden, reused.tail_golden);
+        let _ = std::fs::remove_file(path);
     }
 
     /// A second disk of the same layout finds the GPT goldens rather than

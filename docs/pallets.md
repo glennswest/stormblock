@@ -408,6 +408,10 @@ trusted keys (rotation, one per release line) picks the right one.
   A composed pallet is a sealed golden that composed disks share, so it is
   not changed: the signed pallet is a new sealed volume (default
   `<name>.signed`), a copy-on-write clone whose only own slot is the header.
+  The disk compose API writes and seals its two GPT goldens, then reads the
+  composed GPT and pallet manifests back before returning. These device
+  operations run without holding the volume manager, so unrelated volume
+  requests can continue while a GPT device is slow.
 - Pallet listings carry `signature`: `unsigned`, `ed25519:<key id>` or
   `malformed: …`.
 
