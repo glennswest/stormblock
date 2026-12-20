@@ -1132,7 +1132,11 @@ fn published_row(state: &AppState, id: &str) -> Result<serde_json::Value, Respon
     } else { None };
     match selected.or_else(|| (matches.len() == 1).then(|| matches[0])).or(synonym) {
         Some(row) => Ok(row.clone()),
-        None if matches.len() > 1 => Err(ApiError::conflict(format!("{} volumes are called {id}; name one by id", matches.len()))),
+        None if matches.len() > 1 => Err(ApiError::conflict(format!(
+            "{} volumes are called {id}: {}; name one by its id",
+            matches.len(),
+            matches.iter().filter_map(|row| row["id"].as_str()).collect::<Vec<_>>().join(", "),
+        ))),
         None => Err(ApiError::not_found(format!("volume {id} not found"))),
     }
 }

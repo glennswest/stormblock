@@ -1534,6 +1534,12 @@ async fn claim_boothost(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+    // The claim record is a reader-visible completion marker. Publish the
+    // clone first so a reader of last_claim can immediately resolve it.
+    if let Err(e) = crate::volume::VolumeManager::persist_detached_checked(&state.volume_manager).await {
+        return ApiError::internal(format!("boot claim: its clone metadata was not written: {e}"));
+    }
+    super::volumes::request_read_table_publish(state.clone()).await;
     state.synonyms.write().await.note_claim(
         tag,
         synonym::ClaimRecord {

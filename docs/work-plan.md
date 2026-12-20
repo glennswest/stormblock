@@ -2,6 +2,11 @@
 
 ## Batch 2026-12-19: #834, #829, #830, #831, #832, #793
 
+- Fresh VM check on `6a402a9a` passed release compilation, all-target lint,
+  and initramfs shells. Rust tests: 1,883 passed, 16 failed. The compose
+  lockwatch regression now passes. The remaining boothost claim failure
+  identified a completion marker published ahead of its clone; the
+  corrective source orders durable clone publication before that marker.
 - The follow-up after build `35a188aa95` moves pallet/slab seal flushes
   outside the manager and publishes background imports and claims after
   persistence. The build compiled and passed clippy and shell checks; 1,877
