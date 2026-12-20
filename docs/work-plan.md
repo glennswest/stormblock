@@ -2,6 +2,16 @@
 
 ## #793 manager I/O follow-up — 2026-12-19
 
+- Batch #793/#843 source on main `68f1ec1c` routes the raw compose API
+  through detached persistence and takes slot-table prereads before global
+  write guards in legacy composition, pallets, disk slabs and replication.
+  The raw compose slow-device regression checks the manager, map and registry
+  remain available during its table write. Build `9a1a6d8189` found three
+  Rust 2021 compile errors; `6f659b9d` fixes them. Build `4c526c52a9`
+  compiled the release target but found six all-target lint findings in the
+  new disk-share code; the final code fix addresses them. The pvetest2/forge1
+  list p99, stormpump `STALLED`
+  and lockwatch workload proof for #793 remains unverified.
 - #843 follows the same disk path: composed source slots are preread outside
   the global extent-map and slab-registry guards; stale entries are retried
   before any composed map or share count is published. The slow-device

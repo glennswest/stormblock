@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **fix:** #793 and #843 route raw volume composition through the detached manager path, prepare legacy disk, pallet and replication shares before global extent-map and slab-registry write guards, and retry changed slot-table epochs off-lock. A slow slot-table regression covers raw composition. The batch also fixes Rust 2021 compilation and all-target lint findings (#846, #847).
 - **fix:** #841 and #842 finish failed composed-disk cleanup outside the volume manager, reject v2 metadata writes to an orphaned directory store during unseal, and exercise unseal against a slab with an embedded metadata region. The batch check found and fixed disk-compose compilation and lint errors (#844, #845).
 
 ### 2026-12-19

@@ -14,6 +14,13 @@ hundred copies of the same goldens — a stormcos image is 8.7 GB of pallets and
 their slots — but a raw composition has no partition table and nothing in it
 knows it is on a disk. It is not something a node can boot.
 
+Raw composition releases the volume manager before it reads source slot
+tables or persists the new map. Disk and pallet composition, and replication
+of lent extents, likewise read slot entries before taking the global map and
+slab-registry write guards. A changed table epoch is reread before share
+counts and mappings are changed in memory; the later metadata sync writes the
+table without holding those guards.
+
 A **composed disk** is the same idea carried all the way down. Everything on
 a disk becomes a golden, and a disk is a chain of them:
 
