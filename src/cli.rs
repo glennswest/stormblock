@@ -8323,6 +8323,9 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
                                     flow_persist(&engine, registry, &persist, &mut spent, hold.is_none()).await;
                                 }
                                 give_up().await;
+                                if let Some(reason) = why_failed.said() {
+                                    println!("Flow-over: stopped after repeated unchanged passes: {reason}");
+                                }
                                 why_failed.publish();
                                 return None;
                             }
@@ -8529,6 +8532,9 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
                 // the appliance.
                 if give_up_now {
                     give_up().await;
+                    if let Some(reason) = why_failed.said() {
+                        println!("Flow-over: stopped after {failed} failures: {reason}");
+                    }
                     why_failed.publish();
                     return None;
                 }
@@ -14009,8 +14015,14 @@ file = "{state}"
                     reg.iter().filter(|(id, s)| s.is_data() && **id != data_dest).map(|(id, _)| *id).collect(),
                 )
             };
-            super::flow_slabs(next.gem(), next.registry(), &sys_src, sys_dest, || next.persist(), None, 0).await;
-            super::flow_slabs(next.gem(), next.registry(), &data_src, data_dest, || next.persist(), None, 0).await;
+            if super::flow_slabs(next.gem(), next.registry(), &sys_src, sys_dest, || next.persist(), None, 0).await.is_none() {
+                bad.push(format!("{t}: resumed system flow stopped: {}",
+                    super::flow_stall_reason(next.registry(), sys_dest, "system").await));
+            }
+            if super::flow_slabs(next.gem(), next.registry(), &data_src, data_dest, || next.persist(), None, 0).await.is_none() {
+                bad.push(format!("{t}: resumed data flow stopped: {}",
+                    super::flow_stall_reason(next.registry(), data_dest, "data").await));
+            }
             let rest = super::extents_on(next.gem(), &sys_src).await + super::extents_on(next.gem(), &data_src).await;
             if rest != 0 {
                 bad.push(format!("{t}: {rest} extents still on the claim after the resumed flow-over"));
