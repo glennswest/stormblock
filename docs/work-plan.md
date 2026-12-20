@@ -1,5 +1,18 @@
 # stormblock — work plan
 
+## Batch #824, #825, #826, #827, #821 acceptance — 2026-12-20
+
+- Production changes are on main: durability publication `d1277edb` (#824),
+  off-lock restore and migration slot-table work through `dcced3bc` (#825),
+  published snapshot changes through `2393ee1e` (#826), published leg views
+  through `2393ee1e` (#827), and the redacted durable erase outcome through
+  `8a830ad0` (#821). The README and changelog describe those behaviors.
+- Fresh-VM gate `f2bd0029b6` at `309552fe` passed release compilation,
+  all-target Clippy, initramfs checks, all 1,906 Rust tests and runtime tests.
+  The lock-held GET, slow slot-table and apiserver-down erase outcome
+  regressions are included. Image stage `574aaaac73e3` was requested; the
+  pvetest1 short test `a8260010bd` is queued, with no node pass claimed.
+
 ## #839 full-suite finding — 2026-12-20
 
 - Fresh-VM check at `62f9912a` passed release compilation, all-target lint,
