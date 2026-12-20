@@ -9,8 +9,13 @@
   published volume alias map explicitly.
 - [x] Fix follow-on volume API, versioned commit and read-ahead test compile
   errors and the all-target lint findings from the fresh VM build.
-- [ ] Run the pushed `check.sh` build, then resume the 14.20 image and test
-  checks when the fresh build VM is available.
+- [x] Fresh VM build `614a5b149a` compiled the musl release binary and all
+  test targets, passed all-target clippy with warnings denied, and passed the
+  initramfs shell suite on main `31c0a90c`.
+- [ ] The full nextest run reported 29 failures out of 1,899; `sc-build`
+  automatically started same-commit rerun `4981e12923` before filing a test
+  failure. Route those findings separately before the 14.20 release gate is
+  called green.
 
 ## #832 — StormFS slot-table lock boundary (2026-12-19)
 
