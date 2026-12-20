@@ -1425,12 +1425,21 @@ async fn share_lent(state: &AppState, id: VolumeId, lent: &[(VolumeId, u64, u64)
     for (local, pairs) in by {
         crate::volume::gem::ensure_resident(&gem, local).await.map_err(|e| format!("{}: {e}", local.0))?;
         crate::volume::gem::ensure_resident(&gem, id).await.map_err(|e| format!("{}: {e}", id.0))?;
-        let mut g = gem.write().await;
-        let mut r = registry.write().await;
-        match crate::volume::compose::share_some(id, local, &pairs, &mut g, &mut r).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(format!("{} no longer maps the extents it lent, or has parity", local.0)),
-            Err(e) => return Err(format!("{}: {e}", local.0)),
+        loop {
+            let pre = crate::volume::VolumeManager::preread_with(&gem, &registry, local).await
+                .map_err(|e| format!("{}: {e}", local.0))?;
+            let attempt = {
+                let mut g = gem.write().await;
+                let mut r = registry.write().await;
+                crate::volume::compose::share_some_prepared(id, local, &pairs, &mut g, &mut r, &pre)
+                    .map_err(|e| format!("{}: {e}", local.0))?
+            };
+            match attempt {
+                crate::volume::compose::PreparedShare::Applied => break,
+                crate::volume::compose::PreparedShare::Stale => continue,
+                crate::volume::compose::PreparedShare::Invalid =>
+                    return Err(format!("{} no longer maps the extents it lent, or has parity", local.0)),
+            }
         }
     }
     Ok(())

@@ -1259,10 +1259,14 @@ impl PalletPlan {
                     MemberSource::Bytes(_) => unreachable!(),
                 };
                 let comp = Component { source, at: p.offset, span: *span };
-                {
-                    let mut gem = gem.write().await;
-                    let mut reg = registry.write().await;
-                    compose::share_into(id, slot, &[comp], &mut gem, &mut reg).await?;
+                loop {
+                    let pre = VolumeManager::preread_with(gem, registry, source).await?;
+                    let attempt = {
+                        let mut map = gem.write().await;
+                        let mut reg = registry.write().await;
+                        compose::share_into_prepared(id, slot, &[comp.clone()], &mut map, &mut reg, &pre)?
+                    };
+                    if attempt.is_some() { break; }
                 }
                 shared_bytes += span;
             } else if p.len > 0 {
@@ -1467,22 +1471,35 @@ impl SlabPlan {
                     let base = data_offset / slot;
                     let place: std::collections::HashMap<u64, u64> =
                         m.iter().zip(&run).map(|(&v, &s)| (v, base + s)).collect();
-                    let mut gem = gem.write().await;
-                    let mut reg = registry.write().await;
-                    compose::share_remapped(id, p.source, &place, &mut gem, &mut reg)
-                        .await?
-                        .ok_or_else(|| VolumeError::AllocatorError(format!(
-                            "golden '{}': its source gained parity while composing",
-                            p.golden_name
-                        )))?;
+                    loop {
+                        let pre = Self::preread_with(&gem, &registry, p.source).await?;
+                        let attempt = {
+                            let mut map = gem.write().await;
+                            let mut reg = registry.write().await;
+                            compose::share_remapped_prepared(id, p.source, &place, &mut map, &mut reg, &pre)?
+                        };
+                        if attempt.is_some() { break; }
+                        if gem.read().await.get_volume_map(&p.source)
+                            .is_some_and(|m| !m.parity.is_empty()) {
+                            return Err(VolumeError::AllocatorError(format!(
+                                "golden '{}': its source gained parity while composing", p.golden_name
+                            )));
+                        }
+                    }
                     shared += m.len() as u64 * slot;
                 }
                 None => {
                     let at = data_offset + run[0] * slot;
                     let comp = Component { source: p.source, at, span: p.size };
-                    let mut gem = gem.write().await;
-                    let mut reg = registry.write().await;
-                    compose::share_into(id, slot, &[comp], &mut gem, &mut reg).await?;
+                    loop {
+                        let pre = Self::preread_with(&gem, &registry, p.source).await?;
+                        let attempt = {
+                            let mut map = gem.write().await;
+                            let mut reg = registry.write().await;
+                            compose::share_into_prepared(id, slot, &[comp.clone()], &mut map, &mut reg, &pre)?
+                        };
+                        if attempt.is_some() { break; }
+                    }
                     shared += align_up(p.source_bytes, slot);
                 }
             }

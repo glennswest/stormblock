@@ -2538,12 +2538,32 @@ impl VolumeManager {
             }
         };
 
-        let vol = {
-            let mut gem = self.gem.write().await;
-            let mut reg = self.registry.write().await;
-            compose::compose_volume(
-                name, declared_size, extent_size, &components, &mut gem, &mut reg,
-            ).await?
+        // This legacy caller owns the manager, but device reads must still
+        // happen before either global write guard. The public API uses
+        // compose_volume_unlocked so the manager is free during the preread.
+        let mut retries = 0;
+        let vol = loop {
+            let mut pre: HashMap<SlabId, crate::drive::slottable::Preread> = HashMap::new();
+            for component in &components {
+                for (slab, read) in Self::preread_with(&self.gem, &self.registry, component.source).await? {
+                    match pre.get_mut(&slab) {
+                        Some(existing) if existing.epoch == read.epoch => existing.entries.extend(read.entries),
+                        _ => { pre.insert(slab, read); }
+                    }
+                }
+            }
+            let attempt = {
+                let mut gem = self.gem.write().await;
+                let mut reg = self.registry.write().await;
+                compose::compose_volume_prepared(
+                    name, declared_size, extent_size, &components, &mut gem, &mut reg, &pre,
+                )?
+            };
+            if let Some(vol) = attempt { break vol; }
+            retries += 1;
+            if retries % 16 == 0 {
+                tracing::warn!(name, retries, "composed volume: slot entries changed; rereading without global guards");
+            }
         };
 
         let id = vol.id();
@@ -3796,7 +3816,7 @@ impl VolumeManager {
         Self::preread_with(&gem, &registry, id).await
     }
 
-    async fn preread_with(
+    pub(crate) async fn preread_with(
         gem_arc: &Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
         registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
         id: VolumeId,
@@ -6447,6 +6467,47 @@ mod redundancy_tests {
         hang.store(false, SeqCst);
         let report = task.await.unwrap().unwrap();
         assert!(!report.gpt_minted);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn raw_compose_writes_share_counts_without_manager_or_global_guards() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        let d = dir();
+        let slot = 64 * 1024u64;
+        let path = d.join("raw-compose-shares.bin").to_str().unwrap().to_string();
+        let file = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
+        let (hang, hit) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let dev = Arc::new(TableHang {
+            inner: Arc::new(file), hang: hang.clone(), hit: hit.clone(),
+            fail: Arc::new(AtomicBool::new(false)), below: AtomicU64::new(0),
+        });
+        let slab = Slab::format(dev.clone(), slot, StorageTier::Hot).await.unwrap();
+        dev.below.store(slab.data_offset(), SeqCst);
+        let mut manager = VolumeManager::new(slot);
+        manager.add_slab(slab).await;
+        let member = manager.create_volume_any("member", slot).await.unwrap();
+        manager.get_volume_handle(&member).unwrap().write(0, &[3; 4096]).await.unwrap();
+        let gem = manager.gem.clone();
+        let registry = manager.registry.clone();
+        let vm = Arc::new(crate::lockwatch::TrackedMutex::new(manager));
+        hang.store(true, SeqCst);
+        let task = {
+            let vm = vm.clone();
+            tokio::spawn(async move {
+                VolumeManager::compose_volume_unlocked(&vm, "raw-compose", None, &[(member, 0)]).await
+            })
+        };
+        let start = std::time::Instant::now();
+        while !hit.load(SeqCst) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "composition persists shared slots");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(vm.try_lock().is_ok(), "slot-table write does not hold the manager");
+        assert!(gem.try_read().is_ok(), "slot-table write does not hold the extent map");
+        assert!(registry.try_read().is_ok(), "slot-table write does not hold the registry");
+        hang.store(false, SeqCst);
+        task.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(d);
     }
 

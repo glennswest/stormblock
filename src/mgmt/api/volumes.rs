@@ -1322,14 +1322,16 @@ async fn compose_volume(
         }
     }
 
-    let mut vm = state.volume_manager.lock().await;
-    let id = match vm.compose_volume(&req.name, size, &placements).await {
+    let id = match crate::volume::VolumeManager::compose_volume_unlocked(
+        &state.volume_manager, &req.name, size, &placements,
+    ).await {
         Ok(id) => id,
         Err(e) => return ApiError::bad_request(format!("failed to compose volume: {e}")),
     };
 
     // What it cost is the interesting number, so report it: a composition
     // that shares everything allocates nothing of its own.
+    let vm = state.volume_manager.lock().await;
     let (virtual_size, allocated) = match vm.get_volume_handle(&id) {
         Some(h) => (h.capacity_bytes(), h.allocated().await),
         None => (0, 0),

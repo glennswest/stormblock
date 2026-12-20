@@ -51,50 +51,9 @@ impl Component {
     }
 }
 
-/// Share every component's extents into `dest`, at its offset.
-///
-/// This is the one place a golden's slots gain a referrer: `gather_into`
-/// copies the map, and the slabs' reference counts follow. Offsets must be
-/// slot-aligned — the callers check. Returns the number of slots shared.
-pub(crate) async fn share_into(
-    dest_id: VolumeId,
-    slot_size: u64,
-    components: &[Component],
-    gem: &mut GlobalExtentMap,
-    registry: &mut SlabRegistry,
-) -> Result<usize, VolumeError> {
-    let mut shared: HashMap<SlabId, Vec<u64>> = HashMap::new();
-    let mut count = 0usize;
-
-    for c in components {
-        let base_vext = c.at / slot_size;
-        for leg in gem.gather_into(c.source, dest_id, base_vext) {
-            shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
-            count += 1;
-        }
-    }
-
-    // The slots are now referenced by one more volume than before. Grouped per
-    // slab so the slot table is written by sector: composing a disk out of
-    // fifty goldens costs sectors touched, not one round trip per extent.
-    for (slab_id, slots) in shared {
-        if let Some(slab) = registry.get_mut(&slab_id) {
-            slab.inc_ref_batch(&slots).await.map_err(VolumeError::Drive)?;
-        } else {
-            // Refusing here would leave the map half-built; naming it is what
-            // lets someone find out why a composed disk reads short.
-            tracing::warn!(
-                volume = %dest_id, slab = %slab_id, extents = slots.len(),
-                "slab not in registry while composing — its extents are unprotected"
-            );
-        }
-    }
-    Ok(count)
-}
-
 /// Share from a complete slot-table snapshot. A changed table epoch or new
 /// source leg requests another preread before either map is mutated.
-fn share_into_prepared(
+pub(crate) fn share_into_prepared(
     dest_id: VolumeId,
     slot_size: u64,
     components: &[Component],
@@ -112,12 +71,12 @@ fn share_into_prepared(
     }
     let mut prepared = HashMap::new();
     for (slab_id, slots) in &shared {
-        if let Some(slab) = registry.get(slab_id) {
-            let Some(entries) = slab.prepared_slots(slots, pre.get(slab_id)).map_err(VolumeError::Drive)? else {
-                return Ok(None);
-            };
-            prepared.insert(*slab_id, entries);
-        }
+        let slab = registry.get(slab_id).ok_or_else(||
+            VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
+        let Some(entries) = slab.prepared_slots(slots, pre.get(slab_id)).map_err(VolumeError::Drive)? else {
+            return Ok(None);
+        };
+        prepared.insert(*slab_id, entries);
     }
     let mut count = 0;
     for component in components {
@@ -125,154 +84,91 @@ fn share_into_prepared(
         count += gem.gather_into(component.source, dest_id, base_vext).len();
     }
     for (slab_id, slots) in shared {
-        if let Some(slab) = registry.get_mut(&slab_id) {
-            slab.inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
-        } else {
-            tracing::warn!(volume = %dest_id, slab = %slab_id, extents = slots.len(),
-                "slab not in registry while composing — its extents are unprotected");
-        }
+        registry.get_mut(&slab_id).expect("validated source slab")
+            .inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
     }
     Ok(Some(count))
 }
 
-/// Share the `pairs` of `source`'s extents into `dest` (#812), raising
-/// the slabs' reference counts as [`share_into`] does. `Ok(None)`, changing
-/// nothing, when the source has parity groups or a pair names an extent it
-/// does not map.
-pub(crate) async fn share_some(
-    dest_id: VolumeId,
-    source: VolumeId,
-    pairs: &[(u64, u64)],
-    gem: &mut GlobalExtentMap,
-    registry: &mut SlabRegistry,
-) -> Result<Option<usize>, VolumeError> {
-    let Some(legs) = gem.share_extents(source, dest_id, pairs) else {
-        return Ok(None);
-    };
-    let count = pairs.len();
-    let mut shared: HashMap<SlabId, Vec<u64>> = HashMap::new();
-    for leg in legs {
-        shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
-    }
-    for (slab_id, slots) in shared {
-        if let Some(slab) = registry.get_mut(&slab_id) {
-            slab.inc_ref_batch(&slots).await.map_err(VolumeError::Drive)?;
-        } else {
-            tracing::warn!(volume = %dest_id, slab = %slab_id, extents = slots.len(), "slab not in registry while sharing a member's extents (#812)");
-        }
-    }
-    Ok(Some(count))
-}
-
-/// Share `source`'s mapped extents into `dest`, each at the virtual extent
-/// `place` gives it (#362), raising the slabs' reference counts as
-/// [`share_into`] does. `Ok(None)`, changing nothing, for a source with
-/// parity groups.
-pub(crate) async fn share_remapped(
+/// Remap source extents with the same off-lock table snapshot used by ordinary
+/// composition. `None` means the source or a slot-table epoch changed.
+pub(crate) fn share_remapped_prepared(
     dest_id: VolumeId,
     source: VolumeId,
     place: &HashMap<u64, u64>,
     gem: &mut GlobalExtentMap,
     registry: &mut SlabRegistry,
+    pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
 ) -> Result<Option<usize>, VolumeError> {
-    let Some(legs) = gem.gather_remapped(source, dest_id, place) else {
-        return Ok(None);
-    };
-    let count = legs.len();
+    let Some(map) = gem.get_volume_map(&source) else { return Ok(Some(0)); };
+    if !map.parity.is_empty() { return Ok(None); }
     let mut shared: HashMap<SlabId, Vec<u64>> = HashMap::new();
-    for leg in legs {
-        shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
-    }
-    for (slab_id, slots) in shared {
-        if let Some(slab) = registry.get_mut(&slab_id) {
-            slab.inc_ref_batch(&slots).await.map_err(VolumeError::Drive)?;
-        } else {
-            tracing::warn!(
-                volume = %dest_id, slab = %slab_id, extents = slots.len(),
-                "slab not in registry while composing — its extents are unprotected"
-            );
+    for (vext, loc) in map.extents.iter() {
+        if !place.contains_key(&vext) {
+            return Err(VolumeError::InvalidSize(format!("source extent {vext} has no composed placement")));
+        }
+        for leg in loc.legs() {
+            shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
         }
     }
-    Ok(Some(count))
+    let mut prepared = HashMap::new();
+    for (slab_id, slots) in &shared {
+        let slab = registry.get(slab_id).ok_or_else(||
+            VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
+        let Some(entries) = slab.prepared_slots(slots, pre.get(slab_id)).map_err(VolumeError::Drive)? else {
+            return Ok(None);
+        };
+        prepared.insert(*slab_id, entries);
+    }
+    let Some(legs) = gem.gather_remapped(source, dest_id, place) else { return Ok(None); };
+    for (slab_id, slots) in shared {
+        registry.get_mut(&slab_id).expect("validated source slab")
+            .inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
+    }
+    Ok(Some(legs.len()))
 }
 
-/// Compose a volume from components, sharing their extents.
-///
-/// `declared_size` fixes the composed volume's size; without one it is the end
-/// of the last component. Nothing is read or written — this is a map.
-pub async fn compose_volume(
-    name: &str,
-    declared_size: Option<u64>,
-    slot_size: u64,
-    components: &[Component],
+/// Result of an off-lock prepared share.
+pub(crate) enum PreparedShare {
+    Applied,
+    Stale,
+    Invalid,
+}
+
+/// Share selected source extents using slot entries read before the global
+/// guards. A stale table requests another preread without mutating a map.
+pub(crate) fn share_some_prepared(
+    dest_id: VolumeId,
+    source: VolumeId,
+    pairs: &[(u64, u64)],
     gem: &mut GlobalExtentMap,
     registry: &mut SlabRegistry,
-) -> Result<ThinVolume, VolumeError> {
-    if components.is_empty() {
-        return Err(VolumeError::InvalidSize(
-            "a composed volume needs at least one component".into(),
-        ));
-    }
-
-    // Alignment first: an unaligned offset is not a smaller mistake than an
-    // overlap, it is the same one arriving later.
-    for c in components {
-        if c.at % slot_size != 0 {
-            return Err(VolumeError::InvalidSize(format!(
-                "component at {} is not a multiple of the {slot_size}-byte slot: \
-                 an extent map cannot express it",
-                c.at
-            )));
-        }
-        if c.span == 0 {
-            return Err(VolumeError::InvalidSize(format!(
-                "component at {} claims no space", c.at
-            )));
+    pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
+) -> Result<PreparedShare, VolumeError> {
+    let Some(map) = gem.get_volume_map(&source) else { return Ok(PreparedShare::Invalid); };
+    if !map.parity.is_empty() { return Ok(PreparedShare::Invalid); }
+    let mut shared: HashMap<SlabId, Vec<u64>> = HashMap::new();
+    for &(at, _) in pairs {
+        let Some(loc) = map.extents.get(&at) else { return Ok(PreparedShare::Invalid); };
+        for leg in loc.legs() {
+            shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
         }
     }
-
-    // Overlap, against every earlier component rather than only the previous
-    // one — the list is not required to be in order.
-    for (i, a) in components.iter().enumerate() {
-        for b in &components[i + 1..] {
-            if a.at < b.end() && b.at < a.end() {
-                return Err(VolumeError::InvalidSize(format!(
-                    "components overlap: {}..{} and {}..{} would share slots \
-                     and each believe it owned them",
-                    a.at, a.end(), b.at, b.end()
-                )));
-            }
-        }
+    let mut prepared = HashMap::new();
+    for (slab_id, slots) in &shared {
+        let slab = registry.get(slab_id).ok_or_else(||
+            VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
+        let Some(entries) = slab.prepared_slots(slots, pre.get(slab_id)).map_err(VolumeError::Drive)? else {
+            return Ok(PreparedShare::Stale);
+        };
+        prepared.insert(*slab_id, entries);
     }
-
-    let end = components.iter().map(|c| c.end()).max().unwrap_or(0);
-    let virtual_size = match declared_size {
-        Some(s) if s < end => {
-            return Err(VolumeError::InvalidSize(format!(
-                "declared size {s} is smaller than the components, which reach {end}"
-            )))
-        }
-        Some(s) => s,
-        None => end,
-    };
-
-    let dest_id = VolumeId::new();
-    share_into(dest_id, slot_size, components, gem, registry).await?;
-
-    Ok(ThinVolume {
-        id: dest_id,
-        name: name.to_string(),
-        virtual_size,
-        slot_size,
-        purpose: VolumePurpose::Partition,
-        device_id: DeviceId {
-            wwn: String::new(),
-            uuid: dest_id.0,
-            serial: format!("comp-{}", &dest_id.0.simple().to_string()[..8]),
-            model: "ThinVolume".to_string(),
-            path: format!("volume:{dest_id}"),
-        },
-    })
+    let Some(_) = gem.share_extents(source, dest_id, pairs) else { return Ok(PreparedShare::Invalid); };
+    for (slab_id, slots) in shared {
+        registry.get_mut(&slab_id).expect("validated source slab")
+            .inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
+    }
+    Ok(PreparedShare::Applied)
 }
 
 /// Compose from entries read before taking the extent-map and registry guards.
