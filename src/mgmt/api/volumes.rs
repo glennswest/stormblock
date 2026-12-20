@@ -695,8 +695,8 @@ async fn refresh_details(state: &Arc<AppState>) -> Result<(), String> {
 }
 
 /// Coalesce writer notifications after their detached metadata persist.
-/// The request tracker calls this before a successful mutation is answered.
-pub(crate) async fn request_read_table_publish(state: Arc<AppState>) {
+/// A slow full-table refresh must not delay a successful writer response.
+pub(crate) fn queue_read_table_publish(state: Arc<AppState>) -> u64 {
     let ticket = state.volume_read_table.requested.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if !state.volume_read_table.queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
         let publisher = state.clone();
@@ -719,6 +719,13 @@ pub(crate) async fn request_read_table_publish(state: Arc<AppState>) {
             }
         });
     }
+    ticket
+}
+
+/// Wait only where another published record promises this volume is already
+/// visible (for example a completed boothost claim).
+pub(crate) async fn request_read_table_publish(state: Arc<AppState>) {
+    let ticket = queue_read_table_publish(state.clone());
     // Register before checking the counter, so a publisher completion cannot
     // fall between the check and the notification subscription.
     loop {
@@ -850,6 +857,35 @@ fn serve_read_table(table: &PublishedVolumes, q: &ListVolumesQuery, headers: &ax
 #[cfg(test)]
 mod read_table_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn writer_queues_publication_while_full_refresh_is_busy() {
+        let vm = crate::volume::VolumeManager::new(crate::volume::DEFAULT_EXTENT_SIZE);
+        let registry = vm.registry().clone();
+        let gem = vm.gem().clone();
+        let state = Arc::new(AppState::new(
+            crate::mgmt::config::StormBlockConfig::default(),
+            vm, registry, gem,
+        ));
+        let refresh = state.volume_read_table.refresh.lock().await;
+        let start = std::time::Instant::now();
+        let ticket = queue_read_table_publish(state.clone());
+        assert!(start.elapsed() < std::time::Duration::from_millis(100),
+            "queueing a writer waited for the publisher");
+        assert!(state.volume_read_table.completed.load(std::sync::atomic::Ordering::SeqCst) < ticket);
+        drop(refresh);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let notified = state.volume_read_table.publish_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if state.volume_read_table.completed.load(std::sync::atomic::Ordering::SeqCst) >= ticket {
+                    break;
+                }
+                notified.await;
+            }
+        }).await.expect("queued publication finishes after the refresh lock clears");
+    }
 
     #[test]
     fn idle_detail_pairs_leave_the_published_interest_set() {

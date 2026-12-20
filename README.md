@@ -2522,6 +2522,9 @@ Before the first table is published, the list returns 503 immediately; it
 does not queue behind the initial metadata scan.
 The listing's `generation` and ETag identify that published table; a caller
 that needs a later view can repeat the request with `?since=<generation>`.
+Successful writes queue a new table generation after their durable metadata
+write and answer without waiting for the full table scan. A list immediately
+after a write may still show the previous generation.
 Volume health, access, secret status, lineage and digest metadata use the
 same table. Placement and health aggregation copy one volume's map under the
 extent map lock, then count legs after releasing it. The publisher similarly

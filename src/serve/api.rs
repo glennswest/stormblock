@@ -800,7 +800,7 @@ async fn publish_after_write(
     let write = request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD;
     let response = next.run(request).await;
     if write && response.status().is_success() {
-        crate::mgmt::api::volumes::request_read_table_publish(ctx.state.clone()).await;
+        crate::mgmt::api::volumes::queue_read_table_publish(ctx.state.clone());
     }
     response
 }

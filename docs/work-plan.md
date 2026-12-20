@@ -2,6 +2,12 @@
 
 ## #793 manager I/O follow-up — 2026-12-19
 
+- The latest source audit found that generic successful API writes still
+  awaited a full read-table refresh after durable persistence. Management and
+  serve writes now queue the refresh and answer immediately; boothost claims
+  still wait where a completion marker promises a visible clone. A regression
+  holds the publisher refresh and checks the writer queue does not wait.
+  Running-node p99 and STALLED/lockwatch acceptance remains open.
 - Batch #793/#843 source on main `68f1ec1c` routes the raw compose API
   through detached persistence and takes slot-table prereads before global
   write guards in legacy composition, pallets, disk slabs and replication.

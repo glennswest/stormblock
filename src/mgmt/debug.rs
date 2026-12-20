@@ -292,15 +292,12 @@ pub async fn track(State(state): State<Arc<AppState>>, mut req: Request, next: N
     if owed_persist {
         activity.step("owed_persist");
     }
-    // The catalog is published by the detached persist above. Publishing
-    // before that step could acknowledge a stale volume table even when the
-    // metadata mutation itself succeeded.
+    // The catalog is published by the detached persist above. Queue the
+    // read-table refresh after that step; its full scan is independent of
+    // the durable mutation and must not delay this response.
     if !matches!(method.as_str(), "GET" | "HEAD") && resp.status().is_success() {
-        crate::lockwatch::scope(
-            activity.clone(),
-            crate::mgmt::api::volumes::request_read_table_publish(state.clone()),
-        ).await;
-        activity.step("volume_table");
+        crate::mgmt::api::volumes::queue_read_table_publish(state.clone());
+        activity.step("volume_table_queued");
     }
     let mut guard = guard;
     guard.done = true;
