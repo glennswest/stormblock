@@ -1796,7 +1796,22 @@ async fn set_secret(State(state): State<Arc<AppState>>, Path(id): Path<String>, 
 async fn get_secret(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
     let row = match published_row(&state, &id) { Ok(row) => row, Err(r) => return r };
-    Json(serde_json::json!({ "id": row["id"], "secret": row["secret"] })).into_response()
+    let Some(vol_id) = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()).map(VolumeId) else {
+        return ApiError::internal("published volume id is invalid");
+    };
+    let secret = match current_secret(&state, vol_id) { Ok(secret) => secret, Err(r) => return r };
+    Json(serde_json::json!({ "id": vol_id.0, "secret": secret })).into_response()
+}
+
+/// Secret is an access-control decision. The volume list may lag a completed
+/// mark by one publication; use the current in-memory catalog for the guard.
+fn current_secret(state: &AppState, id: VolumeId) -> Result<bool, Response> {
+    let catalog = state.volume_catalog.latest()
+        .ok_or_else(|| ApiError::internal("volume catalog has not been published"))?;
+    if catalog.get_volume_handle(&id).is_none() {
+        return Err(ApiError::not_found(format!("volume {} not found", id.0)));
+    }
+    Ok(catalog.is_secret(&id))
 }
 
 /// A 409 when the volume is secret (#74): `what` is the copy or the read
@@ -2141,8 +2156,9 @@ async fn volume_content(
     headers: axum::http::HeaderMap,
 ) -> Response {
     if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
-    let (vol_id, row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
-    if row["secret"].as_bool() == Some(true) {
+    let (vol_id, _row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
+    let secret = match current_secret(&state, vol_id) { Ok(secret) => secret, Err(r) => return r };
+    if secret {
         return ApiError::conflict(format!("volume {} is secret: read out over the API", vol_id.0));
     }
     if !h.is_sealed() {
@@ -4079,9 +4095,10 @@ async fn read_volume_file(
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "volumes", "method" => "read_files")
         .increment(1);
     if state.volume_read_table.wait_ready().await.is_none() { return ApiError::internal("volume read table has not been published") }
-    let (vol_id, row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
+    let (vol_id, _row, h) = match published_handle(&state, &id) { Ok(found) => found, Err(r) => return r };
     let uuid = vol_id.0;
-    if row["secret"].as_bool() == Some(true) {
+    let secret = match current_secret(&state, vol_id) { Ok(secret) => secret, Err(r) => return r };
+    if secret {
         return ApiError::conflict(format!("volume {uuid} is secret: file read out over the API"));
     }
     let path = match q.get("path") {

@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(ordinary, [2; 4096]);
         let mut physical = [0u8; 4096];
         part.read_uncached(0, &mut physical).await.unwrap();
-        assert_eq!(physical, [1; 4096], "integrity read must bypass the volatile cache");
+        assert_eq!(physical, [2; 4096], "integrity read must see pending device writes through both wrappers");
         assert!(part.read_uncached(8192, &mut physical).await.is_err());
         part.flush().await.unwrap();
         part.read_uncached(0, &mut physical).await.unwrap();
