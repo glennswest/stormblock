@@ -573,7 +573,7 @@ mod tests {
         let mgr = crate::volume::VolumeManager::new(4096);
         std::fs::create_dir(dir.path().join(PENDING)).unwrap();
         let (_, found) = find(&mgr, &[], Some(&store)).await;
-        assert!(matches!(found, Some((_, Err(_))), "an unreadable pending word cannot be absent");
+        assert!(matches!(found, Some((_, Err(_)))), "an unreadable pending word cannot be absent");
         std::fs::remove_dir(dir.path().join(PENDING)).unwrap();
 
         let word = Word { volume: VOLUME.into(), id: Some("word-1".into()), appliance: None };
