@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **test:** #793 manager-lock follow-up `f85ca4e3` passed fresh-VM `sh check.sh` job `89138bcfe6`: release compilation, all-target Clippy, initramfs checks, 1,906/1,906 Rust tests and runtime tests. The pvetest2/forge1 field workload remains unverified.
 - **fix:** #793 runs API tier moves and release demotion outside the volume-manager lock, and releases that lock before compose response allocation and resync health scans.
 - **test:** #793's published-read and lock regressions passed fresh-VM `sh check.sh` at `309552fe` (job `f2bd0029b6`): release compile, all-target Clippy, initramfs checks, 1,906 Rust tests and runtime tests. The pvetest2/forge1 10 ms p99, no `STALLED` and lockwatch field acceptance remains unverified.
 - **test:** Batch #824, #825, #826, #827 and #821 passed fresh-VM `sh check.sh` at `309552fe` (job `f2bd0029b6`): release compile, all-target Clippy, initramfs checks, 1,906 Rust tests and runtime tests. The pvetest1 short run `a8260010bd` is queued for node verification.

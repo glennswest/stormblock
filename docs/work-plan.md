@@ -11133,3 +11133,4 @@ composed disk over NVMe/TCP.
 - [x] Move API retier and release demotion extent copies and persistence outside the volume-manager mutex.
 - [x] Drop the manager before compose response allocation and post-rebuild health reads.
 - [ ] Field acceptance: pvetest2 and forge1 concurrent workload, 10,000 volumes/1,000 drives, list p99 below 10 ms, no stormpump `STALLED`, and no lockwatch hold above 50 ms. Image/test requests are pending platform scheduling.
+- Fresh-VM `sh check.sh` job `89138bcfe6` passed at `f85ca4e3`. Short run `cb33cf3a65` was accepted on pvetest1. The image request returned build `43101fd320b3` for `1a8e1081be81` rather than current main; the stage-source mismatch and field workload were routed to the master.
