@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### 2026-12-19
+- **fix:** Close the unbalanced delimiter in the `unreadable_boot_records_refuse_the_word` test (b2785688 left main uncompilable, failing the stormblock initramfs and stormbootx-stick stages of the 14.20 wave; stormcos#1768).
+
 <!-- New unreleased changes go here -->
 
 ### 2026-12-19

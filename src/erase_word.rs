@@ -585,7 +585,7 @@ mod tests {
         std::fs::write(dir.path().join("synonyms.json"), b"invalid json").unwrap();
         let (_, ran) = run_word(
             crate::volume::VolumeManager::new(4096), Some(&store),
-            Some((PENDING_SOURCE.into(), Ok(Some(word))),
+            Some((PENDING_SOURCE.into(), Ok(Some(word)))),
         ).await.unwrap();
         assert!(matches!(ran, Ran::Refused(_)), "unknown appliance status cannot authorize erase");
     }
