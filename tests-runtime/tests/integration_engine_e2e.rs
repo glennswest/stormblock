@@ -47,7 +47,11 @@ async fn wait_up(base: &str) -> bool {
     for _ in 0..100 {
         if let Ok(r) = client.get(format!("{base}/api/v1/health")).send().await {
             if r.status().is_success() {
-                return true;
+                if let Ok(body) = r.json::<serde_json::Value>().await {
+                    if body["status"] != "starting" {
+                        return true;
+                    }
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

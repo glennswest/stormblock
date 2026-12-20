@@ -193,6 +193,7 @@ async fn an_iso_carries_the_partitions_and_a_gpt_over_them() {
     stormblock::image::formats::convert(&raw, &iso, ImageFormat::Iso).await.unwrap();
 
     let bytes = std::fs::read(&iso).unwrap();
+    assert_eq!(bytes.len() % 4096, 0, "the last device read must be complete");
     // It is an ISO9660…
     assert_eq!(&bytes[16 * 2048..16 * 2048 + 6], b"\x01CD001");
     // …with an El Torito boot record…

@@ -129,7 +129,11 @@ pub async fn from_image_with(raw: &Path, out: &Path, opts: IsoOptions) -> Result
     }
 
     let content_end = cursor;
-    let total = (content_end + BACKUP_GPT_BYTES).div_ceil(ISO_SECTOR) * ISO_SECTOR;
+    // FileDevice reads in 4 KiB blocks when validating the ISO's GPT and
+    // pallets. The ISO length must be a whole device block even though its
+    // own logical sectors are 2 KiB; otherwise the last read is short.
+    let device_block = ISO_SECTOR.max(src.block_size() as u64);
+    let total = (content_end + BACKUP_GPT_BYTES).div_ceil(device_block) * device_block;
     let total_sectors = total / ISO_SECTOR;
 
     // --- the ISO structures ------------------------------------------------
