@@ -524,10 +524,14 @@ pub(crate) async fn published_details(state: &Arc<AppState>, ids: &[VolumeId]) -
 
 pub(crate) struct PublishedVolumes {
     pub(crate) rows: Vec<serde_json::Value>,
-    health: std::collections::HashMap<String, serde_json::Value>,
+    pub(crate) health: std::collections::HashMap<String, serde_json::Value>,
     plain: Bytes,
     placed: Bytes,
     generation: u64,
+}
+
+pub(crate) async fn current_read_table(state: &AppState) -> Option<Arc<PublishedVolumes>> {
+    state.volume_read_table.wait_ready().await
 }
 
 pub(crate) async fn published_rows(state: &Arc<AppState>) -> Option<Arc<PublishedVolumes>> {
@@ -2206,9 +2210,9 @@ async fn volume_digest(
         };
         return match tokio::spawn(crate::mgmt::goldens::digest_first(dev, n)).await {
             Ok(Ok(sha)) => {
-                let vm = state.volume_manager.lock().await;
                 if !h.is_sealed() || h.seal_epoch() != epoch
-                    || !vm.get_volume_handle(&vol_id).is_some_and(|live| Arc::ptr_eq(&live, &h))
+                    || !state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&vol_id))
+                        .is_some_and(|live| Arc::ptr_eq(&live, &h))
                 {
                     return ApiError::conflict(format!("volume {} changed seal during digest", vol_id.0));
                 }
@@ -2234,13 +2238,13 @@ async fn volume_digest(
     });
     match task.await {
         Ok(Ok((sha, bytes, epoch))) => {
-            let vm = state.volume_manager.lock().await;
             if !current.is_sealed() || current.seal_epoch() != epoch
-                || !vm.get_volume_handle(&vol_id).is_some_and(|live| Arc::ptr_eq(&live, &current))
+                || !state.volume_catalog.latest().and_then(|c| c.get_volume_handle(&vol_id))
+                    .is_some_and(|live| Arc::ptr_eq(&live, &current))
             {
                 return ApiError::conflict(format!("volume {} changed seal during digest", vol_id.0));
             }
-            let seal = vm.seal_digest(&vol_id).map(|s| s.json());
+            let seal = state.volume_catalog.latest().and_then(|c| c.seal_digest(&vol_id)).map(|s| s.json());
             Json(serde_json::json!({ "id": vol_id.0, "name": name, "sha256": sha, "size_bytes": bytes, "cached": false, "seal": seal }))
                 .into_response()
         }
@@ -3370,8 +3374,7 @@ pub(crate) async fn volume_source(
 ) -> Result<crate::volume::source::VolumeSource, Response> {
     use crate::volume::source::{SourceError, VolumeSource};
     let id = volume_key(state, key).await?;
-    let vm = state.volume_manager.lock().await;
-    VolumeSource::open(&vm, id, byte_len, what).await.map_err(|e| match e {
+    VolumeSource::open_unlocked(&state.volume_manager, id, byte_len, what).await.map_err(|e| match e {
         SourceError::NotFound(m) => ApiError::not_found(m),
         SourceError::Conflict(m) => ApiError::conflict(m),
         SourceError::Invalid(m) => ApiError::bad_request(m),

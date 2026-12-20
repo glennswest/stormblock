@@ -19,7 +19,7 @@ use crate::drive::slab::SlabId;
 use crate::raid::RaidArrayId;
 use std::sync::Arc;
 
-use super::metadata::{Origin, Owner};
+use super::metadata::{GrowPolicy, Origin, Owner, Retention};
 use super::thin::ThinVolumeHandle;
 use super::{FsInfo, VolumeId};
 use crate::drive::slab_registry::SlabRegistry;
@@ -31,6 +31,9 @@ pub trait VolumeView {
     fn get_volume_handle(&self, id: &VolumeId) -> Option<Arc<ThinVolumeHandle>>;
     fn owner(&self, id: &VolumeId) -> Option<&Owner>;
     fn parent(&self, id: &VolumeId) -> Option<VolumeId>;
+    fn children(&self, id: &VolumeId) -> Vec<VolumeId>;
+    fn retention(&self, id: &VolumeId) -> Retention;
+    fn grow_policy(&self, id: &VolumeId) -> Option<GrowPolicy>;
     fn fs_info(&self, id: &VolumeId) -> Option<&FsInfo>;
     fn origin(&self, id: &VolumeId) -> Origin;
     /// A secret volume (#74).
@@ -85,6 +88,8 @@ struct Entry {
     /// must not keep every volume resident.
     handle: std::sync::Weak<ThinVolumeHandle>,
     parent: Option<VolumeId>,
+    retention: Retention,
+    grow: Option<GrowPolicy>,
     fs: Option<FsInfo>,
     owner: Option<Owner>,
     origin: Origin,
@@ -98,6 +103,7 @@ struct Entry {
 pub struct Catalog {
     generation: u64,
     entries: HashMap<VolumeId, Entry>,
+    children: HashMap<VolumeId, Vec<VolumeId>>,
     array_slabs: Vec<(RaidArrayId, SlabId)>,
     slot_size: u64,
     templates: HashSet<VolumeId>,
@@ -111,7 +117,7 @@ impl Catalog {
     }
 
     pub(super) fn of(m: &super::VolumeManager) -> Catalog {
-        let entries = m
+        let entries: HashMap<VolumeId, Entry> = m
             .volume_ids()
             .into_iter()
             .filter_map(|id| {
@@ -121,6 +127,8 @@ impl Catalog {
                     Entry {
                         handle: Arc::downgrade(&handle),
                         parent: m.parent(&id),
+                        retention: m.retention(&id),
+                        grow: m.grow_policy(&id),
                         fs: m.fs_info(&id).cloned(),
                         owner: m.owner(&id).cloned(),
                         origin: m.origin(&id),
@@ -132,9 +140,17 @@ impl Catalog {
                 ))
             })
             .collect();
+        let mut children: HashMap<VolumeId, Vec<VolumeId>> = HashMap::new();
+        for (id, parent) in &m.parents {
+            children.entry(*parent).or_default().push(*id);
+        }
+        for ids in children.values_mut() {
+            ids.sort_by_key(|id| id.0);
+        }
         Catalog {
             generation: m.generation(),
             entries,
+            children,
             templates: m.template_ids(),
             array_slabs: m.array_slab_pairs(),
             slot_size: m.slot_size(),
@@ -153,6 +169,15 @@ impl VolumeView for Catalog {
     }
     fn parent(&self, id: &VolumeId) -> Option<VolumeId> {
         self.entries.get(id).and_then(|e| e.parent)
+    }
+    fn children(&self, id: &VolumeId) -> Vec<VolumeId> {
+        self.children.get(id).cloned().unwrap_or_default()
+    }
+    fn retention(&self, id: &VolumeId) -> Retention {
+        self.entries.get(id).map(|e| e.retention).unwrap_or_default()
+    }
+    fn grow_policy(&self, id: &VolumeId) -> Option<GrowPolicy> {
+        self.entries.get(id).and_then(|e| e.grow)
     }
     fn fs_info(&self, id: &VolumeId) -> Option<&FsInfo> {
         self.entries.get(id).and_then(|e| e.fs.as_ref())
@@ -204,6 +229,15 @@ impl VolumeView for super::VolumeManager {
     }
     fn parent(&self, id: &VolumeId) -> Option<VolumeId> {
         super::VolumeManager::parent(self, id)
+    }
+    fn children(&self, id: &VolumeId) -> Vec<VolumeId> {
+        super::VolumeManager::children(self, id)
+    }
+    fn retention(&self, id: &VolumeId) -> Retention {
+        super::VolumeManager::retention(self, id)
+    }
+    fn grow_policy(&self, id: &VolumeId) -> Option<GrowPolicy> {
+        super::VolumeManager::grow_policy(self, id)
     }
     fn fs_info(&self, id: &VolumeId) -> Option<&FsInfo> {
         super::VolumeManager::fs_info(self, id)
@@ -279,6 +313,15 @@ macro_rules! view_through {
             }
             fn parent(&self, id: &VolumeId) -> Option<VolumeId> {
                 VolumeView::parent(&**self, id)
+            }
+            fn children(&self, id: &VolumeId) -> Vec<VolumeId> {
+                VolumeView::children(&**self, id)
+            }
+            fn retention(&self, id: &VolumeId) -> Retention {
+                VolumeView::retention(&**self, id)
+            }
+            fn grow_policy(&self, id: &VolumeId) -> Option<GrowPolicy> {
+                VolumeView::grow_policy(&**self, id)
             }
             fn fs_info(&self, id: &VolumeId) -> Option<&FsInfo> {
                 VolumeView::fs_info(&**self, id)

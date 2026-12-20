@@ -944,8 +944,8 @@ beacon stay where they were: [docs/storage-network.md](docs/storage-network.md).
   extent map. **Lock order (#571):** the `/v1` state and the ublk
   exports are taken before the volume manager, never under it; a task that
   does otherwise is said (`lock: the volume manager is held by … across taking
-  the ublk exports`), and the Kubernetes-shaped projections hold the manager
-  only to copy what they need. Every lock hold or wait over 1 s is logged when it
+  the ublk exports`), and the Kubernetes-shaped volume projections read the
+  published catalog. Every lock hold or wait over 1 s is logged when it
   ends, with its holder (`lock: the volume manager was held 3.2s by …`,
   WARN over 10 s). Without the node token (#283) requests are named by
   route family (`/api/v1/volumes/…`), never an id, a name or a tag.

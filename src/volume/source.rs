@@ -82,6 +82,32 @@ impl VolumeSource {
         byte_len: Option<u64>,
         what: &str,
     ) -> Result<VolumeSource, SourceError> {
+        let (handle, len, epoch, holds, what) = Self::prepare(vm, id, byte_len, what)?;
+        Self::finish(id, handle, len, epoch, holds, what).await
+    }
+
+    /// Take the hold while briefly owning the shared manager, then read the
+    /// handle's name outside it. A slow handle must not stall other API calls.
+    pub async fn open_unlocked(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+        id: VolumeId,
+        byte_len: Option<u64>,
+        what: &str,
+    ) -> Result<VolumeSource, SourceError> {
+        let prepared = {
+            let manager = vm.lock().await;
+            Self::prepare(&manager, id, byte_len, what)?
+        };
+        let (handle, len, epoch, holds, what) = prepared;
+        Self::finish(id, handle, len, epoch, holds, what).await
+    }
+
+    fn prepare(
+        vm: &VolumeManager,
+        id: VolumeId,
+        byte_len: Option<u64>,
+        what: &str,
+    ) -> Result<(Arc<ThinVolumeHandle>, u64, u64, ServeHolds, String), SourceError> {
         let handle = vm
             .get_volume_handle(&id)
             .ok_or_else(|| SourceError::NotFound(format!("volume {} not found", id.0)))?;
@@ -104,10 +130,21 @@ impl VolumeSource {
             }
         };
         let epoch = handle.seal_epoch();
-        let name = handle.name().await;
         let holds = vm.holds();
         let what = what.to_string();
         holds.hold(id.0, what.clone());
+        Ok((handle, len, epoch, holds, what))
+    }
+
+    async fn finish(
+        id: VolumeId,
+        handle: Arc<ThinVolumeHandle>,
+        len: u64,
+        epoch: u64,
+        holds: ServeHolds,
+        what: String,
+    ) -> Result<VolumeSource, SourceError> {
+        let name = handle.name().await;
         let held = Held { id, name, handle, len, epoch, holds, what };
         // Sealed when the hold was taken: an unseal between the check above
         // and the hold would otherwise go unseen until the first read.

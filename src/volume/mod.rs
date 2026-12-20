@@ -4151,27 +4151,7 @@ impl VolumeManager {
             // with no map read.
             let reg = self.registry.read().await;
             let st = self.v2.lock().unwrap_or_else(|e| e.into_inner());
-            for slab_id in &self.metadata_slabs {
-                let sink = persist_v2::Sink::Slab(*slab_id);
-                let (needed, capacity) = match st.usage(sink) {
-                    Some(u) => (u.pages_used * metav2::PAGE, u.pages_total * metav2::PAGE),
-                    None if st.is_stale(slab_id) => {
-                        // Full, and no longer written (#583).
-                        let c = reg.get(slab_id).map(|s| s.metadata_capacity()).unwrap_or(0);
-                        (c, c)
-                    }
-                    None => (0, reg.get(slab_id).map(|s| s.metadata_capacity()).unwrap_or(0)),
-                };
-                out.push(MetadataPressure {
-                    slab_id: slab_id.0.to_string(),
-                    volumes: st.held_count(sink),
-                    needed_bytes: needed,
-                    capacity_bytes: capacity,
-                    fits: capacity > 0 && needed * 10 <= capacity * 9,
-                    stale: st.is_stale(slab_id),
-                });
-            }
-            return out;
+            return Self::metadata_pressure_v2(&self.metadata_slabs, &reg, &st);
         }
         if let Err(e) = gem::ensure_all_resident(&self.gem).await {
             tracing::error!("metadata pressure: loading extent maps: {e}");
@@ -4209,6 +4189,53 @@ impl VolumeManager {
             });
         }
         out
+    }
+
+    /// The normal format-v2 health scan holds no volume-manager mutex. The
+    /// legacy format-v1 fallback still needs its encoded per-slab record.
+    pub async fn metadata_pressure_unlocked(
+        vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
+    ) -> (Option<String>, Vec<MetadataPressure>) {
+        let (fault, slabs, registry, v2) = {
+            let m = vm.lock().await;
+            (m.durability_fault(), m.metadata_slabs.clone(), m.registry.clone(), m.v2.clone())
+        };
+        let reg = registry.read().await;
+        let v1 = slabs.iter().any(|id| reg.get(id)
+            .is_none_or(|s| s.format_version() != crate::drive::slab::SLAB_VERSION_2));
+        if v1 {
+            drop(reg);
+            let m = vm.lock().await;
+            return (m.durability_fault(), m.metadata_pressure().await);
+        }
+        let st = v2.lock().unwrap_or_else(|e| e.into_inner());
+        (fault, Self::metadata_pressure_v2(&slabs, &reg, &st))
+    }
+
+    fn metadata_pressure_v2(
+        slabs: &[SlabId],
+        reg: &crate::drive::slab_registry::SlabRegistry,
+        st: &persist_v2::V2State,
+    ) -> Vec<MetadataPressure> {
+        slabs.iter().map(|slab_id| {
+            let sink = persist_v2::Sink::Slab(*slab_id);
+            let (needed, capacity) = match st.usage(sink) {
+                Some(u) => (u.pages_used * metav2::PAGE, u.pages_total * metav2::PAGE),
+                None if st.is_stale(slab_id) => {
+                    let c = reg.get(slab_id).map(|s| s.metadata_capacity()).unwrap_or(0);
+                    (c, c)
+                }
+                None => (0, reg.get(slab_id).map(|s| s.metadata_capacity()).unwrap_or(0)),
+            };
+            MetadataPressure {
+                slab_id: slab_id.0.to_string(),
+                volumes: st.held_count(sink),
+                needed_bytes: needed,
+                capacity_bytes: capacity,
+                fits: capacity > 0 && needed * 10 <= capacity * 9,
+                stale: st.is_stale(slab_id),
+            }
+        }).collect()
     }
 
     /// Each format v2 store this manager has open (#158): a metadata slab's

@@ -127,11 +127,21 @@ async fn listings_keep_their_time_while_builds_and_creates_flush_a_slow_disk() {
             "/api/v1/volumes?placement=true".to_string(),
             format!("/api/v1/volumes/{source_id}"),
             "/api/v1/namespaces".to_string(),
+            "/apis/storage.storm.io/v1/volumes".to_string(),
+            format!("/apis/storage.storm.io/v1/volumes/{source_id}"),
         ] {
             let r = tokio::time::timeout(Duration::from_millis(200), c.get(format!("{base}{path}")).send())
                 .await.unwrap_or_else(|_| panic!("{path} waited for {held}"))
                 .unwrap();
             assert_eq!(r.status(), 200, "{path} while holding {held}");
+            if path.starts_with("/apis/storage.storm.io/v1/volumes") {
+                let body: serde_json::Value = r.json().await.unwrap();
+                if path.ends_with(&source_id) {
+                    assert_eq!(body["metadata"]["name"], source_id);
+                } else {
+                    assert!(body["items"].as_array().is_some_and(|items| !items.is_empty()));
+                }
+            }
         }
         drop(manager_lock);
         drop(map_lock);

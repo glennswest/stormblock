@@ -678,10 +678,7 @@ pub(crate) fn refresh_durability_report(state: &Arc<AppState>) {
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let report = {
-            let mgr = state.volume_manager.lock().await;
-            (mgr.durability_fault(), mgr.metadata_pressure().await)
-        };
+        let report = crate::volume::VolumeManager::metadata_pressure_unlocked(&state.volume_manager).await;
         *state.durability_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
         *state.durability_refreshed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         state.durability_refreshing.store(false, Ordering::Release);

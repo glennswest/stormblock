@@ -2,6 +2,13 @@
 
 ## #793 field acceptance — 2026-12-20
 
+- This source audit also found Kubernetes volume GETs taking the manager for
+  full inventory projections, sealed-source setup awaiting a name under the
+  manager, and background format-v2 durability scans holding it. These now
+  use the published catalog or detach work from the manager. The lock-held
+  regression covers the Kubernetes list and detail API. Legacy format-v1
+  durability scans and detached persist record construction still hold the
+  manager while reading large metadata; they require a separate source fix.
 - The published volume read table and the source lock fixes remain on main
   through `309552fe`. Fresh-VM `sh check.sh` job `f2bd0029b6` passed release
   compilation, all-target Clippy, initramfs checks, all 1,906 Rust tests

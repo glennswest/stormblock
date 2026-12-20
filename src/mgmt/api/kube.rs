@@ -154,6 +154,8 @@ async fn api_resources() -> Json<Value> {
 /// either deadlocked with them (pvetest1: req 1 for an hour, no apiserver).
 struct VolumeSnap {
     id: VolumeId,
+    row: Value,
+    health: Value,
     handle: Arc<crate::volume::thin::ThinVolumeHandle>,
     fs: Option<Value>,
     namespace: String,
@@ -168,8 +170,10 @@ struct VolumeSnap {
     grow: Option<crate::volume::metadata::GrowPolicy>,
 }
 
-fn volume_snap(vm: &crate::volume::VolumeManager, id: VolumeId, ctx: &super::usage::Context) -> Option<VolumeSnap> {
+fn volume_snap(vm: &impl crate::volume::catalog::VolumeView, id: VolumeId, row: Value, health: Value, ctx: &super::usage::Context) -> Option<VolumeSnap> {
     Some(VolumeSnap {
+        row,
+        health,
         owner: vm.owner(&id).cloned(),
         grow: vm.grow_policy(&id),
         usage: ctx.usage(vm, &id),
@@ -193,16 +197,17 @@ async fn attach_view(state: &AppState) -> AttachView {
     AttachView { local_node: state.v1.lock().await.local_node.clone() }
 }
 
-/// Snapshots of every volume (or the ones asked for), the manager held only
-/// to take them.
+/// Snapshots of every volume (or the ones asked for) from the last published
+/// catalog. A large Kubernetes list never queues behind a manager writer.
 async fn volume_snaps(state: &AppState, only: Option<VolumeId>, ctx: &super::usage::Context) -> Vec<VolumeSnap> {
-    let vm = state.volume_manager.lock().await;
-    let mut ids = match only {
-        Some(id) => vec![id],
-        None => vm.volume_ids(),
-    };
-    ids.sort_by_key(|i| i.0);
-    ids.into_iter().filter_map(|id| volume_snap(&vm, id, ctx)).collect()
+    let Some(vm) = state.volume_catalog.latest() else { return Vec::new() };
+    let Some(table) = super::volumes::current_read_table(state).await else { return Vec::new() };
+    table.rows.iter().filter_map(|row| {
+        let id = VolumeId(row["id"].as_str()?.parse().ok()?);
+        if only.is_some_and(|wanted| wanted != id) { return None }
+        let health = table.health.get(&id.0.to_string())?.clone();
+        volume_snap(vm.as_ref(), id, row.clone(), health, ctx)
+    }).collect()
 }
 
 /// An attachment as the object carries it (#649): camelCase, what the REST
@@ -237,10 +242,10 @@ fn label_value(s: &str) -> String {
     v.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string()
 }
 
-async fn volume_object(s: &VolumeSnap, view: &AttachView) -> Value {
+fn volume_object(s: &VolumeSnap, view: &AttachView) -> Value {
     let (id, handle) = (s.id, &s.handle);
-    let name = handle.name().await;
-    let health = handle.health().await;
+    let name = s.row["name"].as_str().unwrap_or_default().to_string();
+    let health = &s.health;
     let key = id.0.to_string();
     // Every way the volume is served now (#658): the engine's ublk devices
     // (an adopted boot device and a `/v1` attach's too), mounted where, in
@@ -307,17 +312,17 @@ async fn volume_object(s: &VolumeSnap, view: &AttachView) -> Value {
             "grow": s.grow.map(|g| json!({ "max": g.max, "step": g.step })),
         }),
         json!({
-            "health": health.state.to_string(),
+            "health": health["state"],
             "writable": handle.writable(),
-            "legsExpected": health.legs_expected,
-            "legsMissing": health.legs_missing,
-            "unreadable": health.unreadable,
-            "failedSlabs": health.failed_slabs.iter().map(|s| s.0.to_string()).collect::<Vec<_>>(),
-            "allocatedBytes": handle.allocated().await,
+            "legsExpected": health["legs_expected"],
+            "legsMissing": health["legs_missing"],
+            "unreadable": health["unreadable"],
+            "failedSlabs": health["failed_slabs"],
+            "allocatedBytes": s.row["allocated_bytes"],
             // What the volume is now (#655): `spec.sizeBytes` is what was
             // asked; this follows the resize.
             "capacityBytes": handle.capacity_bytes(),
-            "physicalBytes": handle.physical().await,
+            "physicalBytes": s.row["physical_bytes"],
             "parent": s.parent.map(|p| p.0.to_string()),
             "children": s.children.iter().map(|c| c.0.to_string()).collect::<Vec<_>>(),
             "attach": attach,
@@ -334,7 +339,7 @@ async fn volume_object(s: &VolumeSnap, view: &AttachView) -> Value {
     )
 }
 
-/// The Volume objects, the manager held only for their snapshots (#571).
+/// The Volume objects, read from published catalog metadata (#793).
 pub(crate) async fn volume_objects(state: &AppState, only: Option<VolumeId>) -> Vec<Value> {
     // What serves each volume, gathered before the manager is taken (#571).
     let ctx = super::usage::Context::gather(state).await;
@@ -342,7 +347,7 @@ pub(crate) async fn volume_objects(state: &AppState, only: Option<VolumeId>) -> 
     let view = attach_view(state).await;
     let mut out = Vec::with_capacity(snaps.len());
     for s in &snaps {
-        let mut v = volume_object(s, &view).await;
+        let mut v = volume_object(s, &view);
         // Its filesystem's fill and conditions, its grows (#690).
         crate::mgmt::fill::annotate(state, s.id, &mut v);
         out.push(v);
@@ -363,8 +368,25 @@ async fn resolve_volume(state: &AppState, key: &str) -> Option<VolumeId> {
     super::synonyms::volume_for(state, key).await
 }
 
+/// A GET resolves names in the published table, without entering the manager.
+async fn resolve_volume_read(state: &AppState, key: &str) -> Option<VolumeId> {
+    if let Ok(id) = key.parse::<uuid::Uuid>() {
+        let id = VolumeId(id);
+        return state.volume_presence.contains(&id).then_some(id);
+    }
+    if let Some(table) = state.volume_read_table.latest() {
+        if let Some(id) = table.rows.iter()
+            .find(|row| row["name"].as_str() == Some(key))
+            .and_then(|row| row["id"].as_str())
+            .and_then(|id| id.parse().ok()) {
+            return Some(VolumeId(id));
+        }
+    }
+    super::synonyms::volume_for(state, key).await
+}
+
 async fn get_volume(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
-    let Some(id) = resolve_volume(&state, &name).await else {
+    let Some(id) = resolve_volume_read(&state, &name).await else {
         return status_error(StatusCode::NOT_FOUND, "NotFound", format!("volumes \"{name}\" not found"));
     };
     match volume_objects(&state, Some(id)).await.pop() {
