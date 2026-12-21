@@ -4,6 +4,9 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-21
+- **test:** #858/#862 passed fresh-VM `sc-build 67b4dc5985` at `3c0a449d`: release compile, all-target Clippy, initramfs checks, 1,910 Rust tests and available runtime tests. The first runtime run saw one transient `/serve/v1` 503; the same-commit rerun passed. Image stage `801d800dc96e` and short node run `b68467dd98` are queued.
+
 ### 2026-12-20
 - **chore:** #862/#863 make the default sc-build entry point run StormBlock's complete `check.sh` gate, including the release build and full tests, instead of the repository-wide default rustfmt check that fails on unrelated formatting drift.
 - **fix:** #862 rejects thin-volume reads, writes, zero writes and discards beyond advertised capacity, including overflowed ranges and direct in-place I/O, before they allocate or release extents. The final partial block remains usable; #858 composition can no longer inherit an out-of-span source map from an oversized write. The compose and metadata-growth fixtures now declare the capacities their workloads write.
