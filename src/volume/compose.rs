@@ -51,6 +51,45 @@ impl Component {
     }
 }
 
+/// Check a shared member without reading its data. The source is sealed, so
+/// identical physical legs at identical virtual extents carry identical
+/// bytes, including holes and parity. Ref counts can differ after sharing.
+pub(crate) fn verify_shared_map(
+    gem: &GlobalExtentMap,
+    dest_id: VolumeId,
+    component: &Component,
+    slot_size: u64,
+) -> Result<(), VolumeError> {
+    let bad = || VolumeError::InvalidSize(format!(
+        "shared member {} at {} has a different extent map", component.source, component.at
+    ));
+    let source = gem.get_volume_map(&component.source);
+    let dest = gem.get_volume_map(&dest_id);
+    let base = component.at / slot_size;
+    let slots = component.span / slot_size;
+    let source_count = source.map_or(0, |m| m.extents.len());
+    let dest_count = dest.map_or(0, |m| m.extents.iter()
+        .filter(|(v, _)| *v >= base && *v < base + slots).count());
+    if source_count != dest_count { return Err(bad()); }
+    if let Some(source) = source {
+        for (v, loc) in source.extents.iter() {
+            if v >= slots || !dest.and_then(|m| m.extents.get(&(base + v)))
+                .is_some_and(|landed| loc.same_slots(&landed)) {
+                return Err(bad());
+            }
+        }
+        let parity_count = dest.map_or(0, |m| m.parity.range(base..base + slots).count());
+        if source.parity.len() != parity_count { return Err(bad()); }
+        for (&v, group) in &source.parity {
+            if v >= slots || !dest.and_then(|m| m.parity.get(&(base + v)))
+                .is_some_and(|landed| landed.legs == group.legs && landed.data_width == group.data_width) {
+                return Err(bad());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Share from a complete slot-table snapshot. A changed table epoch or new
 /// source leg requests another preread before either map is mutated.
 pub(crate) fn share_into_prepared(

@@ -43,7 +43,9 @@
 //! read and the node cannot boot (docs/pallets.md §2.4). A disk meant to be
 //! copied onto a 512-byte drive says so.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -119,6 +121,9 @@ pub struct PalletVolumeSpec {
     /// Virtual size. `None` fits the content, rounded up to a slot.
     pub size: Option<u64>,
     pub members: Vec<PalletMember>,
+    /// SHA-256 values of exact member byte ranges recorded by the golden
+    /// publisher. A value is used only for a still-sealed source of that size.
+    pub recorded_digests: HashMap<VolumeId, (u64, [u8; 32])>,
     /// Which half of the node to place in. `None` follows the first shared
     /// golden, else the node's default.
     pub role: Option<SlabRole>,
@@ -137,6 +142,7 @@ impl PalletVolumeSpec {
             read_only: true,
             size: None,
             members: Vec::new(),
+            recorded_digests: HashMap::new(),
             role: None,
         }
     }
@@ -174,6 +180,8 @@ pub struct PalletVolumeReport {
     pub shared_bytes: u64,
     /// Bytes this pallet had to write: the header, and any inline member.
     pub written_bytes: u64,
+    /// Wall time from planning through the durable seal.
+    pub elapsed_ms: u64,
 }
 
 // ------------------------------------------------------------------- disk
@@ -314,31 +322,31 @@ impl VolumeManager {
     ///
     /// The header is written into the first slot; each member is placed on a
     /// slot boundary, and a member that is a volume is shared in by its map
-    /// rather than copied. The result is read back and verified through the
-    /// ordinary pallet reader before it is sealed — a pallet that does not
-    /// verify is deleted and the error returned.
+    /// rather than copied. Its header and inline bytes are read back; each
+    /// shared member is checked against the source extent map before sealing.
     pub async fn compose_pallet(
         &mut self,
         spec: PalletVolumeSpec,
     ) -> Result<PalletVolumeReport, VolumeError> {
+        let started = Instant::now();
         let plan = self.plan_pallet(spec).await?;
         let built = plan.build().await?;
         let id = self.create_pallet_volume(&plan, &built).await?;
         let handle = self.get_volume_handle(&id).ok_or(VolumeError::VolumeNotFound(id))?;
         let result = plan.fill(&built, id, handle, &self.gem, &self.registry).await;
-        self.finish_pallet(&plan, id, result).await
+        let mut report = self.finish_pallet(&plan, id, result).await?;
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
     }
 
     /// [`compose_pallet`](Self::compose_pallet) holding the manager only for
-    /// its bookkeeping (#418): every member is read twice (the digest, then
-    /// the check where it landed), a golden of gigabytes each, and with the
-    /// manager held through that forge stopped answering for a minute under
-    /// a release's compose. Planned under the lock, digested with none,
-    /// created under it, then written, checked and sealed with none.
+    /// its bookkeeping (#418). A source without a recorded raw digest may
+    /// still need one off-lock read; the API runs that case as a polled job.
     pub async fn compose_pallet_unlocked(
         vm: &crate::lockwatch::TrackedMutex<VolumeManager>,
         spec: PalletVolumeSpec,
     ) -> Result<PalletVolumeReport, VolumeError> {
+        let started = Instant::now();
         let (plan, gem, registry) = {
             let m = vm.lock().await;
             (m.plan_pallet(spec).await?, m.gem.clone(), m.registry.clone())
@@ -359,7 +367,7 @@ impl VolumeManager {
                     label: plan.pallet_name.clone(), uuid: None,
                 };
                 Self::seal_volume_detached(vm, id, Some(fs)).await?;
-                Ok(report)
+                Ok(PalletVolumeReport { elapsed_ms: started.elapsed().as_millis() as u64, ..report })
             }
             Err(e) => vm.lock().await.finish_pallet(&plan, id, Err(e)).await,
         }
@@ -383,6 +391,7 @@ impl VolumeManager {
         };
         let mut role = spec.role;
         let mut specs: Vec<(MemberSpec, bool, u64)> = Vec::with_capacity(spec.members.len());
+        let mut digest_sources = HashMap::new();
         for m in &spec.members {
             match &m.source {
                 MemberSource::Volume { id, len } => {
@@ -402,8 +411,18 @@ impl VolumeManager {
                     }
                     let span = align_up(cap, slot);
                     let content = Arc::new(DeviceContent::new(dev, len));
+                    let mut member = MemberSpec::new(&m.name, &m.role, m.kind, content).with_reserve(cap);
+                    if self.is_sealed(id) {
+                        if let Some((bytes, digest)) = spec.recorded_digests.get(id) {
+                            if *bytes == len {
+                                member = member.with_recorded_digest(*digest);
+                                let handle = self.get_volume_handle(id).ok_or(VolumeError::VolumeNotFound(*id))?;
+                                digest_sources.insert(*id, (handle.clone(), handle.seal_epoch()));
+                            }
+                        }
+                    }
                     specs.push((
-                        MemberSpec::new(&m.name, &m.role, m.kind, content).with_reserve(cap),
+                        member,
                         true,
                         span,
                     ));
@@ -415,7 +434,7 @@ impl VolumeManager {
                 }
             }
         }
-        Ok(PalletPlan { spec, slot, lba, pallet_name, version, role, specs })
+        Ok(PalletPlan { spec, slot, lba, pallet_name, version, role, specs, digest_sources })
     }
 
     async fn create_pallet_volume(&mut self, plan: &PalletPlan, built: &crate::pallet::format::BuiltPallet) -> Result<VolumeId, VolumeError> {
@@ -1196,6 +1215,7 @@ pub struct PalletPlan {
     version: u64,
     role: Option<SlabRole>,
     specs: Vec<(MemberSpec, bool, u64)>,
+    digest_sources: HashMap<VolumeId, (Arc<crate::volume::thin::ThinVolumeHandle>, u64)>,
 }
 
 impl PalletPlan {
@@ -1222,6 +1242,7 @@ impl PalletPlan {
                 kind: m.kind,
                 flags: m.flags,
                 content: m.content.clone(),
+                recorded_digest: m.recorded_digest,
                 reserve: m.reserve,
             });
         }
@@ -1229,8 +1250,7 @@ impl PalletPlan {
     }
 
     /// The header written, each golden's slots shared in, inline members
-    /// written, and the whole read back through the reader every consumer
-    /// uses.
+    /// written, with shared maps and inline bytes checked before sealing.
     async fn fill(
         &self,
         built: &crate::pallet::format::BuiltPallet,
@@ -1287,15 +1307,41 @@ impl PalletPlan {
                 digest: hex::encode(p.digest),
             });
         }
+        for (source, (handle, epoch)) in &self.digest_sources {
+            if !handle.is_sealed() || handle.seal_epoch() != *epoch {
+                return Err(invalid(format!("pallet source {source} changed after its recorded digest was selected")));
+            }
+        }
 
-        // Check it where it landed, through the reader every consumer
-        // uses. A map that put a member one slot off would digest wrong
-        // here and nowhere sooner.
+        // The ordinary reader checks the actual header CRCs and manifest.
+        // A shared member's source map proves the landed bytes without I/O;
+        // only inline bytes need a read-back digest.
         let view = PartitionView::whole(dev.clone());
         let pallet = Pallet::read(&view).await.map_err(pallet_err)?;
-        pallet.verify_all(&view).await.map_err(|e| {
-            VolumeError::AllocatorError(format!("composed pallet did not verify: {e}"))
-        })?;
+        pallet.verify_manifest().map_err(pallet_err)?;
+        if pallet.manifest_digest() != built.manifest_digest {
+            return Err(invalid("composed pallet manifest differs from the built header"));
+        }
+        for p in &built.placements {
+            let (_, is_volume, span) = &self.specs[p.member];
+            if *is_volume {
+                let source = match &spec.members[p.member].source {
+                    MemberSource::Volume { id, .. } => *id,
+                    MemberSource::Bytes(_) => unreachable!(),
+                };
+                let map = gem.read().await;
+                compose::verify_shared_map(&map, id, &Component { source, at: p.offset, span: *span }, slot)?;
+            } else {
+                let member = pallet.members().nth(p.member)
+                    .ok_or_else(|| invalid("composed pallet lost an inline member"))?;
+                pallet.verify_member(&member, &view).await.map_err(pallet_err)?;
+            }
+        }
+        for (source, (handle, epoch)) in &self.digest_sources {
+            if !handle.is_sealed() || handle.seal_epoch() != *epoch {
+                return Err(invalid(format!("pallet source {source} changed during compose")));
+            }
+        }
 
         Ok(PalletVolumeReport {
             id: id.0,
@@ -1309,6 +1355,7 @@ impl PalletPlan {
             members,
             shared_bytes,
             written_bytes: written,
+            elapsed_ms: 0,
         })
     }
 }
@@ -1605,6 +1652,9 @@ impl SlabPlan {
 mod tests {
     use super::*;
 
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::pallet::{MemberContent, PalletError};
+
     use crate::drive::filedev::FileDevice;
     use crate::drive::slab::Slab;
     use crate::pallet::store::PalletStore;
@@ -1632,6 +1682,53 @@ mod tests {
         h.write(0, &vec![fill; size as usize]).await.unwrap();
         vm.seal_volume(id, None).await.unwrap();
         id
+    }
+
+    struct CountedContent {
+        len: u64,
+        reads: Arc<AtomicU64>,
+    }
+
+    #[async_trait::async_trait]
+    impl MemberContent for CountedContent {
+        fn byte_len(&self) -> u64 { self.len }
+        async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), PalletError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Err(PalletError::OutOfRange { offset, len: buf.len() as u64 })
+        }
+    }
+
+    #[tokio::test]
+    async fn sealed_mapped_members_need_zero_content_reads() {
+        let (mut vm, path) = manager().await;
+        let source = golden(&mut vm, "shared.golden", 2 * SLOT, 0x59).await;
+        let mut spec = PalletVolumeSpec::new("counted", PalletKind::Boot);
+        let digest: [u8; 32] = Sha256::digest(vec![0x59; (2 * SLOT) as usize]).into();
+        spec.recorded_digests.insert(source, (2 * SLOT, digest));
+        spec.members.push(PalletMember {
+            name: "shared".into(), role: "kernel".into(), kind: MemberKind::Kernel,
+            source: MemberSource::Volume { id: source, len: None },
+        });
+        spec.members.push(PalletMember {
+            name: "inline".into(), role: "cmdline".into(), kind: MemberKind::BootConfig,
+            source: MemberSource::Bytes(b"root=shared".to_vec()),
+        });
+        let mut plan = vm.plan_pallet(spec).await.unwrap();
+        let reads = Arc::new(AtomicU64::new(0));
+        plan.specs[0].0.content = Arc::new(CountedContent { len: 2 * SLOT, reads: reads.clone() });
+        let built = plan.build().await.unwrap();
+        let id = vm.create_pallet_volume(&plan, &built).await.unwrap();
+        let handle = vm.get_volume_handle(&id).unwrap();
+        let report = plan.fill(&built, id, handle, &vm.gem, &vm.registry).await.unwrap();
+        vm.finish_pallet(&plan, id, Ok(report)).await.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "sealed shared member was read");
+        assert!(compose::verify_shared_map(
+            &vm.gem.read().await, id,
+            &Component { source, at: 2 * SLOT, span: 2 * SLOT }, SLOT,
+        ).is_err(), "a misplaced extent must be refused");
+        let view = PartitionView::whole(vm.get_volume(&id).unwrap());
+        Pallet::read(&view).await.unwrap().verify_all(&view).await.unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     async fn free_slots(vm: &VolumeManager) -> u64 {

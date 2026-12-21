@@ -67,6 +67,9 @@ pub struct MemberSpec {
     pub kind: MemberKind,
     pub flags: u32,
     pub content: Arc<dyn MemberContent>,
+    /// Exact SHA-256 of `content.byte_len()` bytes, recorded before this
+    /// build. A shared sealed volume can supply this without reading it.
+    pub recorded_digest: Option<[u8; 32]>,
     /// Bytes the member's span must cover, when that is more than its
     /// content. A golden shared into a pallet by its extent map brings its
     /// *whole* virtual size along — every slot it owns — and the next member
@@ -90,6 +93,7 @@ impl MemberSpec {
             kind,
             flags: FLAG_SEALED | FLAG_READ_ONLY | FLAG_DIGEST,
             content,
+            recorded_digest: None,
             reserve: 0,
         }
     }
@@ -102,6 +106,11 @@ impl MemberSpec {
     /// Span this member must occupy on disk, if more than its content.
     pub fn with_reserve(mut self, reserve: u64) -> Self {
         self.reserve = reserve;
+        self
+    }
+
+    pub fn with_recorded_digest(mut self, digest: [u8; 32]) -> Self {
+        self.recorded_digest = Some(digest);
         self
     }
 }
@@ -323,7 +332,10 @@ impl PalletBuilder {
         let mut extent_idx = 0usize;
         for (i, m) in self.members.iter().enumerate() {
             let len = m.content.byte_len();
-            let digest = digest_content(m.content.as_ref()).await?;
+            let digest = match m.recorded_digest {
+                Some(digest) => digest,
+                None => digest_content(m.content.as_ref()).await?,
+            };
 
             let (first, count) = if len > 0 {
                 cursor = align_up(cursor, content_align);

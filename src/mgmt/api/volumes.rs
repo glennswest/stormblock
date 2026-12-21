@@ -4152,7 +4152,7 @@ async fn read_volume_file(
 
 // ------------------------------------------------- composed pallets and disks
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ComposePalletMemberRequest {
     pub name: String,
     pub role: String,
@@ -4170,7 +4170,7 @@ pub struct ComposePalletMemberRequest {
     pub len: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ComposePalletRequest {
     /// The volume's name.
     pub name: String,
@@ -4204,6 +4204,43 @@ pub struct ComposePalletResponse {
     #[serde(flatten)]
     pub volume: VolumeResponse,
     pub pallet: crate::volume::disk::PalletVolumeReport,
+}
+
+#[derive(Clone, Serialize)]
+struct ComposePalletJob {
+    id: Uuid,
+    name: String,
+    #[serde(skip)]
+    request: [u8; 32],
+    state: &'static str,
+    status_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn pallet_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<Uuid, ComposePalletJob>> {
+    static JOBS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Uuid, ComposePalletJob>>> = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn get_compose_pallet_job(Path(id): Path<Uuid>) -> Response {
+    match pallet_jobs().lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        Some(job) => Json(job.clone()).into_response(),
+        None => ApiError::not_found(format!("no pallet compose job {id}")),
+    }
+}
+
+async fn run_compose_pallet(
+    state: &AppState,
+    spec: crate::volume::disk::PalletVolumeSpec,
+) -> Result<ComposePalletResponse, String> {
+    let report = crate::volume::VolumeManager::compose_pallet_unlocked(&state.volume_manager, spec)
+        .await.map_err(|e| format!("failed to compose pallet: {e}"))?;
+    let volume = volume_response(&state.volume_manager, VolumeId(report.id)).await
+        .ok_or_else(|| "composed pallet vanished".to_string())?;
+    Ok(ComposePalletResponse { volume, pallet: report })
 }
 
 #[derive(Debug, Deserialize)]
@@ -4398,6 +4435,7 @@ async fn compose_pallet(
     Json(req): Json<ComposePalletRequest>,
 ) -> Response {
     use crate::volume::disk::{MemberSource, PalletMember, PalletVolumeSpec};
+    use sha2::Digest as _;
     metrics::counter!("stormblock_api_requests_total", "endpoint" => "volumes", "method" => "compose_pallet").increment(1);
 
     if req.members.is_empty() {
@@ -4460,18 +4498,81 @@ async fn compose_pallet(
     spec.read_only = req.read_only.unwrap_or(true);
     spec.members = members;
 
-    // Every member is read twice (digest, check): not with the manager held,
-    // or nothing else on the node answers meanwhile (#418).
-    drop(vm);
-    let report = match crate::volume::VolumeManager::compose_pallet_unlocked(&state.volume_manager, spec).await {
-        Ok(r) => r,
-        Err(e) => return ApiError::bad_request(format!("failed to compose pallet: {e}")),
-    };
-    match volume_response(&state.volume_manager, VolumeId(report.id)).await {
-        Some(volume) => {
-            (axum::http::StatusCode::CREATED, Json(ComposePalletResponse { volume, pallet: report })).into_response()
+    // A golden record is the publisher's plain SHA-256 of every byte, unlike
+    // the sparse seal digest. Reuse it only for the exact length and a sealed
+    // source. Older/unrecorded members get one off-lock digest read.
+    let records = crate::mgmt::goldens::load(&state);
+    let mut missing_bytes = 0u64;
+    for member in &spec.members {
+        if let MemberSource::Volume { id, len } = &member.source {
+            let Some(dev) = vm.get_volume(id) else { continue };
+            let bytes = len.unwrap_or(dev.capacity_bytes());
+            let recorded = records.iter().find(|r| r.volume_id == id.0 && r.size_bytes == bytes)
+                .and_then(|r| hex::decode(&r.sha256).ok())
+                .and_then(|v| <[u8; 32]>::try_from(v).ok());
+            if vm.is_sealed(id) {
+                if let Some(digest) = recorded {
+                    spec.recorded_digests.insert(*id, (bytes, digest));
+                    continue;
+                }
+            }
+            missing_bytes = missing_bytes.saturating_add(bytes);
         }
-        None => ApiError::internal("composed pallet vanished"),
+    }
+    drop(vm);
+
+    // A missing recorded digest may mean reading gigabytes. Never keep a
+    // release orchestration HTTP request open for that read (#858).
+    if missing_bytes >= 8 * 1024 * 1024 {
+        let request: [u8; 32] = sha2::Sha256::digest(
+            serde_json::to_vec(&req).expect("compose request serializes")
+        ).into();
+        let mut jobs = pallet_jobs().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = jobs.values().find(|j| j.name == req.name && j.state != "failed") {
+            if job.request != request {
+                return ApiError::conflict(format!("pallet {} has another compose job", req.name));
+            }
+            return (axum::http::StatusCode::ACCEPTED, Json(job.clone())).into_response();
+        }
+        let id = Uuid::new_v4();
+        let job = ComposePalletJob {
+            id,
+            name: req.name.clone(),
+            request,
+            state: "running",
+            status_url: format!("/api/v1/volumes/compose/pallet/jobs/{id}"),
+            result: None,
+            error: None,
+        };
+        jobs.insert(id, job.clone());
+        drop(jobs);
+        tokio::spawn(async move {
+            let result = run_compose_pallet(&state, spec).await;
+            let mut jobs = pallet_jobs().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = jobs.get_mut(&id) {
+                match result {
+                    Ok(response) => match serde_json::to_value(response) {
+                        Ok(value) => {
+                            job.state = "complete";
+                            job.result = Some(value);
+                        }
+                        Err(e) => {
+                            job.state = "failed";
+                            job.error = Some(format!("compose response: {e}"));
+                        }
+                    },
+                    Err(error) => {
+                        job.state = "failed";
+                        job.error = Some(error);
+                    }
+                }
+            }
+        });
+        return (axum::http::StatusCode::ACCEPTED, Json(job)).into_response();
+    }
+    match run_compose_pallet(&state, spec).await {
+        Ok(response) => (axum::http::StatusCode::CREATED, Json(response)).into_response(),
+        Err(e) => ApiError::bad_request(e),
     }
 }
 
@@ -4671,6 +4772,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/snapshots", axum::routing::post(create_snapshot))
         .route("/compose", axum::routing::post(compose_volume))
         .route("/compose/pallet", axum::routing::post(compose_pallet))
+        .route("/compose/pallet/jobs/{id}", get(get_compose_pallet_job))
         .route("/compose/disk", axum::routing::post(compose_disk))
         .route("/compose/slab", axum::routing::post(compose_slab))
         .layer(axum::middleware::from_fn(namespace_scope))

@@ -8,6 +8,7 @@
 
 use crate::common;
 use std::sync::Arc;
+use sha2::{Digest, Sha256};
 
 use stormblock::drive::BlockDevice;
 use stormblock::mgmt::config::StormBlockConfig;
@@ -69,6 +70,50 @@ async fn post(client: &reqwest::Client, url: &str, body: serde_json::Value) -> (
 /// Everything below is in slots: a member's span is its golden rounded up to
 /// one, so the arithmetic only reads if the sizes are.
 const SLOT: u64 = DEFAULT_EXTENT_SIZE;
+
+#[tokio::test]
+async fn a_large_unrecorded_member_returns_a_pollable_compose_job() {
+    let dir = TempDir::new().unwrap();
+    let state = setup(&dir).await;
+    let (base, server) = start(state.clone()).await;
+    let client = reqwest::Client::new();
+    let source = golden(&state, "large-unrecorded.golden", 9 * SLOT, 0x34).await;
+    let url = format!("{base}/api/v1/volumes/compose/pallet");
+    let (status, job) = post(&client, &url, serde_json::json!({
+        "name": "large-unrecorded-pallet", "kind": "data",
+        "members": [{"name": "data", "role": "data", "volume": "large-unrecorded.golden"}]
+    })).await;
+    assert_eq!(status, 202, "{job}");
+    let poll = job["status_url"].as_str().unwrap();
+    assert!(job["id"].as_str().is_some());
+    let done = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let response: serde_json::Value = client.get(format!("{base}{poll}"))
+                .send().await.unwrap().json().await.unwrap();
+            if response["state"] != "running" { break response; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(done["state"], "complete", "{done}");
+    assert_eq!(done["result"]["pallet"]["members"][0]["shared"], true);
+    assert!(done["result"]["pallet"]["elapsed_ms"].is_number());
+
+    // The publisher's raw digest makes the same large source a fast 201.
+    let digest = hex::encode(Sha256::digest(vec![0x34; (9 * SLOT) as usize]));
+    stormblock::mgmt::goldens::record(&state, stormblock::mgmt::goldens::GoldenRecord {
+        name: "large-unrecorded.golden".into(), volume_id: source,
+        sha256: digest, size_bytes: 9 * SLOT, made_at: 0, how: "made".into(),
+        source: None, parent: None, provenance: Default::default(), made_by: None,
+        from: None, namespace: None,
+    }).await.unwrap();
+    let (status, fast) = post(&client, &url, serde_json::json!({
+        "name": "large-recorded-pallet", "kind": "data",
+        "members": [{"name": "data", "role": "data", "volume": "large-unrecorded.golden"}]
+    })).await;
+    assert_eq!(status, 201, "{fast}");
+    assert!(fast["pallet"]["elapsed_ms"].is_number());
+    server.abort();
+}
 
 #[tokio::test]
 async fn a_pallet_and_a_disk_compose_over_http_and_read_back_as_a_gpt() {
