@@ -73,7 +73,8 @@ in every checkout with `git config core.hooksPath .githooks`
 (`STORMBLOCK_ALLOW_WIP_MAIN=1` overrides). `check.sh` fails a `WIP…` head
 (`CHECK_ALLOW_WIP=1` to check a branch's anyway).
 
-**The routine check is `check.sh`** (#357): the musl release build of
+**The routine check is `check.sh`** (#357), also selected by the default
+`sc-build` through `deploy/check.sh` (#863): the musl release build of
 `stormblock` (and stormblock-test's own check with `STORMBLOCK_TEST_DIR`, #371),
 `cargo clippy --all-targets --workspace -- -D warnings` (#584),
 every initramfs test under sh and busybox sh, the whole nextest suite (every

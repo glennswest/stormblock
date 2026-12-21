@@ -7,6 +7,8 @@
   Recheck a write or discard after it waits behind a concurrent resize. Keep
   the valid bytes in an unaligned last block usable, and regress out-of-range
   I/O without new maps.
+  The default build entry point now runs the project's full `check.sh` gate
+  after the generic format check stopped on unrelated repository drift (#863).
 - #858: the pallet digest, shared-map verification, pollable long jobs, and
   zero-member-read regressions are on main through `42b08ce3`. Batch with
   #862 so an invalid oversized source mapping cannot enter composition.

@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **chore:** #862/#863 make the default sc-build entry point run StormBlock's complete `check.sh` gate, including the release build and full tests, instead of the repository-wide default rustfmt check that fails on unrelated formatting drift.
 - **fix:** #862 rejects thin-volume reads, writes, zero writes and discards beyond advertised capacity, including overflowed ranges and direct in-place I/O, before they allocate or release extents. The final partial block remains usable; #858 composition can no longer inherit an out-of-span source map from an oversized write.
 - **fix:** #858 reuses a sealed golden's exact recorded raw SHA-256 when composing a pallet, verifies map-shared members by their extent legs instead of a second data read, and reads back only inline members. The response reports elapsed milliseconds; large sources without a matching digest return a pollable compose job. Regressions count zero shared-member reads and exercise the job response.
 - **test:** #849's formerly failing flow-over power-cut regression passed in fresh-VM `sh check.sh` job `2ad7fe9f50` at `5aead7c6`; all 1,907 Rust tests and available runtime tests passed. #820's durable erase-word and slow bearer-review regressions passed in the same gate. #751 remains routed to stormupdate#91 for its handover image gate.
