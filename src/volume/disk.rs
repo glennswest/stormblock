@@ -1332,7 +1332,7 @@ impl PalletPlan {
                 let map = gem.read().await;
                 compose::verify_shared_map(&map, id, &Component { source, at: p.offset, span: *span }, slot)?;
             } else {
-                let member = pallet.members().nth(p.member)
+                let member = pallet.members().into_iter().nth(p.member)
                     .ok_or_else(|| invalid("composed pallet lost an inline member"))?;
                 pallet.verify_member(&member, &view).await.map_err(pallet_err)?;
             }
