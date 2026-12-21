@@ -114,6 +114,10 @@ async fn a_large_unrecorded_member_returns_a_pollable_compose_job() {
     assert_eq!(done["state"], "complete", "{done}");
     assert_eq!(done["result"]["pallet"]["members"][0]["shared"], true);
     assert!(done["result"]["pallet"]["elapsed_ms"].is_number());
+    let composed = done["result"]["id"].as_str().unwrap();
+    let visible = client.get(format!("{base}/api/v1/volumes/{composed}/pallet-signature"))
+        .send().await.unwrap();
+    assert_eq!(visible.status().as_u16(), 200, "completed jobs are immediately readable");
 
     // The publisher's raw digest makes the same large source a fast 201.
     let digest = hex::encode(Sha256::digest(vec![0x34; (9 * SLOT) as usize]));

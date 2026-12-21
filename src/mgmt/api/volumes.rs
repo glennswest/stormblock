@@ -4548,6 +4548,11 @@ async fn compose_pallet(
         drop(jobs);
         tokio::spawn(async move {
             let result = run_compose_pallet(&state, spec).await;
+            // A completed job promises its volume is visible to the next
+            // API GET, including pallet-signature and release composition.
+            if result.is_ok() {
+                request_read_table_publish(state.clone()).await;
+            }
             let mut jobs = pallet_jobs().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = jobs.get_mut(&id) {
                 match result {
