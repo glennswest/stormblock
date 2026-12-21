@@ -1,5 +1,21 @@
 # stormblock — work plan
 
+## #858 P0 pallet compose timeout — 2026-12-20
+
+- Use the golden publisher's recorded plain SHA-256 only for a sealed source
+  and its exact byte length. The seal digest uses a different sparse scheme
+  and cannot serve as a pallet digest. Fall back to one off-lock read when
+  the raw digest is missing or the member names a shorter range.
+- Verify shared physical extent legs, holes and parity rather than rereading
+  member data; read back the pallet header and inline members before seal.
+  Report elapsed milliseconds. When missing-digest reads total at least 8 MiB,
+  return a pollable compose job instead of holding the HTTP request.
+- Regressions count zero source-content reads for a recorded sealed shared
+  member and exercise the HTTP job and recorded-digest paths. Push the whole
+  source/doc batch, then run the lint and fresh-VM check once. Request one
+  Stormblock image after a passing check. Forge1 release compose timing and
+  stormcentral job polling remain field acceptance.
+
 ## #751, #820 and #849 batch source status — 2026-12-20
 
 - #751 is routed after stormupdate#91. Stormblock's engine is stormpump's

@@ -79,7 +79,8 @@ plus a `pallet` object saying what each member cost:
       {"name": "cmdline",   "offset": 70254592, "len": 18,       "span": 1048576,  "shared": false, "digest": "…"}
     ],
     "shared_bytes": 69206016,
-    "written_bytes": 1052672
+    "written_bytes": 1052672,
+    "elapsed_ms": 125
   }
 }
 ```
@@ -97,12 +98,22 @@ Three things worth knowing:
   version any sealed pallet volume of that *pallet name* carries — read off
   each one's superblock, so there is no bookkeeping to get wrong. Cutting
   version 2 is the same call with a different kernel.
-- **It is verified before it is sealed**, through `Pallet::read` and
-  `verify_all` over the volume — the reader every consumer uses. A map that put
-  a member one slot off would digest wrong here and nowhere sooner; a pallet
-  that does not verify is deleted and the error returned. The sealed volume's
+- **It is verified before it is sealed.** `Pallet::read` checks the header and
+  table CRCs and the manifest; every inline member is read back and digested.
+  A map-shared member is checked against its sealed source's physical extent
+  legs, including holes and parity, without reading member data. Its manifest
+  digest is the publisher's recorded plain SHA-256 of exactly `len` bytes when
+  a matching golden record exists. This differs from the sparse seal digest.
+  A missing or different-length raw digest requires one source read. A pallet
+  that fails these checks is deleted and the error returned. The sealed volume's
   `fs.kind` is `pallet`, with the pallet name as its label, which is how a disk
   can be composed out of it by name.
+- **Long digest fallback is a job.** When unrecorded source ranges total at
+  least 8 MiB, `POST /compose/pallet` returns `202` with `id`, `state` and
+  `status_url`. Poll `GET /api/v1/volumes/compose/pallet/jobs/{id}` until
+  `state` is `complete` (`result` holds the normal `201` response) or `failed`
+  (`error` explains it). A recorded source returns the normal `201` directly.
+  Successful reports include `elapsed_ms`, measured through the durable seal.
 
 ## 2. The GPT is two goldens
 
@@ -331,9 +342,9 @@ a ublk block device, and hands it to tools that are not ours:
 
 ## 6. While a compose runs, the node answers (#418)
 
-A compose reads: `compose/pallet` digests every member and then reads it all
-again through the pallet reader to check where it landed (a release's root
-image is gigabytes, twice); `compose/slab` lays a slab inside the volume
+A compose reads: `compose/pallet` reads a member only when its exact raw digest
+is not recorded, then checks shared maps rather than rereading member bytes;
+`compose/slab` lays a slab inside the volume
 (its table's first step zeroed), probes each golden, stamps every clone and
 flushes. The volume manager's lock is held only for the bookkeeping: the
 plan (members resolved, names checked), the create, and the seal (or the

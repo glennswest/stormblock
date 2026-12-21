@@ -3236,8 +3236,11 @@ reading (or last read): `what`, `running`, `started_at`, `finished_at`,
 `volumes`, `bytes`, `reading_ms`, `yielded_ms`, `mb_per_s`. Volumes sealed
 before this, and images from engines before it, have no digest: today's
 answer.
-Sealed volume sources used by image and pallet composition bypass read caches
-and reject incomplete device reads, as the digest and content paths do.
+Sealed volume sources used by image composition bypass read caches and reject
+incomplete device reads, as the digest and content paths do. Pallet composition
+uses a recorded plain SHA-256 for a matching golden byte range and verifies
+shared physical extent legs without a member-data read; an unrecorded range
+is read once. Large fallback reads run as pollable compose jobs (#858).
 
 **Mappings dropped at a restore (#476, #500).** A record that names a slab
 not attached loses that extent (it reads as zeros); the restore says so once
