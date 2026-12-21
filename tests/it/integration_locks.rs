@@ -255,8 +255,8 @@ async fn health_and_listings_answer_while_composes_exports_clones_and_seals_run(
     common::wait_for_listener(addr).await;
     let c = reqwest::Client::new();
 
-    // Two goldens with every extent written: a pallet of them digests both,
-    // then reads them again to verify, at 40 ms a read.
+    // Two goldens without recorded plain digests: their pallet composes run
+    // as jobs while health and listings continue to answer.
     let mut goldens = Vec::new();
     for g in 0..2 {
         let r = c.post(format!("{base}/api/v1/volumes")).json(&serde_json::json!({"name": format!("golden-{g}"), "size": "24M"})).send().await.unwrap();
@@ -291,7 +291,23 @@ async fn health_and_listings_answer_while_composes_exports_clones_and_seals_run(
                 .send()
                 .await
                 .unwrap();
-            (format!("compose pallet-{i}"), r.status().as_u16(), r.text().await.unwrap())
+            let status = r.status().as_u16();
+            let body = r.text().await.unwrap();
+            if status == 202 {
+                let job: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let poll = job["status_url"].as_str().unwrap();
+                loop {
+                    let r: serde_json::Value = c.get(format!("{base}{poll}"))
+                        .send().await.unwrap().json().await.unwrap();
+                    match r["state"].as_str() {
+                        Some("running") => tokio::time::sleep(Duration::from_millis(50)).await,
+                        Some("complete") => break (format!("compose pallet-{i}"), 201, r["result"].to_string()),
+                        _ => break (format!("compose pallet-{i}"), 500, r.to_string()),
+                    }
+                }
+            } else {
+                (format!("compose pallet-{i}"), status, body)
+            }
         }));
     }
     // And a release's slab, laid inside a volume, its goldens shared in.
