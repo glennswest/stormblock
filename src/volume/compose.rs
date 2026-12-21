@@ -26,10 +26,10 @@ use std::collections::HashMap;
 
 use crate::drive::slab::SlabId;
 use crate::drive::slab_registry::SlabRegistry;
+use crate::drive::DeviceId;
 use crate::volume::extent::VolumeId;
 use crate::volume::gem::GlobalExtentMap;
 use crate::volume::thin::{ThinVolume, VolumeError, VolumePurpose};
-use crate::drive::DeviceId;
 
 /// One component of a composed volume.
 #[derive(Debug, Clone)]
@@ -60,29 +60,48 @@ pub(crate) fn verify_shared_map(
     component: &Component,
     slot_size: u64,
 ) -> Result<(), VolumeError> {
-    let bad = || VolumeError::InvalidSize(format!(
-        "shared member {} at {} has a different extent map", component.source, component.at
-    ));
+    let bad = || {
+        VolumeError::InvalidSize(format!(
+            "shared member {} at {} has a different extent map",
+            component.source, component.at
+        ))
+    };
     let source = gem.get_volume_map(&component.source);
     let dest = gem.get_volume_map(&dest_id);
     let base = component.at / slot_size;
     let slots = component.span / slot_size;
     let source_count = source.map_or(0, |m| m.extents.len());
-    let dest_count = dest.map_or(0, |m| m.extents.iter()
-        .filter(|(v, _)| *v >= base && *v < base + slots).count());
-    if source_count != dest_count { return Err(bad()); }
+    let dest_count = dest.map_or(0, |m| {
+        m.extents
+            .iter()
+            .filter(|(v, _)| *v >= base && *v < base + slots)
+            .count()
+    });
+    if source_count != dest_count {
+        return Err(bad());
+    }
     if let Some(source) = source {
         for (v, loc) in source.extents.iter() {
-            if v >= slots || !dest.and_then(|m| m.extents.get(&(base + v)))
-                .is_some_and(|landed| loc.same_slots(&landed)) {
+            if v >= slots
+                || !dest
+                    .and_then(|m| m.extents.get(&(base + v)))
+                    .is_some_and(|landed| loc.same_slots(&landed))
+            {
                 return Err(bad());
             }
         }
         let parity_count = dest.map_or(0, |m| m.parity.range(base..base + slots).count());
-        if source.parity.len() != parity_count { return Err(bad()); }
+        if source.parity.len() != parity_count {
+            return Err(bad());
+        }
         for (&v, group) in &source.parity {
-            if v >= slots || !dest.and_then(|m| m.parity.get(&(base + v)))
-                .is_some_and(|landed| landed.legs == group.legs && landed.data_width == group.data_width) {
+            if v >= slots
+                || !dest
+                    .and_then(|m| m.parity.get(&(base + v)))
+                    .is_some_and(|landed| {
+                        landed.legs == group.legs && landed.data_width == group.data_width
+                    })
+            {
                 return Err(bad());
             }
         }
@@ -110,9 +129,13 @@ pub(crate) fn share_into_prepared(
     }
     let mut prepared = HashMap::new();
     for (slab_id, slots) in &shared {
-        let slab = registry.get(slab_id).ok_or_else(||
-            VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
-        let Some(entries) = slab.prepared_slots(slots, pre.get(slab_id)).map_err(VolumeError::Drive)? else {
+        let slab = registry
+            .get(slab_id)
+            .ok_or_else(|| VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
+        let Some(entries) = slab
+            .prepared_slots(slots, pre.get(slab_id))
+            .map_err(VolumeError::Drive)?
+        else {
             return Ok(None);
         };
         prepared.insert(*slab_id, entries);
@@ -123,8 +146,11 @@ pub(crate) fn share_into_prepared(
         count += gem.gather_into(component.source, dest_id, base_vext).len();
     }
     for (slab_id, slots) in shared {
-        registry.get_mut(&slab_id).expect("validated source slab")
-            .inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
+        registry
+            .get_mut(&slab_id)
+            .expect("validated source slab")
+            .inc_ref_batch_prepared(&slots, &prepared[&slab_id])
+            .map_err(VolumeError::Drive)?;
     }
     Ok(Some(count))
 }
@@ -139,12 +165,18 @@ pub(crate) fn share_remapped_prepared(
     registry: &mut SlabRegistry,
     pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
 ) -> Result<Option<usize>, VolumeError> {
-    let Some(map) = gem.get_volume_map(&source) else { return Ok(Some(0)); };
-    if !map.parity.is_empty() { return Ok(None); }
+    let Some(map) = gem.get_volume_map(&source) else {
+        return Ok(Some(0));
+    };
+    if !map.parity.is_empty() {
+        return Ok(None);
+    }
     let mut shared: HashMap<SlabId, Vec<u64>> = HashMap::new();
     for (vext, loc) in map.extents.iter() {
         if !place.contains_key(&vext) {
-            return Err(VolumeError::InvalidSize(format!("source extent {vext} has no composed placement")));
+            return Err(VolumeError::InvalidSize(format!(
+                "source extent {vext} has no composed placement"
+            )));
         }
         for leg in loc.legs() {
             shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
@@ -152,17 +184,26 @@ pub(crate) fn share_remapped_prepared(
     }
     let mut prepared = HashMap::new();
     for (slab_id, slots) in &shared {
-        let slab = registry.get(slab_id).ok_or_else(||
-            VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
-        let Some(entries) = slab.prepared_slots(slots, pre.get(slab_id)).map_err(VolumeError::Drive)? else {
+        let slab = registry
+            .get(slab_id)
+            .ok_or_else(|| VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
+        let Some(entries) = slab
+            .prepared_slots(slots, pre.get(slab_id))
+            .map_err(VolumeError::Drive)?
+        else {
             return Ok(None);
         };
         prepared.insert(*slab_id, entries);
     }
-    let Some(legs) = gem.gather_remapped(source, dest_id, place) else { return Ok(None); };
+    let Some(legs) = gem.gather_remapped(source, dest_id, place) else {
+        return Ok(None);
+    };
     for (slab_id, slots) in shared {
-        registry.get_mut(&slab_id).expect("validated source slab")
-            .inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
+        registry
+            .get_mut(&slab_id)
+            .expect("validated source slab")
+            .inc_ref_batch_prepared(&slots, &prepared[&slab_id])
+            .map_err(VolumeError::Drive)?;
     }
     Ok(Some(legs.len()))
 }
@@ -184,28 +225,43 @@ pub(crate) fn share_some_prepared(
     registry: &mut SlabRegistry,
     pre: &HashMap<SlabId, crate::drive::slottable::Preread>,
 ) -> Result<PreparedShare, VolumeError> {
-    let Some(map) = gem.get_volume_map(&source) else { return Ok(PreparedShare::Invalid); };
-    if !map.parity.is_empty() { return Ok(PreparedShare::Invalid); }
+    let Some(map) = gem.get_volume_map(&source) else {
+        return Ok(PreparedShare::Invalid);
+    };
+    if !map.parity.is_empty() {
+        return Ok(PreparedShare::Invalid);
+    }
     let mut shared: HashMap<SlabId, Vec<u64>> = HashMap::new();
     for &(at, _) in pairs {
-        let Some(loc) = map.extents.get(&at) else { return Ok(PreparedShare::Invalid); };
+        let Some(loc) = map.extents.get(&at) else {
+            return Ok(PreparedShare::Invalid);
+        };
         for leg in loc.legs() {
             shared.entry(leg.slab_id).or_default().push(leg.slot_idx);
         }
     }
     let mut prepared = HashMap::new();
     for (slab_id, slots) in &shared {
-        let slab = registry.get(slab_id).ok_or_else(||
-            VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
-        let Some(entries) = slab.prepared_slots(slots, pre.get(slab_id)).map_err(VolumeError::Drive)? else {
+        let slab = registry
+            .get(slab_id)
+            .ok_or_else(|| VolumeError::InvalidSize(format!("source slab {slab_id} is missing")))?;
+        let Some(entries) = slab
+            .prepared_slots(slots, pre.get(slab_id))
+            .map_err(VolumeError::Drive)?
+        else {
             return Ok(PreparedShare::Stale);
         };
         prepared.insert(*slab_id, entries);
     }
-    let Some(_) = gem.share_extents(source, dest_id, pairs) else { return Ok(PreparedShare::Invalid); };
+    let Some(_) = gem.share_extents(source, dest_id, pairs) else {
+        return Ok(PreparedShare::Invalid);
+    };
     for (slab_id, slots) in shared {
-        registry.get_mut(&slab_id).expect("validated source slab")
-            .inc_ref_batch_prepared(&slots, &prepared[&slab_id]).map_err(VolumeError::Drive)?;
+        registry
+            .get_mut(&slab_id)
+            .expect("validated source slab")
+            .inc_ref_batch_prepared(&slots, &prepared[&slab_id])
+            .map_err(VolumeError::Drive)?;
     }
     Ok(PreparedShare::Applied)
 }
@@ -238,7 +294,8 @@ pub fn compose_volume_prepared(
         }
         if c.span == 0 {
             return Err(VolumeError::InvalidSize(format!(
-                "component at {} claims no space", c.at
+                "component at {} claims no space",
+                c.at
             )));
         }
     }
@@ -251,7 +308,10 @@ pub fn compose_volume_prepared(
                 return Err(VolumeError::InvalidSize(format!(
                     "components overlap: {}..{} and {}..{} would share slots \
                      and each believe it owned them",
-                    a.at, a.end(), b.at, b.end()
+                    a.at,
+                    a.end(),
+                    b.at,
+                    b.end()
                 )));
             }
         }
@@ -296,8 +356,8 @@ mod tests {
 
     use crate::drive::filedev::FileDevice;
     use crate::drive::slab::{Slab, SlabFormat, SlabRole};
-    use crate::placement::topology::StorageTier;
     use crate::drive::BlockDevice;
+    use crate::placement::topology::StorageTier;
     use crate::volume::VolumeManager;
 
     const SLOT: u64 = 64 * 1024;
@@ -309,7 +369,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{id}.bin"));
         let path_str = path.to_str().unwrap().to_string();
-        let dev = FileDevice::open_with_capacity(&path_str, 64 * 1024 * 1024).await.unwrap();
+        let dev = FileDevice::open_with_capacity(&path_str, 64 * 1024 * 1024)
+            .await
+            .unwrap();
         let dev: Arc<dyn BlockDevice> = Arc::new(dev);
         let slab = Slab::format(dev, SLOT, StorageTier::Hot).await.unwrap();
 
@@ -357,7 +419,10 @@ mod tests {
         h.read(0, &mut buf).await.unwrap();
         assert!(buf.iter().all(|&x| x == 0xAA), "first component");
         h.read(2 * SLOT, &mut buf).await.unwrap();
-        assert!(buf.iter().all(|&x| x == 0xBB), "second component, at its offset");
+        assert!(
+            buf.iter().all(|&x| x == 0xBB),
+            "second component, at its offset"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -376,7 +441,10 @@ mod tests {
 
         let mut buf = vec![0u8; SLOT as usize];
         ch.read(0, &mut buf).await.unwrap();
-        assert!(buf.iter().all(|&x| x == 0xCC), "the composition took the write");
+        assert!(
+            buf.iter().all(|&x| x == 0xCC),
+            "the composition took the write"
+        );
 
         let gh = vm.get_volume_handle(&a).unwrap();
         gh.read(0, &mut buf).await.unwrap();
@@ -401,9 +469,13 @@ mod tests {
         ] {
             let path = dir.join(format!("{}.bin", uuid::Uuid::new_v4().simple()));
             let ps = path.to_str().unwrap().to_string();
-            let dev = FileDevice::open_with_capacity(&ps, 64 * 1024 * 1024).await.unwrap();
+            let dev = FileDevice::open_with_capacity(&ps, 64 * 1024 * 1024)
+                .await
+                .unwrap();
             let dev: Arc<dyn BlockDevice> = Arc::new(dev);
-            let slab = Slab::format_with(dev, SlabFormat::new(SLOT, tier).with_role(role)).await.unwrap();
+            let slab = Slab::format_with(dev, SlabFormat::new(SLOT, tier).with_role(role))
+                .await
+                .unwrap();
             ids.push(slab.slab_id());
             reg.add(slab);
             paths.push(ps);
@@ -430,24 +502,48 @@ mod tests {
         {
             let reg = vm.registry().read().await;
             let slab = reg.get(&hot).unwrap();
-            slab.write_slot(source.slot_idx, 4096, &vec![0xEE; 512]).await.unwrap();
+            slab.write_slot(source.slot_idx, 4096, &vec![0xEE; 512])
+                .await
+                .unwrap();
             slab.device().flush().await.unwrap();
         }
 
-        let copied = vm.copy_volume(id, "copy", crate::drive::slab::SlabRole::Data).await.unwrap();
+        let copied = vm
+            .copy_volume(id, "copy", crate::drive::slab::SlabRole::Data)
+            .await
+            .unwrap();
         let mut copied_bytes = vec![0u8; 512];
-        vm.get_volume_handle(&copied).unwrap().read_uncached(4096, &mut copied_bytes).await.unwrap();
-        assert!(copied_bytes.iter().all(|&b| b == 0xEE), "copy published stale cached bytes");
+        vm.get_volume_handle(&copied)
+            .unwrap()
+            .read_uncached(4096, &mut copied_bytes)
+            .await
+            .unwrap();
+        assert!(
+            copied_bytes.iter().all(|&b| b == 0xEE),
+            "copy published stale cached bytes"
+        );
 
         let report = vm.retier_volume(id, StorageTier::Cool).await.unwrap();
         assert_eq!(report.destination, cool);
         assert_eq!(report.moved, 1);
         let moved = vm.gem().read().await.lookup(id, 0).unwrap().primary();
         let mut current = vec![0u8; 512];
-        vm.registry().read().await.get(&cool).unwrap().read_slot(moved.slot_idx, 4096, &mut current).await.unwrap();
-        assert!(current.iter().all(|&b| b == 0xEE), "relocation published stale cached bytes");
+        vm.registry()
+            .read()
+            .await
+            .get(&cool)
+            .unwrap()
+            .read_slot(moved.slot_idx, 4096, &mut current)
+            .await
+            .unwrap();
+        assert!(
+            current.iter().all(|&b| b == 0xEE),
+            "relocation published stale cached bytes"
+        );
 
-        for path in paths { let _ = std::fs::remove_file(path); }
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// The demotion rule, which is the whole reason tiering exists here.
@@ -463,10 +559,18 @@ mod tests {
 
         // Two extents of shared content, and one the old image alone has.
         let shared = golden(&mut vm, "shared.golden", 2 * SLOT, 0xAA).await;
-        let old = vm.compose_volume("old", None, &[(shared, 0)]).await.unwrap();
-        let new = vm.compose_volume("new", None, &[(shared, 0)]).await.unwrap();
+        let old = vm
+            .compose_volume("old", Some(3 * SLOT), &[(shared, 0)])
+            .await
+            .unwrap();
+        let new = vm
+            .compose_volume("new", None, &[(shared, 0)])
+            .await
+            .unwrap();
         let oh = vm.get_volume_handle(&old).unwrap();
-        oh.write(2 * SLOT, &vec![0xDD; SLOT as usize]).await.unwrap();
+        oh.write(2 * SLOT, &vec![0xDD; SLOT as usize])
+            .await
+            .unwrap();
 
         let hot_used_before = {
             let reg = vm.registry().read().await;
@@ -475,23 +579,38 @@ mod tests {
 
         let report = vm.retier_volume(old, StorageTier::Cool).await.unwrap();
         assert_eq!(report.destination, cool);
-        assert_eq!(report.copied, 2, "the two shared extents are copied, not moved");
-        assert_eq!(report.moved, 1, "the exclusive extent is moved, freeing the fast tier");
+        assert_eq!(
+            report.copied, 2,
+            "the two shared extents are copied, not moved"
+        );
+        assert_eq!(
+            report.moved, 1,
+            "the exclusive extent is moved, freeing the fast tier"
+        );
         assert_eq!(report.failed, 0);
 
         // The old image reads the same, and is now entirely on the slow tier.
         let mut buf = vec![0u8; SLOT as usize];
         oh.read(0, &mut buf).await.unwrap();
-        assert!(buf.iter().all(|&b| b == 0xAA), "shared content survived the move");
+        assert!(
+            buf.iter().all(|&b| b == 0xAA),
+            "shared content survived the move"
+        );
         oh.read(2 * SLOT, &mut buf).await.unwrap();
-        assert!(buf.iter().all(|&b| b == 0xDD), "exclusive content survived the move");
+        assert!(
+            buf.iter().all(|&b| b == 0xDD),
+            "exclusive content survived the move"
+        );
         {
             let gem = vm.gem().read().await;
             let all_cool = gem
                 .volume_extents(&old)
                 .map(|it| it.map(|(_, l)| l.slab_id).all(|s| s == cool))
                 .unwrap_or(false);
-            assert!(all_cool, "the demoted image should be wholly on the slow tier");
+            assert!(
+                all_cool,
+                "the demoted image should be wholly on the slow tier"
+            );
         }
 
         // The new image did not follow it down.
@@ -535,23 +654,35 @@ mod tests {
         // A manager whose records keep one extent size (format 1). In format
         // 2 another size is a pool of its own (#156), and adopting it works.
         let (_, path) = manager().await;
-        let meta = std::env::temp_dir().join(format!("stormblock-compose-meta-{}", uuid::Uuid::new_v4().simple()));
+        let meta = std::env::temp_dir().join(format!(
+            "stormblock-compose-meta-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         let mut vm = VolumeManager::with_data_dir(SLOT, meta.clone()).unwrap();
 
         let dir = std::env::temp_dir().join("stormblock-compose-test");
         let other = dir.join(format!("{}.bin", uuid::Uuid::new_v4().simple()));
         let other_str = other.to_str().unwrap().to_string();
-        let dev = FileDevice::open_with_capacity(&other_str, 16 * 1024 * 1024).await.unwrap();
+        let dev = FileDevice::open_with_capacity(&other_str, 16 * 1024 * 1024)
+            .await
+            .unwrap();
         let dev: Arc<dyn BlockDevice> = Arc::new(dev);
         // Four times this manager's extent size — the exact 4 MiB against
         // 1 MiB that went wrong in production, scaled down.
         let slab = Slab::format(dev, SLOT * 4, StorageTier::Hot).await.unwrap();
 
-        let r = vm.adopt_slabs(vec![FoundSlab { label: "test".into(), slab }]).await;
+        let r = vm
+            .adopt_slabs(vec![FoundSlab {
+                label: "test".into(),
+                slab,
+            }])
+            .await;
         if crate::drive::slab::default_format() == crate::drive::slab::SLAB_VERSION_2 {
             r.expect("format 2: another size is another pool");
         } else {
-            let msg = r.expect_err("a slot-size mismatch must be refused").to_string();
+            let msg = r
+                .expect_err("a slot-size mismatch must be refused")
+                .to_string();
             assert!(msg.contains("slots"), "the error names the sizes: {msg}");
         }
         let _ = std::fs::remove_dir_all(&meta);

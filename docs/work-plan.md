@@ -9,6 +9,8 @@
   I/O without new maps.
   The default build entry point now runs the project's full `check.sh` gate
   after the generic format check stopped on unrelated repository drift (#863).
+  Its first run exposed two fixtures writing beyond their advertised capacity;
+  size those volumes for their intended data before the next full gate.
 - #858: the pallet digest, shared-map verification, pollable long jobs, and
   zero-member-read regressions are on main through `42b08ce3`. Batch with
   #862 so an invalid oversized source mapping cannot enter composition.
