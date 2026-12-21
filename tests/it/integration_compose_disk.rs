@@ -64,6 +64,21 @@ async fn post(client: &reqwest::Client, url: &str, body: serde_json::Value) -> (
     let resp = client.post(url).json(&body).send().await.unwrap();
     let status = resp.status().as_u16();
     let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if status == 202 && url.ends_with("/compose/pallet") {
+        let base = url.split("/api/v1/").next().unwrap();
+        let poll = json["status_url"].as_str().unwrap();
+        return tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let response: serde_json::Value = client.get(format!("{base}{poll}"))
+                    .send().await.unwrap().json().await.unwrap();
+                match response["state"].as_str() {
+                    Some("running") => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    Some("complete") => break (201, response["result"].clone()),
+                    _ => break (500, response),
+                }
+            }
+        }).await.unwrap();
+    }
     (status, json)
 }
 
@@ -79,10 +94,12 @@ async fn a_large_unrecorded_member_returns_a_pollable_compose_job() {
     let client = reqwest::Client::new();
     let source = golden(&state, "large-unrecorded.golden", 9 * SLOT, 0x34).await;
     let url = format!("{base}/api/v1/volumes/compose/pallet");
-    let (status, job) = post(&client, &url, serde_json::json!({
+    let resp = client.post(&url).json(&serde_json::json!({
         "name": "large-unrecorded-pallet", "kind": "data",
         "members": [{"name": "data", "role": "data", "volume": "large-unrecorded.golden"}]
-    })).await;
+    })).send().await.unwrap();
+    let status = resp.status().as_u16();
+    let job: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(status, 202, "{job}");
     let poll = job["status_url"].as_str().unwrap();
     assert!(job["id"].as_str().is_some());

@@ -259,7 +259,7 @@ async fn health_and_listings_answer_while_composes_exports_clones_and_seals_run(
     // as jobs while health and listings continue to answer.
     let mut goldens = Vec::new();
     for g in 0..2 {
-        let r = c.post(format!("{base}/api/v1/volumes")).json(&serde_json::json!({"name": format!("golden-{g}"), "size": "24M"})).send().await.unwrap();
+        let r = c.post(format!("{base}/api/v1/volumes")).json(&serde_json::json!({"name": format!("golden-{g}"), "size": "96M"})).send().await.unwrap();
         assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
         let v: serde_json::Value = r.json().await.unwrap();
         let id: VolumeId = VolumeId(v["id"].as_str().unwrap().parse().unwrap());
