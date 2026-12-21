@@ -1723,7 +1723,7 @@ mod tests {
         vm.finish_pallet(&plan, id, Ok(report)).await.unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 0, "sealed shared member was read");
         assert!(compose::verify_shared_map(
-            &vm.gem.read().await, id,
+            &*vm.gem.read().await, id,
             &Component { source, at: 2 * SLOT, span: 2 * SLOT }, SLOT,
         ).is_err(), "a misplaced extent must be refused");
         let view = PartitionView::whole(vm.get_volume(&id).unwrap());
