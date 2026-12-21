@@ -14,6 +14,12 @@
   is closed: the latest sealed Stormblock image names source `b648b2bb`,
   which contains the #852 fix. The queued node run and an image boot remain
   unverified; no live manager-progress result is claimed.
+- Fresh-VM `sh check.sh` rerun `2ad7fe9f50` at `5aead7c6` passed the release
+  compile, all-target Clippy, initramfs checks, all 1,907 Rust tests and
+  available runtime tests. The same short node run `00e26d3b10` remains
+  queued on pvetest1. Its latest install attempt stopped before boot because
+  forge lacks the selected release disk; stormcos#1737 tracks the release
+  composition blocker. Live image boot and manager progress remain unverified.
 
 ## #793 field acceptance — 2026-12-20
 
