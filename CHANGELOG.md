@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **test:** #849's formerly failing flow-over power-cut regression passed in fresh-VM `sh check.sh` job `2ad7fe9f50` at `5aead7c6`; all 1,907 Rust tests and available runtime tests passed. #820's durable erase-word and slow bearer-review regressions passed in the same gate. #751 remains routed to stormupdate#91 for its handover image gate.
 - **test:** #793's existing published-list source passed fresh-VM `sh check.sh` at `0b230219` (job `2987380ac5`): release compile, all-target Clippy, initramfs checks, 1,907 Rust tests and available runtime tests. Short node run `4a4c78b8b3` is queued; pvetest2/forge1 workload latency and lockwatch acceptance remain unmeasured.
 - **test:** #856's scoped RBAC source passed fresh-VM `sh check.sh` at `b648b2bb` (job `c1599e840c`): release compile, all-target Clippy, initramfs checks, 1,907 Rust tests and available runtime tests. Short node run `72350a355b` is queued; forge1 live proof awaits stormcos#1723 and stormcos#1825.
 - **fix:** #856 adds the scoped revocation-list ConfigMap reader Role for the engine's `storm-block` and `kube-system` ServiceAccounts. Forge1's live 403 identifies missing RBAC; the stormcert serving certificate's missing `.203` SAN remains a stormcos node-service deployment fix.

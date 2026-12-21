@@ -1,5 +1,24 @@
 # stormblock — work plan
 
+## #751, #820 and #849 batch source status — 2026-12-20
+
+- #751 is routed after stormupdate#91. Stormblock's engine is stormpump's
+  `00-stormblock` boot unit, which serves root through ublk. The stormd golden
+  swap cannot restart it safely; the gate needs stormupdate's handover swap
+  or an install gate. No Stormblock image or API change is required.
+- #820's durable PUT, retry, GET, DELETE and recovery source is on main through
+  `b2785688`. The 8-second bearer-review limit and slow-review regression
+  cover a request that cannot reach durable recording within the caller's
+  budget. The pending record is written to the state volume before the 202;
+  identical retries return that record. Fresh-VM `sh check.sh` job
+  `2ad7fe9f50` at `5aead7c6` passed the full source and test gate. A
+  running-node timeout/retry observation has not yet been recorded.
+- #849's failing power-cut regression is fixed by `6a063f49`: the emulated
+  drive's integrity read now sees acknowledged writes still in its volatile
+  cache, as a physical device read does. The exact test passed in fresh-VM
+  `sh check.sh` job `2ad7fe9f50` at `5aead7c6`, with all 1,907 Rust tests
+  and the runtime suite passing. Close the build-failure issue with this proof.
+
 ## #852 legacy durability refresh — 2026-12-20
 
 - Capture legacy metadata report inputs under a short volume-manager guard.
