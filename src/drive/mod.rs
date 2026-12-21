@@ -223,7 +223,7 @@ impl fmt::Display for DriveError {
                 write!(f, "offset {offset} not aligned to block size {block_size}")
             }
             DriveError::OutOfRange { offset, len, capacity } => {
-                write!(f, "range [{offset}..{}] exceeds capacity {capacity}", offset + len)
+                write!(f, "range [{offset}..{}] exceeds capacity {capacity}", u128::from(*offset) + u128::from(*len))
             }
             DriveError::BufferTooSmall { need, have } => {
                 write!(f, "buffer too small: need {need}, have {have}")

@@ -3534,13 +3534,16 @@ impl ThinVolumeHandle {
     }
 
     /// Whole blocks only, which is what everything below this expects.
-    async fn write_blocks(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+    async fn write_blocks(&self, offset: u64, buf: &[u8], visible: (u64, u64)) -> DriveResult<usize> {
         self.refuse_if_sealed()?;
         // No snapshot shares a slot between this write's look at its count
         // and its data landing (#367).
         let _gate = self.snap_gate.read().await;
         // A seal may have taken the exclusive gate while this write waited.
         self.refuse_if_sealed()?;
+        // Resize takes the exclusive gate. Recheck after acquiring it so a
+        // write queued behind a shrink cannot allocate beyond the new end.
+        self.check_range(visible.0, visible.1)?;
         // Nor a delete takes this volume's references meanwhile (#487): one
         // that held the gate before it refused the volume.
         self.refuse_if_unknown_scheme()?;
@@ -3737,7 +3740,9 @@ impl ThinVolumeHandle {
         let span_end = (offset + buf.len() as u64).div_ceil(bs) * bs;
 
         let mut block = vec![0u8; (span_end - first) as usize];
-        let read = self.read(first, &mut block).await?;
+        // The final block may straddle a non-block-aligned virtual end. The
+        // caller's byte range was checked; padding is internal device I/O.
+        let read = self.read_blocks(first, &mut block, true).await?;
         if read != block.len() {
             return Err(DriveError::Other(anyhow::anyhow!(
                 "short padded read at {first}: read {read} of {} bytes", block.len()
@@ -3746,7 +3751,7 @@ impl ThinVolumeHandle {
 
         let at = (offset - first) as usize;
         block[at..at + buf.len()].copy_from_slice(buf);
-        let written = self.write_blocks(first, &block).await?;
+        let written = self.write_blocks(first, &block, (offset, buf.len() as u64)).await?;
         if written != block.len() {
             return Err(DriveError::Other(anyhow::anyhow!(
                 "short padded write at {first}: wrote {written} of {} bytes", block.len()
@@ -3843,7 +3848,18 @@ impl ThinVolumeHandle {
         Ok(buf.len())
     }
 
+    /// Check the advertised byte range before any I/O or map mutation. The
+    /// subtraction form also rejects offset + len overflow.
+    fn check_range(&self, offset: u64, len: u64) -> DriveResult<()> {
+        let capacity = self.capacity_bytes();
+        if offset > capacity || len > capacity - offset {
+            return Err(DriveError::OutOfRange { offset, len, capacity });
+        }
+        Ok(())
+    }
+
     async fn read_with_cache(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
+        self.check_range(offset, buf.len() as u64)?;
         self.refuse_if_unknown_scheme()?;
         self.resident().await?;
         FOREGROUND_IO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3953,6 +3969,7 @@ impl BlockDevice for ThinVolumeHandle {
     /// write of parity is the thing that must not interleave, and two
     /// writers in different stripes never touch the same parity slot.
     async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+        self.check_range(offset, buf.len() as u64)?;
         self.refuse_if_unknown_scheme()?;
         self.resident().await?;
         self.refuse_if_sealed()?;
@@ -3968,7 +3985,7 @@ impl BlockDevice for ThinVolumeHandle {
         };
         let bs = u64::from(self.block_size());
         let n = if offset % bs == 0 && (buf.len() as u64) % bs == 0 {
-            self.write_blocks(offset, buf).await?
+            self.write_blocks(offset, buf, (offset, buf.len() as u64)).await?
         } else {
             self.write_padded_to_block(offset, buf).await?
         };
@@ -4083,6 +4100,7 @@ impl BlockDevice for ThinVolumeHandle {
     }
 
     async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> {
+        self.check_range(offset, len)?;
         self.refuse_if_unknown_scheme()?;
         self.resident().await?;
         self.refuse_if_sealed()?;
@@ -4111,6 +4129,7 @@ impl BlockDevice for ThinVolumeHandle {
         // As a write: no snapshot shares a slot between the share check
         // below and its release (#367).
         let _gate = self.snap_gate.read().await;
+        self.check_range(offset, len)?;
         self.refuse_if_sealed()?;
         self.refuse_if_unknown_scheme()?;
         let policy = self.redundancy();
@@ -4138,6 +4157,7 @@ impl BlockDevice for ThinVolumeHandle {
     /// zeros through the ordinary path (copy-on-write if it is shared), so
     /// the zeros are as durable as any other write once flushed.
     async fn write_zeroes(&self, offset: u64, len: u64) -> DriveResult<()> {
+        self.check_range(offset, len)?;
         self.refuse_if_unknown_scheme()?;
         self.resident().await?;
         self.refuse_if_sealed()?;
@@ -4622,6 +4642,34 @@ mod tests {
         handle.read(off, &mut buf).await.unwrap();
         assert!(buf.iter().all(|&b| b == 0xBB), "data at a high offset must persist");
 
+        cleanup(&paths);
+    }
+
+    #[tokio::test]
+    async fn io_past_virtual_capacity_is_rejected_without_mapping_a_slot() {
+        let (handle, paths) = setup_test_volume(1024 * 1024).await;
+        let capacity = handle.capacity_bytes();
+        let block = vec![0x5au8; handle.block_size() as usize];
+        let mut read = vec![0u8; block.len()];
+
+        assert!(matches!(handle.write(capacity, &block).await, Err(DriveError::OutOfRange { .. })));
+        let overflow = handle.write(u64::MAX - 1, &block).await.unwrap_err();
+        assert!(matches!(&overflow, DriveError::OutOfRange { .. }));
+        assert!(overflow.to_string().contains("18446744073709551614"));
+        assert!(matches!(handle.read(capacity, &mut read).await, Err(DriveError::OutOfRange { .. })));
+        assert!(matches!(handle.read_uncached(capacity, &mut read).await, Err(DriveError::OutOfRange { .. })));
+        assert!(matches!(handle.discard(capacity, block.len() as u64).await, Err(DriveError::OutOfRange { .. })));
+        assert!(matches!(handle.write_zeroes(u64::MAX - 1, 4).await, Err(DriveError::OutOfRange { .. })));
+        assert_eq!(handle.extent_count().await, 0);
+
+        assert_eq!(handle.write(capacity - block.len() as u64, &block).await.unwrap(), block.len());
+        assert_eq!(handle.read(capacity - block.len() as u64, &mut read).await.unwrap(), read.len());
+        assert_eq!(read, block);
+        handle.resize(capacity - 1).await.unwrap();
+        assert_eq!(handle.write(capacity - 2, &[0x7b]).await.unwrap(), 1);
+        assert_eq!(handle.read(capacity - 2, &mut read[..1]).await.unwrap(), 1);
+        assert_eq!(read[0], 0x7b);
+        assert!(matches!(handle.write(capacity - 1, &[0x7b]).await, Err(DriveError::OutOfRange { .. })));
         cleanup(&paths);
     }
 
