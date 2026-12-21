@@ -40,6 +40,10 @@
   queued on pvetest1. Its latest install attempt stopped before boot because
   forge lacks the selected release disk; stormcos#1737 tracks the release
   composition blocker. Live image boot and manager progress remain unverified.
+- The code-complete proof is on #852. `stormcentral shipped` moved the item
+  off this session with a conditional live proof: the first passed install
+  carrying `b634eb27` must expose the engine commit `b648b2bb` in health.
+  The issue stays open until that proof is observed.
 
 ## #793 field acceptance — 2026-12-20
 
