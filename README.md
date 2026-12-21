@@ -101,7 +101,10 @@ data. A restore is `POST /v1/volumes` with `source: {kind: snapshot}` (#130).
   by an install) or `data` (identity and state, never formatted by an install)
   — a tier, and a failure domain (`site/…/rack/node/hba/shelf/set/bay/drive`).
 - **Thin volumes** allocate on write and give space back on discard (iSCSI
-  UNMAP / WRITE SAME, NVMe DSM). **Copy-on-write clones** share extents by
+  UNMAP / WRITE SAME, NVMe DSM). Reads, writes, zero writes and discards beyond
+  the advertised virtual capacity fail without changing the extent map; an
+  unaligned final block remains accessible within that capacity.
+  **Copy-on-write clones** share extents by
   refcount. Clone creation and reset prepare slot entries outside the global
   map and slab-registry write guards; a changed table generation is reread
   before retry, and reset finishes table writes and discards after those

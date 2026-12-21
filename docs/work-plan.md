@@ -1,5 +1,18 @@
 # stormblock — work plan
 
+## #862 and #858 capacity and compose batch — 2026-12-20
+
+- #862: enforce overflow-safe advertised-capacity bounds at the thin-device
+  read, write, discard and zero-write entry points. Recheck a write or discard
+  after it waits behind a concurrent resize. Keep the valid bytes in an
+  unaligned last block usable, and regress out-of-range I/O without new maps.
+- #858: the pallet digest, shared-map verification, pollable long jobs, and
+  zero-member-read regressions are on main through `42b08ce3`. Batch with
+  #862 so an invalid oversized source mapping cannot enter composition.
+  Source check `30cf81591b` passed; a new image and a forge1 data1 compose
+  are still needed to prove the release timing criterion. Client polling of
+  `202` jobs is tracked by stormcentral#2371.
+
 ## #858 P0 pallet compose timeout — 2026-12-20
 
 - Use the golden publisher's recorded plain SHA-256 only for a sealed source

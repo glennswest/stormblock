@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-20
+- **fix:** #862 rejects thin-volume reads, writes, zero writes and discards beyond advertised capacity, including overflowed ranges, before they allocate or release extents. The final partial block remains usable; #858 composition can no longer inherit an out-of-span source map from an oversized write.
 - **fix:** #858 reuses a sealed golden's exact recorded raw SHA-256 when composing a pallet, verifies map-shared members by their extent legs instead of a second data read, and reads back only inline members. The response reports elapsed milliseconds; large sources without a matching digest return a pollable compose job. Regressions count zero shared-member reads and exercise the job response.
 - **test:** #849's formerly failing flow-over power-cut regression passed in fresh-VM `sh check.sh` job `2ad7fe9f50` at `5aead7c6`; all 1,907 Rust tests and available runtime tests passed. #820's durable erase-word and slow bearer-review regressions passed in the same gate. #751 remains routed to stormupdate#91 for its handover image gate.
 - **test:** #793's existing published-list source passed fresh-VM `sh check.sh` at `0b230219` (job `2987380ac5`): release compile, all-target Clippy, initramfs checks, 1,907 Rust tests and available runtime tests. Short node run `4a4c78b8b3` is queued; pvetest2/forge1 workload latency and lockwatch acceptance remain unmeasured.
