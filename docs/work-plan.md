@@ -17,7 +17,8 @@
   drive's integrity read now sees acknowledged writes still in its volatile
   cache, as a physical device read does. The exact test passed in fresh-VM
   `sh check.sh` job `2ad7fe9f50` at `5aead7c6`, with all 1,907 Rust tests
-  and the runtime suite passing. Close the build-failure issue with this proof.
+  and the runtime suite passing. The build-failure issue is closed with this
+  proof.
 
 ## #852 legacy durability refresh — 2026-12-20
 
