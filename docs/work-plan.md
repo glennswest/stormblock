@@ -3,9 +3,10 @@
 ## #862 and #858 capacity and compose batch — 2026-12-20
 
 - #862: enforce overflow-safe advertised-capacity bounds at the thin-device
-  read, write, discard and zero-write entry points. Recheck a write or discard
-  after it waits behind a concurrent resize. Keep the valid bytes in an
-  unaligned last block usable, and regress out-of-range I/O without new maps.
+  read, write, discard, zero-write and direct in-place planning entry points.
+  Recheck a write or discard after it waits behind a concurrent resize. Keep
+  the valid bytes in an unaligned last block usable, and regress out-of-range
+  I/O without new maps.
 - #858: the pallet digest, shared-map verification, pollable long jobs, and
   zero-member-read regressions are on main through `42b08ce3`. Batch with
   #862 so an invalid oversized source mapping cannot enter composition.

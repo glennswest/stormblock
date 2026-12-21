@@ -13,23 +13,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 
-use crate::drive::{BlockDevice, DeviceId, DriveError, DriveResult, DriveType, InPlace, SmartData};
-use crate::drive::slab::{SlabId, SlabRole};
-use crate::drive::slab_registry::SlabRegistry;
-use crate::placement::domain::FailureDomain;
-use crate::placement::topology::StorageTier;
 use super::extent::VolumeId;
+use super::fence;
+use super::gem::{parity_vext, ExtentLocation, GlobalExtentMap, Leg, ParityGroup};
 use super::metadata::Access;
-use super::gem::{ExtentLocation, GlobalExtentMap, Leg, ParityGroup, parity_vext};
 use super::redundancy::{Redundancy, RedundancyPolicy};
 use super::stripe;
-use super::fence;
+use crate::drive::slab::{SlabId, SlabRole};
+use crate::drive::slab_registry::SlabRegistry;
+use crate::drive::{BlockDevice, DeviceId, DriveError, DriveResult, DriveType, InPlace, SmartData};
+use crate::placement::domain::FailureDomain;
+use crate::placement::topology::StorageTier;
 
 // Shared-leg resync can alter several volume maps at once. A seal must not
 // persist any one of those maps while the rewrite is in flight. Acquired
@@ -59,7 +59,6 @@ pub enum VolumePurpose {
     KeyValue,
     Boot,
 }
-
 
 impl fmt::Display for VolumePurpose {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -118,7 +117,9 @@ impl Layout {
         match s.trim().to_ascii_lowercase().as_str() {
             "affine" => Ok(Layout::Affine),
             "spread" => Ok(Layout::Spread),
-            other => Err(format!("placement {other:?}: affine (one drive while it has room) or spread")),
+            other => Err(format!(
+                "placement {other:?}: affine (one drive while it has room) or spread"
+            )),
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -139,7 +140,11 @@ impl PlacementPolicy {
             .into_iter()
             .filter(|t| *t != tier)
             .collect();
-        PlacementPolicy { preferred_tier: tier, tier_fallback: fallback, ..Default::default() }
+        PlacementPolicy {
+            preferred_tier: tier,
+            tier_fallback: fallback,
+            ..Default::default()
+        }
     }
 }
 
@@ -172,11 +177,21 @@ pub enum VolumeError {
     Drive(DriveError),
     AllocatorError(String),
     /// A shrink was asked for without saying so explicitly (#19).
-    ShrinkRefused { current: u64, requested: u64 },
+    ShrinkRefused {
+        current: u64,
+        requested: u64,
+    },
     /// The node cannot place the legs a policy asks for on distinct domains.
-    InsufficientDomains { policy: String, needed: usize, available: usize },
+    InsufficientDomains {
+        policy: String,
+        needed: usize,
+        available: usize,
+    },
     /// A policy change that would need the data re-striped, not re-copied.
-    RestripeRequired { from: String, to: String },
+    RestripeRequired {
+        from: String,
+        to: String,
+    },
     /// The volume is sealed: it is what clones are taken from, and nothing
     /// writes to it (#76).
     Sealed(VolumeId),
@@ -185,12 +200,18 @@ pub enum VolumeError {
     ReadOnly(VolumeId),
     /// Something serves the volume as a device right now; it is not deleted
     /// under it (#267).
-    InUse { id: VolumeId, by: Vec<String> },
+    InUse {
+        id: VolumeId,
+        by: Vec<String>,
+    },
     /// Another long operation (a resync, a restripe) is running on the
     /// volume (#364): one at a time per volume.
     Busy(String),
     /// The volume is secret (#74): it is never copied or exposed.
-    Secret { id: VolumeId, what: String },
+    Secret {
+        id: VolumeId,
+        what: String,
+    },
     /// Erasure coding is off on this node (#159).
     ErasureCodingOff(String),
 }
@@ -280,11 +301,7 @@ pub struct ThinVolume {
 }
 
 impl ThinVolume {
-    pub fn new(
-        name: String,
-        virtual_size: u64,
-        slot_size: u64,
-    ) -> Self {
+    pub fn new(name: String, virtual_size: u64, slot_size: u64) -> Self {
         let id = VolumeId::new();
         let device_id = DeviceId {
             wwn: String::new(),
@@ -305,12 +322,7 @@ impl ThinVolume {
     }
 
     /// Restore a volume from persisted config (recovery path).
-    pub fn restore(
-        id: VolumeId,
-        name: String,
-        virtual_size: u64,
-        slot_size: u64,
-    ) -> Self {
+    pub fn restore(id: VolumeId, name: String, virtual_size: u64, slot_size: u64) -> Self {
         let device_id = DeviceId {
             wwn: String::new(),
             uuid: id.0,
@@ -442,7 +454,14 @@ pub struct ResyncOptions {
 
 impl Default for ResyncOptions {
     fn default() -> Self {
-        ResyncOptions { verify: false, in_flight: 1, throttle: None, cancel: None, checkpoint: None, checkpoint_every: 4096 }
+        ResyncOptions {
+            verify: false,
+            in_flight: 1,
+            throttle: None,
+            cancel: None,
+            checkpoint: None,
+            checkpoint_every: 4096,
+        }
     }
 }
 
@@ -657,7 +676,11 @@ impl Lba {
 /// a slot is a whole number of it; else 0. A slab with no grid asks nothing.
 pub fn grid_over(slot_size: u64, slabs: impl Iterator<Item = (u32, u64)>) -> u32 {
     fn gcd(a: u64, b: u64) -> u64 {
-        if b == 0 { a } else { gcd(b, a % b) }
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
     }
     let mut l = 0u64;
     for (g, data_offset) in slabs {
@@ -670,7 +693,11 @@ pub fn grid_over(slot_size: u64, slabs: impl Iterator<Item = (u32, u64)>) -> u32
             return 0;
         }
     }
-    if l == 0 || slot_size % l != 0 || l > u64::from(u32::MAX) { 0 } else { l as u32 }
+    if l == 0 || slot_size % l != 0 || l > u64::from(u32::MAX) {
+        0
+    } else {
+        l as u32
+    }
 }
 
 impl ThinVolumeHandle {
@@ -734,18 +761,27 @@ impl ThinVolumeHandle {
 
     /// The live mirror, if one is set (#295).
     pub fn live_mirror(&self) -> Option<Arc<super::mirror::LiveMirror>> {
-        self.mirror.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.mirror
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Set a live mirror (#295) once every write in flight has landed, and
     /// return the extents mapped now, for its copy. Refused when one is set.
-    pub async fn start_mirror(&self, m: Arc<super::mirror::LiveMirror>) -> Result<Vec<u64>, String> {
+    pub async fn start_mirror(
+        &self,
+        m: Arc<super::mirror::LiveMirror>,
+    ) -> Result<Vec<u64>, String> {
         self.resident().await.map_err(|e| e.to_string())?;
         let _w = self.mirror_gate.write().await;
         {
             let mut slot = self.mirror.write().unwrap_or_else(|e| e.into_inner());
             if let Some(old) = slot.as_ref() {
-                return Err(format!("a mirror to {} is set; stop it first", old.target()));
+                return Err(format!(
+                    "a mirror to {} is set; stop it first",
+                    old.target()
+                ));
             }
             *slot = Some(m);
         }
@@ -755,9 +791,15 @@ impl ThinVolumeHandle {
 
     /// Drop the live mirror (#295) once every write in flight has landed
     /// on both: the switch-over, or the abort. T flushed when still good.
-    pub async fn stop_mirror(&self) -> Option<(Arc<super::mirror::LiveMirror>, Result<(), DriveError>)> {
+    pub async fn stop_mirror(
+        &self,
+    ) -> Option<(Arc<super::mirror::LiveMirror>, Result<(), DriveError>)> {
         let _w = self.mirror_gate.write().await;
-        let m = self.mirror.write().unwrap_or_else(|e| e.into_inner()).take()?;
+        let m = self
+            .mirror
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
         let r = m.stop().await;
         Some((m, r))
     }
@@ -802,7 +844,9 @@ impl ThinVolumeHandle {
     /// Whether new extents keep to one drive: a single-copy, unpinned,
     /// affine volume (#153). A redundant volume spreads on purpose (#146).
     pub fn affine(&self) -> bool {
-        self.placement.layout == Layout::Affine && self.placement.pinned.is_none() && self.redundancy().is_none()
+        self.placement.layout == Layout::Affine
+            && self.placement.pinned.is_none()
+            && self.redundancy().is_none()
     }
 
     /// Where the next extent goes, for an affine volume.
@@ -838,7 +882,10 @@ impl ThinVolumeHandle {
     /// The digest computed for this seal, if one was (#271): `(sha256 hex,
     /// bytes)`.
     pub fn cached_digest(&self) -> Option<(String, u64)> {
-        self.digest.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.digest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Keep a digest read under seal `epoch`; refused (`false`) unless the
@@ -867,7 +914,8 @@ impl ThinVolumeHandle {
     /// Set the access mode. Takes effect on the next write; nothing in
     /// flight is cancelled, and a sealed volume stays read-only either way.
     pub fn set_access(&self, access: Access) {
-        self.read_only.store(access.is_read_only(), Ordering::Relaxed);
+        self.read_only
+            .store(access.is_read_only(), Ordering::Relaxed);
     }
 
     /// Whether a write would be taken right now: both gates open.
@@ -895,7 +943,11 @@ impl ThinVolumeHandle {
     /// after the inner write has released the snapshot gate.
     pub async fn hold_seal_writes(
         &self,
-    ) -> (tokio::sync::OwnedRwLockWriteGuard<()>, tokio::sync::OwnedRwLockWriteGuard<()>, tokio::sync::RwLockWriteGuard<'static, ()>) {
+    ) -> (
+        tokio::sync::OwnedRwLockWriteGuard<()>,
+        tokio::sync::OwnedRwLockWriteGuard<()>,
+        tokio::sync::RwLockWriteGuard<'static, ()>,
+    ) {
         let mirror = self.mirror_gate.clone().write_owned().await;
         let snapshot = self.snap_gate.clone().write_owned().await;
         // A shared leg can be rewritten by a resync running on another
@@ -924,10 +976,14 @@ impl ThinVolumeHandle {
 
     fn refuse_if_sealed(&self) -> DriveResult<()> {
         if self.is_sealed() {
-            return Err(DriveError::ReadOnly(VolumeError::Sealed(self.id).to_string()));
+            return Err(DriveError::ReadOnly(
+                VolumeError::Sealed(self.id).to_string(),
+            ));
         }
         if self.read_only.load(Ordering::Relaxed) {
-            return Err(DriveError::ReadOnly(VolumeError::ReadOnly(self.id).to_string()));
+            return Err(DriveError::ReadOnly(
+                VolumeError::ReadOnly(self.id).to_string(),
+            ));
         }
         Ok(())
     }
@@ -945,10 +1001,19 @@ impl ThinVolumeHandle {
     /// publishes it, #171), on a slab not being emptied (else relocate, #239)
     /// and no live mirror (#295). A FUA write is not planned: `write_fua`
     /// decides per drive, and a commit record is small enough to copy.
-    pub fn plan_in_place_on(&self, write: bool, offset: u64, len: usize, need_fd: bool) -> Option<InPlace> {
+    pub fn plan_in_place_on(
+        &self,
+        write: bool,
+        offset: u64,
+        len: usize,
+        need_fd: bool,
+    ) -> Option<InPlace> {
         if self.refused.get().is_some() || len == 0 {
             return None;
         }
+        // This path bypasses BlockDevice::{read,write}, so it must enforce
+        // the same advertised boundary before handing out a direct I/O plan.
+        self.check_range(offset, u64::try_from(len).ok()?).ok()?;
         if write && !self.writable() {
             return None;
         }
@@ -977,7 +1042,9 @@ impl ThinVolumeHandle {
             (None, None)
         };
         let usable = |loc: &ExtentLocation| {
-            loc.leg_count() == 1 && (!write || loc.ref_count == 1) && !self.is_failed(loc.primary().slab_id)
+            loc.leg_count() == 1
+                && (!write || loc.ref_count == 1)
+                && !self.is_failed(loc.primary().slab_id)
         };
         // As `fenced_lookup`: the map read again with the fence held, since a
         // move in between frees the slot first found (#239).
@@ -1009,7 +1076,8 @@ impl ThinVolumeHandle {
             if write && slab.is_unpublished(leg.slot_idx) {
                 return None;
             }
-            slab.slot_device_and_offset(leg.slot_idx, off_in_slot).ok()?
+            slab.slot_device_and_offset(leg.slot_idx, off_in_slot)
+                .ok()?
         };
         if need_fd && device.direct_fd().is_none() {
             return None;
@@ -1032,7 +1100,11 @@ impl ThinVolumeHandle {
             _took: crate::fglat::Timer::new(crate::fglat::Class::Io),
             finished: write.then(|| self.completed.clone()),
         };
-        Some(InPlace { device, offset: at, hold: Box::new(hold) })
+        Some(InPlace {
+            device,
+            offset: at,
+            hold: Box::new(hold),
+        })
     }
 
     /// Keep this volume's dirty-stripe log under `dir`. Returns what a
@@ -1058,12 +1130,17 @@ impl ThinVolumeHandle {
     /// does with the stripes the log says were mid-write.
     pub async fn verify_stripes(&self, stripes: &[u64]) -> ResyncReport {
         if let Some(why) = self.refused() {
-            return ResyncReport { errors: vec![why.to_string()], ..Default::default() };
+            return ResyncReport {
+                errors: vec![why.to_string()],
+                ..Default::default()
+            };
         }
         let _seal = self.snap_gate.read().await;
         if self.is_sealed() {
             return ResyncReport {
-                errors: vec!["sealed volume: dirty parity must be inspected without rewriting it".into()],
+                errors: vec![
+                    "sealed volume: dirty parity must be inspected without rewriting it".into(),
+                ],
                 ..Default::default()
             };
         }
@@ -1072,7 +1149,9 @@ impl ThinVolumeHandle {
         }
         let mut report = ResyncReport::default();
         let policy = self.redundancy();
-        let Redundancy::Parity { data, parity } = policy.scheme else { return report };
+        let Redundancy::Parity { data, parity } = policy.scheme else {
+            return report;
+        };
         let width = data as usize;
         for &stripe in stripes {
             let _s = self.shard(stripe).lock().await;
@@ -1085,15 +1164,23 @@ impl ThinVolumeHandle {
                     continue;
                 }
             };
-            let group = { let gem = self.gem.read().await; gem.lookup_parity(self.id, stripe).cloned() };
+            let group = {
+                let gem = self.gem.read().await;
+                gem.lookup_parity(self.id, stripe).cloned()
+            };
             let Some(g) = group else { continue };
             if g.ref_count > 1 {
                 // A dirty shared parity leg may also belong to a sealed
                 // golden. Give this writable volume its own corrected group
                 // instead of changing bytes the golden still names.
-                match self.cow_parity_group(stripe, width, parity, &policy, Some(&g), &members).await {
+                match self
+                    .cow_parity_group(stripe, width, parity, &policy, Some(&g), &members)
+                    .await
+                {
                     Ok(()) => report.parity_verified += g.legs.len(),
-                    Err(e) => report.errors.push(format!("stripe {stripe} shared parity: {e}")),
+                    Err(e) => report
+                        .errors
+                        .push(format!("stripe {stripe} shared parity: {e}")),
                 }
                 continue;
             }
@@ -1105,7 +1192,9 @@ impl ThinVolumeHandle {
                 }
                 match self.write_leg(*leg, 0, &want[i]).await {
                     Ok(()) => report.parity_verified += 1,
-                    Err(e) => report.errors.push(format!("stripe {stripe} parity {i}: {e}")),
+                    Err(e) => report
+                        .errors
+                        .push(format!("stripe {stripe} parity {i}: {e}")),
                 }
             }
         }
@@ -1135,13 +1224,19 @@ impl ThinVolumeHandle {
     pub fn check_transition(&self, policy: &RedundancyPolicy) -> Result<(), VolumeError> {
         let current = self.redundancy();
         let ok = match (current.scheme, policy.scheme) {
-            (Redundancy::None | Redundancy::Mirror { .. }, Redundancy::None | Redundancy::Mirror { .. }) => true,
+            (
+                Redundancy::None | Redundancy::Mirror { .. },
+                Redundancy::None | Redundancy::Mirror { .. },
+            ) => true,
             (a, b) => a == b,
         };
         if ok {
             Ok(())
         } else {
-            Err(VolumeError::RestripeRequired { from: current.spelling(), to: policy.spelling() })
+            Err(VolumeError::RestripeRequired {
+                from: current.spelling(),
+                to: policy.spelling(),
+            })
         }
     }
 
@@ -1214,7 +1309,9 @@ impl ThinVolumeHandle {
     async fn fenced_lookup(&self, vext: u64) -> (Option<ExtentLocation>, Option<fence::Held>) {
         let mut loc = { self.gem.read().await.lookup(self.id, vext) };
         loop {
-            let Some(found) = &loc else { return (None, None) };
+            let Some(found) = &loc else {
+                return (None, None);
+            };
             let held = fence::hold(found.legs()).await;
             let again = { self.gem.read().await.lookup(self.id, vext) };
             match &again {
@@ -1260,7 +1357,14 @@ impl ThinVolumeHandle {
     /// Read part of one member of a parity stripe (#240): the stripe fenced,
     /// the member's own slot first; when that cannot be read, the stripe
     /// lock, the fence again and a reconstruction.
-    async fn read_parity_member(&self, vext: u64, off: u64, buf: &mut [u8], width: usize, use_cache: bool) -> DriveResult<()> {
+    async fn read_parity_member(
+        &self,
+        vext: u64,
+        off: u64,
+        buf: &mut [u8],
+        width: usize,
+        use_cache: bool,
+    ) -> DriveResult<()> {
         let stripe = vext / width as u64;
         {
             let _held = self.fenced_stripe(stripe, width).await;
@@ -1283,7 +1387,9 @@ impl ThinVolumeHandle {
         // is let go first.
         let _s = self.shard(stripe).lock().await;
         let _held = self.fenced_stripe(stripe, width).await;
-        let members = self.assemble_stripe_with_cache(stripe, width, use_cache).await?;
+        let members = self
+            .assemble_stripe_with_cache(stripe, width, use_cache)
+            .await?;
         let i = (vext % width as u64) as usize;
         buf.copy_from_slice(&members[i][off as usize..off as usize + buf.len()]);
         Ok(())
@@ -1330,7 +1436,11 @@ impl ThinVolumeHandle {
             let to_remove: Vec<u64> = {
                 let gem = self.gem.read().await;
                 gem.volume_extents(&self.id)
-                    .map(|iter| iter.filter(|(idx, _)| *idx >= max_vext_idx).map(|(idx, _)| idx).collect())
+                    .map(|iter| {
+                        iter.filter(|(idx, _)| *idx >= max_vext_idx)
+                            .map(|(idx, _)| idx)
+                            .collect()
+                    })
                     .unwrap_or_default()
             };
             for vext_idx in to_remove {
@@ -1350,7 +1460,10 @@ impl ThinVolumeHandle {
     }
 
     pub async fn name(&self) -> String {
-        self.name_now.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.name_now
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Rename (#219): the record and the copy readers see (#491).
@@ -1386,11 +1499,14 @@ impl ThinVolumeHandle {
             }
             gem.get_volume_map(&self.id).cloned()
         };
-        map.map(|m| (
-            m.exclusive() as u64 * self.slot_size,
-            m.shared() as u64 * self.slot_size,
-            m.exclusive_legs() as u64 * self.slot_size,
-        )).unwrap_or((0, 0, 0))
+        map.map(|m| {
+            (
+                m.exclusive() as u64 * self.slot_size,
+                m.shared() as u64 * self.slot_size,
+                m.exclusive_legs() as u64 * self.slot_size,
+            )
+        })
+        .unwrap_or((0, 0, 0))
     }
 
     /// Exclusive bytes when a caller already has an extent-map guard.
@@ -1448,7 +1564,12 @@ impl ThinVolumeHandle {
         self.last_use.store(next_use(), Ordering::Relaxed);
         super::gem::ensure_resident(&self.gem, self.id)
             .await
-            .map_err(|e| DriveError::Other(anyhow::anyhow!("volume {}: loading its extent map: {e}", self.id.0)))
+            .map_err(|e| {
+                DriveError::Other(anyhow::anyhow!(
+                    "volume {}: loading its extent map: {e}",
+                    self.id.0
+                ))
+            })
     }
 
     /// When this volume was last used, in [`next_use`] ticks.
@@ -1478,7 +1599,12 @@ impl ThinVolumeHandle {
     /// the policy's rung: one failed drive in a shelf does not make the other
     /// 159 unusable for a `mirror@shelf` leg (#146).
     fn failed_domains(&self, registry: &SlabRegistry) -> Vec<FailureDomain> {
-        self.failed.read().unwrap().iter().map(|s| registry.domain_of(s)).collect()
+        self.failed
+            .read()
+            .unwrap()
+            .iter()
+            .map(|s| registry.domain_of(s))
+            .collect()
     }
 
     /// Allocate one slot for `(volume, vext_tag)` on a slab whose domain at
@@ -1492,7 +1618,8 @@ impl ThinVolumeHandle {
         rung: &str,
         generation: u64,
     ) -> DriveResult<Leg> {
-        self.allocate_apart_as(registry, (self.id, vext_tag), apart_from, rung, generation).await
+        self.allocate_apart_as(registry, (self.id, vext_tag), apart_from, rung, generation)
+            .await
     }
 
     /// [`allocate_apart`](Self::allocate_apart), the slot recorded as
@@ -1512,16 +1639,21 @@ impl ThinVolumeHandle {
         if let Some(pin) = self.placement.pinned {
             if self.is_failed(pin) {
                 return Err(DriveError::Other(anyhow::anyhow!(
-                    "volume {} is pinned to slab {}, which it has stopped trusting", self.id, pin.0
+                    "volume {} is pinned to slab {}, which it has stopped trusting",
+                    self.id,
+                    pin.0
                 )));
             }
             if registry.allocatable_pinned(&pin).is_none() {
                 return Err(DriveError::NoSpace(format!(
-                    "slab {} this volume is pinned to is full, quarantined or not attached", pin.0
+                    "slab {} this volume is pinned to is full, quarantined or not attached",
+                    pin.0
                 )));
             }
             let slab = registry.get_mut(&pin).expect("checked above");
-            let slot_idx = slab.allocate_deferred(owner_id, vext_tag, generation).await?;
+            let slot_idx = slab
+                .allocate_deferred(owner_id, vext_tag, generation)
+                .await?;
             registry.reserve(pin, slot_idx);
             return Ok(Leg::new(pin, slot_idx));
         }
@@ -1530,19 +1662,26 @@ impl ThinVolumeHandle {
         // tier; `except` takes slabs out of the ordinary choice.
         let target = super::target::of(&self.id);
         if let Some(to) = target.as_ref().and_then(|t| t.to.clone()) {
-            let except = target.as_ref().map(|t| t.except.clone()).unwrap_or_default();
+            let except = target
+                .as_ref()
+                .map(|t| t.except.clone())
+                .unwrap_or_default();
             let mut cands: Vec<(SlabId, u64)> = to
                 .iter()
                 .filter(|id| !except.contains(id))
                 .filter(|id| registry.takes(id, self.placement.role, self.slot_size))
-                .filter(|id| !self.is_failed(**id) && !registry.collides(id, &failed_drives, "drive"))
+                .filter(|id| {
+                    !self.is_failed(**id) && !registry.collides(id, &failed_drives, "drive")
+                })
                 .filter(|id| !registry.collides(id, apart_from, rung))
                 .filter_map(|id| registry.get(id).map(|s| (*id, s.free_slots())))
                 .collect();
             cands.sort_by_key(|c| std::cmp::Reverse(c.1));
             let mut not_space: Option<DriveError> = None;
             for (slab_id, _) in cands {
-                let Some(slab) = registry.get_mut(&slab_id) else { continue };
+                let Some(slab) = registry.get_mut(&slab_id) else {
+                    continue;
+                };
                 match slab.allocate_deferred(owner_id, vext_tag, generation).await {
                     Ok(slot_idx) => {
                         registry.reserve(slab_id, slot_idx);
@@ -1578,7 +1717,12 @@ impl ThinVolumeHandle {
             // this volume has stopped trusting, is tried past — by id.
             let mut tried: Vec<SlabId> = Vec::new();
             while let Some(slab_id) = registry.best_slab_for_tier_apart_from_except(
-                tier, apart_from, rung, self.placement.role, self.slot_size, &tried,
+                tier,
+                apart_from,
+                rung,
+                self.placement.role,
+                self.slot_size,
+                &tried,
             ) {
                 if self.is_failed(slab_id)
                     || registry.collides(&slab_id, &failed_drives, "drive")
@@ -1635,9 +1779,14 @@ impl ThinVolumeHandle {
                     .get(&a)
                     .is_some_and(|s| s.tier().opt_in() == self.placement.preferred_tier.opt_in());
                 let allowed = opt_in_ok && super::target::of(&self.id).is_none_or(|t| t.allows(&a));
-                if allowed && !self.is_failed(a) && registry.takes(&a, self.placement.role, self.slot_size) {
+                if allowed
+                    && !self.is_failed(a)
+                    && registry.takes(&a, self.placement.role, self.slot_size)
+                {
                     if let Some(slab) = registry.get_mut(&a) {
-                        if let Ok(slot_idx) = slab.allocate_deferred(self.id, vext_idx, generation).await {
+                        if let Ok(slot_idx) =
+                            slab.allocate_deferred(self.id, vext_idx, generation).await
+                        {
                             registry.reserve(a, slot_idx);
                             return Ok((a, slot_idx));
                         }
@@ -1645,7 +1794,9 @@ impl ThinVolumeHandle {
                 }
             }
         }
-        let leg = self.allocate_apart(registry, vext_idx, &[], "drive", generation).await?;
+        let leg = self
+            .allocate_apart(registry, vext_idx, &[], "drive", generation)
+            .await?;
         // The first extent, or a spill once the slab was full: from here on
         // the volume keeps to where this one went.
         if self.affine() {
@@ -1666,7 +1817,10 @@ impl ThinVolumeHandle {
         let mut taken: Vec<FailureDomain> = Vec::new();
         let mut legs = Vec::with_capacity(copies);
         for _ in 0..copies {
-            match self.allocate_apart(registry, vext_idx, &taken, &policy.spread, generation).await {
+            match self
+                .allocate_apart(registry, vext_idx, &taken, &policy.spread, generation)
+                .await
+            {
                 Ok(leg) => {
                     taken.push(registry.domain_of(&leg.slab_id));
                     legs.push(leg);
@@ -1741,13 +1895,25 @@ impl ThinVolumeHandle {
 
     /// Integrity reads must bypass caches in every device layer, including
     /// the device under this volume's slab.
-    async fn read_leg_with_cache(&self, leg: Leg, off: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<()> {
+    async fn read_leg_with_cache(
+        &self,
+        leg: Leg,
+        off: u64,
+        buf: &mut [u8],
+        use_cache: bool,
+    ) -> DriveResult<()> {
         let (dev, phys) = self.leg_io(leg, off).await?;
-        let n = if use_cache { dev.read(phys, buf).await? } else { dev.read_uncached(phys, buf).await? };
+        let n = if use_cache {
+            dev.read(phys, buf).await?
+        } else {
+            dev.read_uncached(phys, buf).await?
+        };
         if n != buf.len() {
             return Err(DriveError::Other(anyhow::anyhow!(
                 "short read: {n} of {} bytes from slab {} slot {}",
-                buf.len(), leg.slab_id.0, leg.slot_idx
+                buf.len(),
+                leg.slab_id.0,
+                leg.slot_idx
             )));
         }
         Ok(())
@@ -1798,7 +1964,13 @@ impl ThinVolumeHandle {
                     let mut first: Option<Arc<[u8]>> = None;
                     for (i, c) in v.chunks(CHUNK as usize).enumerate() {
                         let d: Arc<[u8]> = c.into();
-                        rc.put(leg.slab_id, leg.slot_idx, (chunk + i as u64) as u32, d.clone(), gen);
+                        rc.put(
+                            leg.slab_id,
+                            leg.slot_idx,
+                            (chunk + i as u64) as u32,
+                            d.clone(),
+                            gen,
+                        );
                         if i == 0 {
                             first = Some(d);
                         }
@@ -1843,11 +2015,17 @@ impl ThinVolumeHandle {
         } else {
             false
         };
-        let n = if fua { dev.write_fua(phys, buf).await? } else { dev.write(phys, buf).await? };
+        let n = if fua {
+            dev.write_fua(phys, buf).await?
+        } else {
+            dev.write(phys, buf).await?
+        };
         if n != buf.len() {
             return Err(DriveError::Other(anyhow::anyhow!(
                 "short write: {n} of {} bytes into slab {} slot {}",
-                buf.len(), leg.slab_id.0, leg.slot_idx
+                buf.len(),
+                leg.slab_id.0,
+                leg.slot_idx
             )));
         }
         // A newly allocated slot's entry may be published once its data is
@@ -1873,7 +2051,12 @@ impl ThinVolumeHandle {
         r
     }
 
-    async fn write_fresh_uncached(&self, leg: Leg, off_in_slot: u64, buf: &[u8]) -> DriveResult<()> {
+    async fn write_fresh_uncached(
+        &self,
+        leg: Leg,
+        off_in_slot: u64,
+        buf: &[u8],
+    ) -> DriveResult<()> {
         // A slot just taken: its entry is published by a flush (#409).
         let _ = FUA_WRITE.try_with(|f| f.needs_flush.store(true, Ordering::SeqCst));
         let (dev, phys) = self.leg_io(leg, 0).await?;
@@ -1898,7 +2081,9 @@ impl ThinVolumeHandle {
         if n != buf.len() {
             return Err(DriveError::Other(anyhow::anyhow!(
                 "short write: {n} of {} bytes into slab {} slot {}",
-                buf.len(), leg.slab_id.0, leg.slot_idx
+                buf.len(),
+                leg.slab_id.0,
+                leg.slot_idx
             )));
         }
         if end < self.slot_size {
@@ -1922,13 +2107,24 @@ impl ThinVolumeHandle {
     }
 
     /// Read a range of an extent from whichever leg answers.
-    async fn read_extent(&self, vext: u64, loc: &ExtentLocation, off: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<()> {
+    async fn read_extent(
+        &self,
+        vext: u64,
+        loc: &ExtentLocation,
+        off: u64,
+        buf: &mut [u8],
+        use_cache: bool,
+    ) -> DriveResult<()> {
         let mut last: Option<DriveError> = None;
         // Ordinary reads of sealed or shared extents use the slot cache;
         // integrity reads take the underlying leg (#828).
         let cache = use_cache && (self.is_sealed() || loc.ref_count > 1);
         for leg in self.usable_legs(loc, vext) {
-            let r = if cache { self.read_leg_cached(leg, off, buf).await } else { self.read_leg_with_cache(leg, off, buf, use_cache).await };
+            let r = if cache {
+                self.read_leg_cached(leg, off, buf).await
+            } else {
+                self.read_leg_with_cache(leg, off, buf, use_cache).await
+            };
             match r {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -1946,27 +2142,40 @@ impl ThinVolumeHandle {
         if let Redundancy::Parity { data, .. } = policy.scheme {
             let stripe = vext / data as u64;
             let _s = self.shard(stripe).lock().await;
-            let members = self.assemble_stripe_with_cache(stripe, data as usize, use_cache).await?;
+            let members = self
+                .assemble_stripe_with_cache(stripe, data as usize, use_cache)
+                .await?;
             let i = (vext % data as u64) as usize;
             let src = &members[i][off as usize..off as usize + buf.len()];
             buf.copy_from_slice(src);
             return Ok(());
         }
-        Err(last.unwrap_or_else(|| DriveError::Other(anyhow::anyhow!(
-            "extent {vext} of volume {} has no readable leg", self.id
-        ))))
+        Err(last.unwrap_or_else(|| {
+            DriveError::Other(anyhow::anyhow!(
+                "extent {vext} of volume {} has no readable leg",
+                self.id
+            ))
+        }))
     }
 
     /// Write a range to every usable leg. Succeeds if at least one leg took
     /// it; a leg that did not is marked failed so nothing reads it again.
-    async fn write_legs(&self, vext: u64, loc: &ExtentLocation, off: u64, buf: &[u8]) -> DriveResult<()> {
+    async fn write_legs(
+        &self,
+        vext: u64,
+        loc: &ExtentLocation,
+        off: u64,
+        buf: &[u8],
+    ) -> DriveResult<()> {
         let legs = self.usable_legs(loc, vext);
         if legs.is_empty() {
             return Err(DriveError::Other(anyhow::anyhow!(
-                "extent {vext} of volume {} has no usable leg", self.id
+                "extent {vext} of volume {} has no usable leg",
+                self.id
             )));
         }
-        let results = futures_util::future::join_all(legs.iter().map(|l| self.write_leg(*l, off, buf))).await;
+        let results =
+            futures_util::future::join_all(legs.iter().map(|l| self.write_leg(*l, off, buf))).await;
         let mut ok = 0usize;
         let mut last: Option<DriveError> = None;
         for (leg, r) in legs.iter().zip(results) {
@@ -1989,7 +2198,12 @@ impl ThinVolumeHandle {
         self.read_full_with_cache(vext, loc, true).await
     }
 
-    async fn read_full_with_cache(&self, vext: u64, loc: &ExtentLocation, use_cache: bool) -> Option<Vec<u8>> {
+    async fn read_full_with_cache(
+        &self,
+        vext: u64,
+        loc: &ExtentLocation,
+        use_cache: bool,
+    ) -> Option<Vec<u8>> {
         let mut data = vec![0u8; self.slot_size as usize];
         for leg in self.usable_legs(loc, vext) {
             match self.read_leg_with_cache(leg, 0, &mut data, use_cache).await {
@@ -2042,7 +2256,10 @@ impl ThinVolumeHandle {
             let mut reg = self.registry.write().await;
             self.allocate_legs(&mut reg, vext_idx, policy, 1).await?
         };
-        let results = futures_util::future::join_all(legs.iter().map(|l| self.write_fresh(*l, off_in_slot, buf))).await;
+        let results = futures_util::future::join_all(
+            legs.iter().map(|l| self.write_fresh(*l, off_in_slot, buf)),
+        )
+        .await;
         let mut good = Vec::new();
         let mut bad = Vec::new();
         for (leg, r) in legs.iter().zip(results) {
@@ -2063,7 +2280,11 @@ impl ThinVolumeHandle {
         self.give_back(&bad).await;
         {
             let mut gem = self.gem.write().await;
-            gem.insert(self.id, vext_idx, ExtentLocation::with_legs(good[0], good[1..].to_vec()));
+            gem.insert(
+                self.id,
+                vext_idx,
+                ExtentLocation::with_legs(good[0], good[1..].to_vec()),
+            );
         }
         self.commit_legs(&good).await;
         Ok(())
@@ -2130,7 +2351,9 @@ impl ThinVolumeHandle {
             let gem = self.gem.read().await;
             gem.lookup(self.id, vext_idx)
         };
-        let Some(loc) = loc else { return Ok(Relocated::Unmapped) };
+        let Some(loc) = loc else {
+            return Ok(Relocated::Unmapped);
+        };
         if loc.legs().all(|l| l.slab_id == dest) {
             return Ok(Relocated::AlreadyThere);
         }
@@ -2147,13 +2370,16 @@ impl ThinVolumeHandle {
         }
 
         let shared = loc.ref_count > 1;
-        let data = self.read_full_with_cache(vext_idx, &loc, false).await.ok_or_else(|| {
-            DriveError::Other(anyhow::anyhow!(
-                "extent {vext_idx} of volume {} could not be read, so it is not \
+        let data = self
+            .read_full_with_cache(vext_idx, &loc, false)
+            .await
+            .ok_or_else(|| {
+                DriveError::Other(anyhow::anyhow!(
+                    "extent {vext_idx} of volume {} could not be read, so it is not \
                  going to be relocated",
-                self.id
-            ))
-        })?;
+                    self.id
+                ))
+            })?;
 
         // Allocate on the destination specifically — this is a placement
         // decision the caller has already made, not one to re-derive here.
@@ -2161,9 +2387,14 @@ impl ThinVolumeHandle {
             let mut reg = self.registry.write().await;
             let generation = loc.generation + 1;
             let slab = reg.get_mut(&dest).ok_or_else(|| {
-                DriveError::Other(anyhow::anyhow!("destination slab {} is not attached", dest.0))
+                DriveError::Other(anyhow::anyhow!(
+                    "destination slab {} is not attached",
+                    dest.0
+                ))
             })?;
-            let slot = slab.allocate_deferred(self.id, vext_idx, generation).await?;
+            let slot = slab
+                .allocate_deferred(self.id, vext_idx, generation)
+                .await?;
             reg.reserve(dest, slot);
             Leg::new(dest, slot)
         };
@@ -2191,7 +2422,11 @@ impl ThinVolumeHandle {
         self.finish_frees(fins).await;
         self.sync_refs(&synced).await;
 
-        Ok(if shared { Relocated::Copied } else { Relocated::Moved })
+        Ok(if shared {
+            Relocated::Copied
+        } else {
+            Relocated::Moved
+        })
     }
 
     /// COW: copy old slot data to new slot(s), write new data, update GEM,
@@ -2223,7 +2458,8 @@ impl ThinVolumeHandle {
                 let (s, i) = self.allocate_slot(&mut reg, vext_idx, generation).await?;
                 vec![Leg::new(s, i)]
             } else {
-                self.allocate_legs(&mut reg, vext_idx, policy, generation).await?
+                self.allocate_legs(&mut reg, vext_idx, policy, generation)
+                    .await?
             }
         };
 
@@ -2232,7 +2468,8 @@ impl ThinVolumeHandle {
         // Failing here leaves the slot allocated but never mapped — a genuine
         // orphan. Drop the reservation on the way out so the collector is
         // free to reclaim it, rather than pinning it for the process lifetime.
-        let results = futures_util::future::join_all(legs.iter().map(|l| self.write_leg(*l, 0, &data))).await;
+        let results =
+            futures_util::future::join_all(legs.iter().map(|l| self.write_leg(*l, 0, &data))).await;
         let mut good = Vec::new();
         let mut bad = Vec::new();
         for (leg, r) in legs.iter().zip(results) {
@@ -2269,7 +2506,8 @@ impl ThinVolumeHandle {
             for l in &good {
                 reg.commit(l.slab_id, l.slot_idx);
             }
-            self.release_held(&mut reg, old_loc.legs(), "copy-on-write").await
+            self.release_held(&mut reg, old_loc.legs(), "copy-on-write")
+                .await
         };
         self.finish_frees(fins).await;
         self.sync_refs(&synced).await;
@@ -2292,7 +2530,10 @@ impl ThinVolumeHandle {
         }
         let tables: Vec<_> = {
             let reg = self.registry.read().await;
-            by_slab.into_iter().filter_map(|(s, idx)| reg.get(&s).map(|slab| (slab.table(), idx))).collect()
+            by_slab
+                .into_iter()
+                .filter_map(|(s, idx)| reg.get(&s).map(|slab| (slab.table(), idx)))
+                .collect()
         };
         for (t, idx) in tables {
             t.prefetch(idx).await;
@@ -2312,23 +2553,34 @@ impl ThinVolumeHandle {
         reg: &mut SlabRegistry,
         legs: impl IntoIterator<Item = Leg>,
         what: &str,
-    ) -> (Vec<(Leg, u32, Option<(VolumeId, u64)>)>, Vec<crate::drive::slab::FreeFinisher>) {
+    ) -> (
+        Vec<(Leg, u32, Option<(VolumeId, u64)>)>,
+        Vec<crate::drive::slab::FreeFinisher>,
+    ) {
         let mut synced = Vec::new();
         let mut fins = Vec::new();
         for leg in legs {
-            let Some(slab) = reg.get_mut(&leg.slab_id) else { continue };
+            let Some(slab) = reg.get_mut(&leg.slab_id) else {
+                continue;
+            };
             match slab.dec_ref_batch_deferred(&[leg.slot_idx], None).await {
                 Ok((out, fin)) => {
                     if !fin.is_empty() {
                         fins.push(fin);
                     }
                     if out.rejected.is_empty() {
-                        synced.push((leg, slab.shares(leg.slot_idx).await, slab.owner(leg.slot_idx).await));
+                        synced.push((
+                            leg,
+                            slab.shares(leg.slot_idx).await,
+                            slab.owner(leg.slot_idx).await,
+                        ));
                     } else {
                         tracing::warn!(volume = %self.id, slot = leg.slot_idx, "{what} could not release the extent: {:?}", out.rejected);
                     }
                 }
-                Err(e) => tracing::warn!(volume = %self.id, slot = leg.slot_idx, "{what} could not release the extent: {e}"),
+                Err(e) => {
+                    tracing::warn!(volume = %self.id, slot = leg.slot_idx, "{what} could not release the extent: {e}")
+                }
             }
         }
         (synced, fins)
@@ -2370,7 +2622,9 @@ impl ThinVolumeHandle {
     async fn release_extent(&self, vext_idx: u64) -> DriveResult<()> {
         let policy = self.redundancy();
         if let Redundancy::Parity { data, parity } = policy.scheme {
-            return self.release_parity_member(vext_idx, data as usize, parity, &policy).await;
+            return self
+                .release_parity_member(vext_idx, data as usize, parity, &policy)
+                .await;
         }
         let (loc, _held) = self.fenced_lookup(vext_idx).await;
         let Some(loc) = loc else { return Ok(()) };
@@ -2393,7 +2647,12 @@ impl ThinVolumeHandle {
 
     /// Domains of every slot the stripe already uses (data members and
     /// parity legs) plus the volume's failed slabs.
-    async fn stripe_domains(&self, stripe: u64, width: usize, except: Option<u64>) -> Vec<FailureDomain> {
+    async fn stripe_domains(
+        &self,
+        stripe: u64,
+        width: usize,
+        except: Option<u64>,
+    ) -> Vec<FailureDomain> {
         let gem = self.gem.read().await;
         let reg = self.registry.read().await;
         // Only the members that are still there hold a domain: the one being
@@ -2425,10 +2684,16 @@ impl ThinVolumeHandle {
         self.assemble_stripe_with_cache(stripe, width, true).await
     }
 
-    async fn assemble_stripe_with_cache(&self, stripe: u64, width: usize, use_cache: bool) -> DriveResult<Vec<Vec<u8>>> {
+    async fn assemble_stripe_with_cache(
+        &self,
+        stripe: u64,
+        width: usize,
+        use_cache: bool,
+    ) -> DriveResult<Vec<Vec<u8>>> {
         let (locs, group) = {
             let gem = self.gem.read().await;
-            let locs: Vec<Option<ExtentLocation>> = (stripe * width as u64..(stripe + 1) * width as u64)
+            let locs: Vec<Option<ExtentLocation>> = (stripe * width as u64
+                ..(stripe + 1) * width as u64)
                 .map(|v| gem.lookup(self.id, v))
                 .collect();
             (locs, gem.lookup_parity(self.id, stripe).cloned())
@@ -2437,7 +2702,10 @@ impl ThinVolumeHandle {
         for (i, loc) in locs.iter().enumerate() {
             match loc {
                 None => members.push(Some(vec![0u8; self.slot_size as usize])),
-                Some(l) => members.push(self.read_full_with_cache(stripe * width as u64 + i as u64, l, use_cache).await),
+                Some(l) => members.push(
+                    self.read_full_with_cache(stripe * width as u64 + i as u64, l, use_cache)
+                        .await,
+                ),
             }
         }
         if members.iter().all(|m| m.is_some()) {
@@ -2463,15 +2731,24 @@ impl ThinVolumeHandle {
         }
         let refs: Vec<Option<&[u8]>> = legs.iter().map(|l| l.as_deref()).collect();
         let parity = group.as_ref().map(|g| g.legs.len() as u8).unwrap_or(1);
-        stripe::reconstruct_legs(&mut members, &refs, parity, self.slot_size as usize)
-            .map_err(|e| DriveError::Other(anyhow::anyhow!(
-                "stripe {stripe} of volume {} is unrecoverable: {e}", self.id
-            )))?;
+        stripe::reconstruct_legs(&mut members, &refs, parity, self.slot_size as usize).map_err(
+            |e| {
+                DriveError::Other(anyhow::anyhow!(
+                    "stripe {stripe} of volume {} is unrecoverable: {e}",
+                    self.id
+                ))
+            },
+        )?;
         Ok(members.into_iter().map(|m| m.unwrap()).collect())
     }
 
     /// Write the parity legs of a stripe from scratch, to `legs`.
-    async fn write_parity_full(&self, members: &[Vec<u8>], parity: u8, legs: &[Leg]) -> DriveResult<()> {
+    async fn write_parity_full(
+        &self,
+        members: &[Vec<u8>],
+        parity: u8,
+        legs: &[Leg],
+    ) -> DriveResult<()> {
         let refs: Vec<Option<&[u8]>> = members.iter().map(|m| Some(m.as_slice())).collect();
         let bufs = stripe::compute_parity(&refs, self.slot_size as usize, parity);
         for (leg, buf) in legs.iter().zip(bufs.iter()) {
@@ -2499,7 +2776,16 @@ impl ThinVolumeHandle {
             let mut reg = self.registry.write().await;
             let mut taken = taken;
             for i in 0..parity {
-                match self.allocate_apart(&mut reg, parity_vext(i, stripe), &taken, &policy.spread, generation).await {
+                match self
+                    .allocate_apart(
+                        &mut reg,
+                        parity_vext(i, stripe),
+                        &taken,
+                        &policy.spread,
+                        generation,
+                    )
+                    .await
+                {
                     Ok(leg) => {
                         taken.push(reg.domain_of(&leg.slab_id));
                         legs.push(leg);
@@ -2534,7 +2820,10 @@ impl ThinVolumeHandle {
                 reg.commit(l.slab_id, l.slot_idx);
             }
             match old {
-                Some(old) => self.release_held(&mut reg, old.legs.iter().copied(), "shared parity").await,
+                Some(old) => {
+                    self.release_held(&mut reg, old.legs.iter().copied(), "shared parity")
+                        .await
+                }
                 None => (Vec::new(), Vec::new()),
             }
         };
@@ -2544,7 +2833,13 @@ impl ThinVolumeHandle {
     }
 
     /// Fold a member's change into the stripe's parity in place.
-    async fn update_parity(&self, group: &ParityGroup, member_idx: usize, off: u64, delta: &[u8]) -> DriveResult<()> {
+    async fn update_parity(
+        &self,
+        group: &ParityGroup,
+        member_idx: usize,
+        off: u64,
+        delta: &[u8],
+    ) -> DriveResult<()> {
         let mut wrote = 0usize;
         let parity = group.legs.len() as u8;
         for (i, leg) in group.legs.iter().enumerate() {
@@ -2607,7 +2902,10 @@ impl ThinVolumeHandle {
 
         let (loc, group) = {
             let gem = self.gem.read().await;
-            (gem.lookup(self.id, vext), gem.lookup_parity(self.id, stripe).cloned())
+            (
+                gem.lookup(self.id, vext),
+                gem.lookup_parity(self.id, stripe).cloned(),
+            )
         };
 
         // 1. The data member: old content over the written range, new slot
@@ -2636,7 +2934,21 @@ impl ThinVolumeHandle {
                     let members = self.assemble_stripe(stripe, width).await?;
                     let full = members[member_idx].clone();
                     let old = full[range.clone()].to_vec();
-                    (old, Some(self.replace_member_slot(vext, stripe, width, policy, l, full, Some((off, buf))).await?))
+                    (
+                        old,
+                        Some(
+                            self.replace_member_slot(
+                                vext,
+                                stripe,
+                                width,
+                                policy,
+                                l,
+                                full,
+                                Some((off, buf)),
+                            )
+                            .await?,
+                        ),
+                    )
                 }
             }
             Some(l) => {
@@ -2648,7 +2960,21 @@ impl ThinVolumeHandle {
                 }
                 let full = full.unwrap();
                 let old = full[range.clone()].to_vec();
-                (old, Some(self.replace_member_slot(vext, stripe, width, policy, l, full, Some((off, buf))).await?))
+                (
+                    old,
+                    Some(
+                        self.replace_member_slot(
+                            vext,
+                            stripe,
+                            width,
+                            policy,
+                            l,
+                            full,
+                            Some((off, buf)),
+                        )
+                        .await?,
+                    ),
+                )
             }
         };
 
@@ -2671,7 +2997,11 @@ impl ThinVolumeHandle {
                 }
                 {
                     let mut gem = self.gem.write().await;
-                    gem.insert(self.id, vext, ExtentLocation::new(leg.slab_id, leg.slot_idx));
+                    gem.insert(
+                        self.id,
+                        vext,
+                        ExtentLocation::new(leg.slab_id, leg.slot_idx),
+                    );
                 }
                 self.commit_legs(&[leg]).await;
             }
@@ -2686,7 +3016,8 @@ impl ThinVolumeHandle {
             Some(g) if g.ref_count == 1 => self.update_parity(&g, member_idx, off, &delta).await,
             other => {
                 let members = self.assemble_stripe(stripe, width).await?;
-                self.cow_parity_group(stripe, width, parity, policy, other.as_ref(), &members).await
+                self.cow_parity_group(stripe, width, parity, policy, other.as_ref(), &members)
+                    .await
             }
         }
     }
@@ -2711,7 +3042,8 @@ impl ThinVolumeHandle {
         let taken = self.stripe_domains(stripe, width, Some(vext)).await;
         let leg = {
             let mut reg = self.registry.write().await;
-            self.allocate_apart(&mut reg, vext, &taken, &policy.spread, old.generation + 1).await?
+            self.allocate_apart(&mut reg, vext, &taken, &policy.spread, old.generation + 1)
+                .await?
         };
         if let Err(e) = self.write_leg(leg, 0, &full).await {
             self.give_back(&[leg]).await;
@@ -2727,7 +3059,8 @@ impl ThinVolumeHandle {
         let (synced, fins) = {
             let mut reg = self.registry.write().await;
             reg.commit(leg.slab_id, leg.slot_idx);
-            self.release_held(&mut reg, old.legs(), "replaced member").await
+            self.release_held(&mut reg, old.legs(), "replaced member")
+                .await
         };
         self.finish_frees(fins).await;
         self.sync_refs(&synced).await;
@@ -2735,14 +3068,23 @@ impl ThinVolumeHandle {
     }
 
     /// Unmap one member of a parity volume, keeping the stripe's parity true.
-    async fn release_parity_member(&self, vext: u64, width: usize, parity: u8, policy: &RedundancyPolicy) -> DriveResult<()> {
+    async fn release_parity_member(
+        &self,
+        vext: u64,
+        width: usize,
+        parity: u8,
+        policy: &RedundancyPolicy,
+    ) -> DriveResult<()> {
         let stripe = vext / width as u64;
         let member_idx = (vext % width as u64) as usize;
         let _s = self.shard(stripe).lock().await;
         let _f = self.fenced_stripe(stripe, width).await;
         let (loc, group) = {
             let gem = self.gem.read().await;
-            (gem.lookup(self.id, vext), gem.lookup_parity(self.id, stripe).cloned())
+            (
+                gem.lookup(self.id, vext),
+                gem.lookup_parity(self.id, stripe).cloned(),
+            )
         };
         let Some(loc) = loc else { return Ok(()) };
         // Its parity changes below: marked first, as a write's is (#708).
@@ -2765,7 +3107,8 @@ impl ThinVolumeHandle {
 
         let any_left = {
             let gem = self.gem.read().await;
-            (stripe * width as u64..(stripe + 1) * width as u64).any(|v| gem.lookup(self.id, v).is_some())
+            (stripe * width as u64..(stripe + 1) * width as u64)
+                .any(|v| gem.lookup(self.id, v).is_some())
         };
         match group {
             None => Ok(()),
@@ -2776,7 +3119,8 @@ impl ThinVolumeHandle {
                 }
                 let (_, fins) = {
                     let mut reg = self.registry.write().await;
-                    self.release_held(&mut reg, g.legs.iter().copied(), "an empty stripe's parity").await
+                    self.release_held(&mut reg, g.legs.iter().copied(), "an empty stripe's parity")
+                        .await
                 };
                 self.finish_frees(fins).await;
                 Ok(())
@@ -2785,7 +3129,8 @@ impl ThinVolumeHandle {
             Some(g) => {
                 let mut members = members;
                 members[member_idx] = vec![0u8; self.slot_size as usize];
-                self.cow_parity_group(stripe, width, parity, policy, Some(&g), &members).await
+                self.cow_parity_group(stripe, width, parity, policy, Some(&g), &members)
+                    .await
             }
         }
     }
@@ -2801,8 +3146,15 @@ impl ThinVolumeHandle {
             let gem = self.gem.read().await;
             if let Some(c) = gem.cold(&self.id) {
                 let reg = self.registry.read().await;
-                if c.slabs.iter().all(|s| reg.get(s).is_some() && !self.is_failed(*s)) {
-                    let cached = self.last_health.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if c.slabs
+                    .iter()
+                    .all(|s| reg.get(s).is_some() && !self.is_failed(*s))
+                {
+                    let cached = self
+                        .last_health
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if let Some(h) = cached.filter(|h| h.failed_slabs == self.failed_slabs()) {
                         return h;
                     }
@@ -2823,12 +3175,16 @@ impl ThinVolumeHandle {
             let gem = self.gem.read().await;
             gem.get_volume_map(&self.id).cloned()
         };
-        let slab_ids: std::collections::HashSet<_> = map.as_ref()
+        let slab_ids: std::collections::HashSet<_> = map
+            .as_ref()
             .map(|m| m.all_legs().map(|leg| leg.slab_id).collect())
             .unwrap_or_default();
         let present_slabs: std::collections::HashSet<_> = {
             let reg = self.registry.read().await;
-            slab_ids.into_iter().filter(|id| reg.get(id).is_some() && !self.is_failed(*id)).collect()
+            slab_ids
+                .into_iter()
+                .filter(|id| reg.get(id).is_some() && !self.is_failed(*id))
+                .collect()
         };
         let present = |leg: &Leg| present_slabs.contains(&leg.slab_id);
         let mut h = VolumeHealth {
@@ -2856,13 +3212,19 @@ impl ThinVolumeHandle {
                 }
                 for (stripe, g) in &map.parity {
                     h.legs_expected += parity as usize;
-                    let missing_parity = parity as usize - g.legs.iter().filter(|l| present(l)).count().min(parity as usize);
+                    let missing_parity = parity as usize
+                        - g.legs
+                            .iter()
+                            .filter(|l| present(l))
+                            .count()
+                            .min(parity as usize);
                     h.legs_missing += missing_parity;
                     let missing_data = stripes.get(stripe).copied().unwrap_or(0);
                     if missing_data > parity as usize - missing_parity {
                         h.unreadable += 1;
                     }
-                    margin = margin.min((parity as usize).saturating_sub(missing_parity + missing_data));
+                    margin =
+                        margin.min((parity as usize).saturating_sub(missing_parity + missing_data));
                 }
                 // Stripes with missing data and no group at all.
                 for (stripe, missing_data) in &stripes {
@@ -2871,7 +3233,11 @@ impl ThinVolumeHandle {
                     }
                 }
                 // A stripe with no group has no parity to lose.
-                if map.extents.keys().any(|v| !map.parity.contains_key(&(v / data as u64))) {
+                if map
+                    .extents
+                    .keys()
+                    .any(|v| !map.parity.contains_key(&(v / data as u64)))
+                {
                     margin = 0;
                 }
                 h.margin = margin;
@@ -2913,7 +3279,12 @@ impl ThinVolumeHandle {
         if let Err(e) = self.resident().await {
             tracing::error!("{e}");
         }
-        let mut report = self.resync_with(&ResyncOptions { verify, ..Default::default() }).await;
+        let mut report = self
+            .resync_with(&ResyncOptions {
+                verify,
+                ..Default::default()
+            })
+            .await;
         let owed = std::mem::take(&mut report.owed);
         self.release_slots(&owed).await;
         report
@@ -2948,7 +3319,10 @@ impl ThinVolumeHandle {
     /// one sweep of every map that names them.
     pub async fn resync_with(&self, opts: &ResyncOptions) -> ResyncReport {
         if let Some(why) = self.refused() {
-            return ResyncReport { errors: vec![why.to_string()], ..Default::default() };
+            return ResyncReport {
+                errors: vec![why.to_string()],
+                ..Default::default()
+            };
         }
         if let Err(e) = self.resident().await {
             tracing::error!("{e}");
@@ -2958,7 +3332,10 @@ impl ThinVolumeHandle {
         let _pin = match super::gem::pin_resident(&self.gem).await {
             Ok(p) => Some(p),
             Err(e) => {
-                tracing::error!("volume {}: loading extent maps for a resync: {e}", self.id.0);
+                tracing::error!(
+                    "volume {}: loading extent maps for a resync: {e}",
+                    self.id.0
+                );
                 None
             }
         };
@@ -2966,7 +3343,8 @@ impl ThinVolumeHandle {
         let mut report = ResyncReport::default();
         match policy.scheme {
             Redundancy::Parity { data, parity } => {
-                self.resync_parity(&policy, data as usize, parity, opts, &mut report).await
+                self.resync_parity(&policy, data as usize, parity, opts, &mut report)
+                    .await
             }
             _ => self.resync_mirror(&policy, opts, &mut report).await,
         }
@@ -2979,7 +3357,11 @@ impl ThinVolumeHandle {
                 .unwrap_or_default()
         };
         let mut failed = self.failed.write().unwrap();
-        let cleared: Vec<SlabId> = failed.iter().filter(|s| !still_used.contains(s)).copied().collect();
+        let cleared: Vec<SlabId> = failed
+            .iter()
+            .filter(|s| !still_used.contains(s))
+            .copied()
+            .collect();
         for s in &cleared {
             failed.remove(s);
         }
@@ -2988,12 +3370,21 @@ impl ThinVolumeHandle {
     }
 
     fn cancelled(opts: &ResyncOptions) -> bool {
-        opts.cancel.as_ref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
+        opts.cancel
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
     }
 
     /// Fold one unit's outcome into the report, handing owed slots to the
     /// checkpoint once enough have piled up.
-    async fn absorb(&self, report: &mut ResyncReport, deferred: &mut Vec<Deferred>, out: UnitOutcome, opts: &ResyncOptions) {
+    async fn absorb(
+        &self,
+        report: &mut ResyncReport,
+        deferred: &mut Vec<Deferred>,
+        out: UnitOutcome,
+        opts: &ResyncOptions,
+    ) {
         report.legs_rebuilt += out.rebuilt;
         report.legs_added += out.added;
         report.legs_dropped += out.dropped;
@@ -3014,10 +3405,20 @@ impl ThinVolumeHandle {
 
     /// Slabs attached right now, read once rather than per extent.
     async fn attached_slabs(&self) -> HashSet<SlabId> {
-        self.registry.read().await.iter().map(|(id, _)| *id).collect()
+        self.registry
+            .read()
+            .await
+            .iter()
+            .map(|(id, _)| *id)
+            .collect()
     }
 
-    async fn resync_mirror(&self, policy: &RedundancyPolicy, opts: &ResyncOptions, report: &mut ResyncReport) {
+    async fn resync_mirror(
+        &self,
+        policy: &RedundancyPolicy,
+        opts: &ResyncOptions,
+        report: &mut ResyncReport,
+    ) {
         use futures_util::stream::StreamExt;
         let copies = policy.scheme.copies();
         // Only the extents that need something: a leg off a trusted slab, or
@@ -3030,7 +3431,9 @@ impl ThinVolumeHandle {
                 .map(|it| {
                     it.filter(|(_, l)| {
                         l.leg_count() != copies
-                            || l.legs().any(|leg| !attached.contains(&leg.slab_id) || self.is_failed(leg.slab_id))
+                            || l.legs().any(|leg| {
+                                !attached.contains(&leg.slab_id) || self.is_failed(leg.slab_id)
+                            })
                     })
                     .map(|(v, _)| v)
                     .collect()
@@ -3060,11 +3463,16 @@ impl ThinVolumeHandle {
                 self.give_back(&[d.new]).await;
             }
         }
-
     }
 
     /// One extent of a mirrored (or unreplicated) volume, under its lock.
-    async fn mirror_extent(&self, vext: u64, copies: usize, policy: &RedundancyPolicy, opts: &ResyncOptions) -> UnitOutcome {
+    async fn mirror_extent(
+        &self,
+        vext: u64,
+        copies: usize,
+        policy: &RedundancyPolicy,
+        opts: &ResyncOptions,
+    ) -> UnitOutcome {
         let mut out = UnitOutcome::default();
         if Self::cancelled(opts) {
             return out;
@@ -3084,7 +3492,8 @@ impl ThinVolumeHandle {
         };
         let (healthy, missing): (Vec<Leg>, Vec<Leg>) = {
             let reg = self.registry.read().await;
-            loc.legs().partition(|l| reg.get(&l.slab_id).is_some() && !self.is_failed(l.slab_id))
+            loc.legs()
+                .partition(|l| reg.get(&l.slab_id).is_some() && !self.is_failed(l.slab_id))
         };
         if healthy.is_empty() {
             out.unrecoverable += 1;
@@ -3115,7 +3524,8 @@ impl ThinVolumeHandle {
                 // `free` retires the entire slot. A map that still needs
                 // it as its only leg keeps ownership after this drop.
                 let named = gem.count_naming(&removed.iter().copied().collect());
-                out.owed.extend(removed.into_iter().filter(|leg| !named.contains_key(leg)));
+                out.owed
+                    .extend(removed.into_iter().filter(|leg| !named.contains_key(leg)));
             }
             return out;
         }
@@ -3125,14 +3535,19 @@ impl ThinVolumeHandle {
             // A replacement can be published in every map sharing this leg,
             // including a sealed golden even when this handle is a writable
             // clone. Rebuild only from the device's current bytes.
-            if self.read_leg_with_cache(*leg, 0, &mut data, false).await.is_ok() {
+            if self
+                .read_leg_with_cache(*leg, 0, &mut data, false)
+                .await
+                .is_ok()
+            {
                 got = true;
                 break;
             }
         }
         if !got {
             out.unrecoverable += 1;
-            out.errors.push(format!("extent {vext}: every leg failed to read"));
+            out.errors
+                .push(format!("extent {vext}: every leg failed to read"));
             return out;
         }
         let mut taken: Vec<FailureDomain> = {
@@ -3142,12 +3557,19 @@ impl ThinVolumeHandle {
         let exclusive = loc.ref_count <= 1;
         // Shared (a golden and its clones): the new legs are the owner's of
         // the slot they copy (#760), whichever sharer is resynced.
-        let owner = if exclusive { (self.id, vext) } else { self.leg_owner(&healthy).await.unwrap_or((self.id, vext)) };
+        let owner = if exclusive {
+            (self.id, vext)
+        } else {
+            self.leg_owner(&healthy).await.unwrap_or((self.id, vext))
+        };
         let mut old_iter = missing.into_iter();
         for _ in 0..want_new {
             let new = {
                 let mut reg = self.registry.write().await;
-                match self.allocate_apart_as(&mut reg, owner, &taken, &policy.spread, loc.generation).await {
+                match self
+                    .allocate_apart_as(&mut reg, owner, &taken, &policy.spread, loc.generation)
+                    .await
+                {
                     Ok(l) => {
                         taken.push(reg.domain_of(&l.slab_id));
                         l
@@ -3160,7 +3582,8 @@ impl ThinVolumeHandle {
             };
             if let Err(e) = self.write_leg(new, 0, &data).await {
                 self.give_back(&[new]).await;
-                out.errors.push(format!("extent {vext}: rebuilt leg failed to write: {e}"));
+                out.errors
+                    .push(format!("extent {vext}: rebuilt leg failed to write: {e}"));
                 self.mark_failed(new.slab_id, &e);
                 continue;
             }
@@ -3169,12 +3592,21 @@ impl ThinVolumeHandle {
             // then let commit_legs write the table after all global guards.
             if let Err(e) = self.carry_rebuilt_shares(new, loc.ref_count).await {
                 self.give_back(&[new]).await;
-                out.errors.push(format!("extent {vext}: rebuilt share count: {e}"));
+                out.errors
+                    .push(format!("extent {vext}: rebuilt share count: {e}"));
                 continue;
             }
             let old = old_iter.next();
             if !exclusive {
-                out.deferred.push(Deferred { unit: vext, vext, parity: false, old, beside: healthy[0], new, shares: loc.ref_count.max(1) });
+                out.deferred.push(Deferred {
+                    unit: vext,
+                    vext,
+                    parity: false,
+                    old,
+                    beside: healthy[0],
+                    new,
+                    shares: loc.ref_count.max(1),
+                });
                 continue;
             }
             // Ours alone: publish now, while the lock keeps writes out.
@@ -3204,11 +3636,16 @@ impl ThinVolumeHandle {
     }
 
     async fn carry_rebuilt_shares(&self, leg: Leg, shares: u32) -> DriveResult<()> {
-        if shares <= 1 { return Ok(()); }
+        if shares <= 1 {
+            return Ok(());
+        }
         let mut reg = self.registry.write().await;
-        let slab = reg.get_mut(&leg.slab_id).ok_or_else(||
-            DriveError::Other(anyhow::anyhow!("destination slab {} left during rebuild", leg.slab_id.0))
-        )?;
+        let slab = reg.get_mut(&leg.slab_id).ok_or_else(|| {
+            DriveError::Other(anyhow::anyhow!(
+                "destination slab {} left during rebuild",
+                leg.slab_id.0
+            ))
+        })?;
         slab.carry_shares_pending(leg.slot_idx, shares)
     }
 
@@ -3217,7 +3654,11 @@ impl ThinVolumeHandle {
     /// have been written in place, so the copy is current. One that became
     /// ours alone meanwhile may have been, so its new leg is given back and
     /// its extent (or stripe) is returned to be done again.
-    async fn publish_deferred(&self, deferred: Vec<Deferred>, report: &mut ResyncReport) -> Vec<u64> {
+    async fn publish_deferred(
+        &self,
+        deferred: Vec<Deferred>,
+        report: &mut ResyncReport,
+    ) -> Vec<u64> {
         if deferred.is_empty() {
             return Vec::new();
         }
@@ -3238,14 +3679,17 @@ impl ThinVolumeHandle {
             for d in deferred {
                 raised.insert(d.new, d.shares);
                 let still_shared = if d.parity {
-                    gem.lookup_parity(self.id, d.vext)
-                        .map(|g| g.ref_count > 1 && d.old.map(|o| g.legs.contains(&o)).unwrap_or(false))
+                    gem.lookup_parity(self.id, d.vext).map(|g| {
+                        g.ref_count > 1 && d.old.map(|o| g.legs.contains(&o)).unwrap_or(false)
+                    })
                 } else {
                     gem.lookup(self.id, d.vext).map(|l| {
                         l.ref_count > 1
                             && match d.old {
                                 Some(o) => l.legs().any(|x| x == o),
-                                None => l.legs().any(|x| x == d.beside) && !l.legs().any(|x| x == d.new),
+                                None => {
+                                    l.legs().any(|x| x == d.beside) && !l.legs().any(|x| x == d.new)
+                                }
                             }
                     })
                 };
@@ -3273,7 +3717,11 @@ impl ThinVolumeHandle {
             // clone taken since shares it too (#760: pvetest3's root, cloned
             // while the system legs were laid). Counted now, under the lock
             // that published it, and the slot set to that.
-            let new_legs: HashSet<Leg> = moves.values().copied().chain(adds.iter().map(|(_, n)| *n)).collect();
+            let new_legs: HashSet<Leg> = moves
+                .values()
+                .copied()
+                .chain(adds.iter().map(|(_, n)| *n))
+                .collect();
             let named = gem.count_naming(&new_legs);
             for leg in &new_legs {
                 let want = named.get(leg).copied().unwrap_or(0);
@@ -3283,11 +3731,17 @@ impl ThinVolumeHandle {
                 }
             }
         }
-        let published: Vec<Leg> = moves.values().copied().chain(adds.iter().map(|(_, n)| *n)).collect();
+        let published: Vec<Leg> = moves
+            .values()
+            .copied()
+            .chain(adds.iter().map(|(_, n)| *n))
+            .collect();
         if !adjusted.is_empty() {
             let mut reg = self.registry.write().await;
             for (leg, want) in &adjusted {
-                let Some(s) = reg.get_mut(&leg.slab_id) else { continue };
+                let Some(s) = reg.get_mut(&leg.slab_id) else {
+                    continue;
+                };
                 if let Err(e) = s.set_pending_shares(leg.slot_idx, *want) {
                     tracing::warn!(volume = %self.id, slab = %leg.slab_id, slot = leg.slot_idx, "a new leg's share count not set to its maps: {e}");
                 }
@@ -3304,7 +3758,14 @@ impl ThinVolumeHandle {
         redo
     }
 
-    async fn resync_parity(&self, policy: &RedundancyPolicy, width: usize, parity: u8, opts: &ResyncOptions, report: &mut ResyncReport) {
+    async fn resync_parity(
+        &self,
+        policy: &RedundancyPolicy,
+        width: usize,
+        parity: u8,
+        opts: &ResyncOptions,
+        report: &mut ResyncReport,
+    ) {
         use futures_util::stream::StreamExt;
         let attached = self.attached_slabs().await;
         let map = {
@@ -3323,7 +3784,11 @@ impl ThinVolumeHandle {
                 }
             }
             for (st, g) in &map.parity {
-                if g.legs.iter().any(bad) || g.legs.len() < parity as usize || g.data_width == 0 || opts.verify {
+                if g.legs.iter().any(bad)
+                    || g.legs.len() < parity as usize
+                    || g.data_width == 0
+                    || opts.verify
+                {
                     s.insert(*st);
                 }
             }
@@ -3352,7 +3817,9 @@ impl ThinVolumeHandle {
         }
         let redo = self.publish_deferred(deferred, report).await;
         for stripe in redo {
-            let out = self.parity_stripe(stripe, width, parity, policy, opts).await;
+            let out = self
+                .parity_stripe(stripe, width, parity, policy, opts)
+                .await;
             let mut none = Vec::new();
             self.absorb(report, &mut none, out, opts).await;
             for d in none {
@@ -3362,7 +3829,14 @@ impl ThinVolumeHandle {
     }
 
     /// One stripe of a parity volume, under its lock.
-    async fn parity_stripe(&self, stripe: u64, width: usize, parity: u8, policy: &RedundancyPolicy, opts: &ResyncOptions) -> UnitOutcome {
+    async fn parity_stripe(
+        &self,
+        stripe: u64,
+        width: usize,
+        parity: u8,
+        policy: &RedundancyPolicy,
+        opts: &ResyncOptions,
+    ) -> UnitOutcome {
         let mut out = UnitOutcome::default();
         if Self::cancelled(opts) {
             return out;
@@ -3386,11 +3860,15 @@ impl ThinVolumeHandle {
         // Data legs on missing/failed slabs: rewrite onto fresh ones.
         for (i, member) in members.iter().enumerate() {
             let vext = stripe * width as u64 + i as u64;
-            let loc = { let gem = self.gem.read().await; gem.lookup(self.id, vext) };
+            let loc = {
+                let gem = self.gem.read().await;
+                gem.lookup(self.id, vext)
+            };
             let Some(loc) = loc else { continue };
             let usable = {
                 let reg = self.registry.read().await;
-                loc.legs().any(|l| reg.get(&l.slab_id).is_some() && !self.is_failed(l.slab_id))
+                loc.legs()
+                    .any(|l| reg.get(&l.slab_id).is_some() && !self.is_failed(l.slab_id))
             };
             if usable {
                 continue;
@@ -3398,7 +3876,10 @@ impl ThinVolumeHandle {
             let taken = self.stripe_domains(stripe, width, Some(vext)).await;
             let new = {
                 let mut reg = self.registry.write().await;
-                match self.allocate_apart(&mut reg, vext, &taken, &policy.spread, loc.generation).await {
+                match self
+                    .allocate_apart(&mut reg, vext, &taken, &policy.spread, loc.generation)
+                    .await
+                {
                     Ok(l) => l,
                     Err(e) => {
                         out.errors.push(format!("stripe {stripe} member {i}: {e}"));
@@ -3415,13 +3896,28 @@ impl ThinVolumeHandle {
             if loc.ref_count > 1 {
                 if let Err(e) = self.carry_rebuilt_shares(new, loc.ref_count).await {
                     self.give_back(&[new]).await;
-                    out.errors.push(format!("stripe {stripe} member {i}: rebuilt share count: {e}"));
+                    out.errors.push(format!(
+                        "stripe {stripe} member {i}: rebuilt share count: {e}"
+                    ));
                     continue;
                 }
-                out.deferred.push(Deferred { unit: stripe, vext, parity: false, old: Some(loc.primary()), beside: loc.primary(), new, shares: loc.ref_count.max(1) });
+                out.deferred.push(Deferred {
+                    unit: stripe,
+                    vext,
+                    parity: false,
+                    old: Some(loc.primary()),
+                    beside: loc.primary(),
+                    new,
+                    shares: loc.ref_count.max(1),
+                });
                 continue;
             }
-            let ok = { self.gem.write().await.replace_leg(self.id, vext, loc.primary(), new) };
+            let ok = {
+                self.gem
+                    .write()
+                    .await
+                    .replace_leg(self.id, vext, loc.primary(), new)
+            };
             if ok {
                 self.commit_legs(&[new]).await;
                 out.owed.push(loc.primary());
@@ -3431,16 +3927,27 @@ impl ThinVolumeHandle {
             }
         }
         // Parity legs: rebuild the missing, verify the rest if asked.
-        let group = { let gem = self.gem.read().await; gem.lookup_parity(self.id, stripe).cloned() };
+        let group = {
+            let gem = self.gem.read().await;
+            gem.lookup_parity(self.id, stripe).cloned()
+        };
         let refs: Vec<Option<&[u8]>> = members.iter().map(|m| Some(m.as_slice())).collect();
         let want = stripe::compute_parity(&refs, self.slot_size as usize, parity);
         match group {
             None => {
                 // Members exist with no group at all: make one.
-                let any = { let gem = self.gem.read().await; (stripe * width as u64..(stripe + 1) * width as u64).any(|v| gem.lookup(self.id, v).is_some()) };
+                let any = {
+                    let gem = self.gem.read().await;
+                    (stripe * width as u64..(stripe + 1) * width as u64)
+                        .any(|v| gem.lookup(self.id, v).is_some())
+                };
                 if any {
-                    if let Err(e) = self.cow_parity_group(stripe, width, parity, policy, None, &members).await {
-                        out.errors.push(format!("stripe {stripe}: parity could not be created: {e}"));
+                    if let Err(e) = self
+                        .cow_parity_group(stripe, width, parity, policy, None, &members)
+                        .await
+                    {
+                        out.errors
+                            .push(format!("stripe {stripe}: parity could not be created: {e}"));
                     } else {
                         out.rebuilt += parity as usize;
                     }
@@ -3451,9 +3958,14 @@ impl ThinVolumeHandle {
                     // Verification is a repair. A shared parity leg can
                     // belong to a sealed volume, so repair this volume's
                     // private copy and leave the shared physical leg alone.
-                    match self.cow_parity_group(stripe, width, parity, policy, Some(&g), &members).await {
+                    match self
+                        .cow_parity_group(stripe, width, parity, policy, Some(&g), &members)
+                        .await
+                    {
                         Ok(()) => out.verified += g.legs.len(),
-                        Err(e) => out.errors.push(format!("stripe {stripe} shared parity: {e}")),
+                        Err(e) => out
+                            .errors
+                            .push(format!("stripe {stripe} shared parity: {e}")),
                     }
                     return out;
                 }
@@ -3461,7 +3973,11 @@ impl ThinVolumeHandle {
                 let owner_vol: Option<VolumeId> = if g.ref_count > 1 {
                     let present: Vec<Leg> = {
                         let reg = self.registry.read().await;
-                        g.legs.iter().copied().filter(|l| reg.get(&l.slab_id).is_some()).collect()
+                        g.legs
+                            .iter()
+                            .copied()
+                            .filter(|l| reg.get(&l.slab_id).is_some())
+                            .collect()
                     };
                     self.leg_owner(&present).await.map(|(v, _)| v)
                 } else {
@@ -3478,7 +3994,9 @@ impl ThinVolumeHandle {
                         } else if opts.verify {
                             match self.write_leg(*leg, 0, &want[i]).await {
                                 Ok(()) => out.verified += 1,
-                                Err(e) => out.errors.push(format!("stripe {stripe} parity {i}: {e}")),
+                                Err(e) => {
+                                    out.errors.push(format!("stripe {stripe} parity {i}: {e}"))
+                                }
                             }
                         }
                         continue;
@@ -3487,7 +4005,16 @@ impl ThinVolumeHandle {
                     let new = {
                         let mut reg = self.registry.write().await;
                         let owner = (owner_vol.unwrap_or(self.id), parity_vext(i as u8, stripe));
-                        match self.allocate_apart_as(&mut reg, owner, &taken, &policy.spread, g.generation).await {
+                        match self
+                            .allocate_apart_as(
+                                &mut reg,
+                                owner,
+                                &taken,
+                                &policy.spread,
+                                g.generation,
+                            )
+                            .await
+                        {
                             Ok(l) => l,
                             Err(e) => {
                                 out.errors.push(format!("stripe {stripe} parity {i}: {e}"));
@@ -3504,13 +4031,28 @@ impl ThinVolumeHandle {
                     if g.ref_count > 1 {
                         if let Err(e) = self.carry_rebuilt_shares(new, g.ref_count).await {
                             self.give_back(&[new]).await;
-                            out.errors.push(format!("stripe {stripe} parity {i}: rebuilt share count: {e}"));
+                            out.errors.push(format!(
+                                "stripe {stripe} parity {i}: rebuilt share count: {e}"
+                            ));
                             continue;
                         }
-                        out.deferred.push(Deferred { unit: stripe, vext: stripe, parity: true, old: Some(*leg), beside: *leg, new, shares: g.ref_count.max(1) });
+                        out.deferred.push(Deferred {
+                            unit: stripe,
+                            vext: stripe,
+                            parity: true,
+                            old: Some(*leg),
+                            beside: *leg,
+                            new,
+                            shares: g.ref_count.max(1),
+                        });
                         continue;
                     }
-                    let ok = { self.gem.write().await.replace_parity_leg(self.id, stripe, *leg, new) };
+                    let ok = {
+                        self.gem
+                            .write()
+                            .await
+                            .replace_parity_leg(self.id, stripe, *leg, new)
+                    };
                     if ok {
                         self.commit_legs(&[new]).await;
                         out.owed.push(*leg);
@@ -3534,7 +4076,12 @@ impl ThinVolumeHandle {
     }
 
     /// Whole blocks only, which is what everything below this expects.
-    async fn write_blocks(&self, offset: u64, buf: &[u8], visible: (u64, u64)) -> DriveResult<usize> {
+    async fn write_blocks(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        visible: (u64, u64),
+    ) -> DriveResult<usize> {
         self.refuse_if_sealed()?;
         // No snapshot shares a slot between this write's look at its count
         // and its data landing (#367).
@@ -3564,7 +4111,8 @@ impl ThinVolumeHandle {
             let chunk = &buf[buf_start..buf_end];
 
             if let Redundancy::Parity { data, parity } = policy.scheme {
-                self.write_parity_member(vext_idx, off_in_slot, chunk, data, parity, &policy).await?;
+                self.write_parity_member(vext_idx, off_in_slot, chunk, data, parity, &policy)
+                    .await?;
                 bytes_written += to_write as u64;
                 pos += to_write as u64;
                 continue;
@@ -3574,7 +4122,14 @@ impl ThinVolumeHandle {
             // (#776): taken and written together, the slots' writes at once.
             if policy.is_none() && off_in_slot == 0 && remaining_in_buf >= 2 * self.slot_size {
                 let k = (remaining_in_buf / self.slot_size).min(FRESH_RUN as u64);
-                if let Some(n) = self.write_fresh_run(vext_idx, k, &buf[buf_start..buf_start + (k * self.slot_size) as usize]).await? {
+                if let Some(n) = self
+                    .write_fresh_run(
+                        vext_idx,
+                        k,
+                        &buf[buf_start..buf_start + (k * self.slot_size) as usize],
+                    )
+                    .await?
+                {
                     bytes_written += n;
                     pos += n;
                     continue;
@@ -3598,7 +4153,8 @@ impl ThinVolumeHandle {
                 // Exclusively owned: write straight through, no serialisation —
                 // unless the slot is on a slab being emptied (below).
                 Some(loc) if loc.ref_count == 1 && !self.on_leaving_slab(&loc).await => {
-                    self.write_in_place(vext_idx, &loc, off_in_slot, chunk).await?;
+                    self.write_in_place(vext_idx, &loc, off_in_slot, chunk)
+                        .await?;
                 }
                 // Shared, or not yet mapped — the mapping is about to change,
                 // so serialise per volume and re-read it under the lock. The
@@ -3611,17 +4167,22 @@ impl ThinVolumeHandle {
                         // Shared, or owned and on a slab being emptied: the
                         // write goes to a fresh slot with the old data under it.
                         Some(loc) if loc.ref_count > 1 => {
-                            self.cow_write(vext_idx, off_in_slot, chunk, &loc, &policy).await?;
+                            self.cow_write(vext_idx, off_in_slot, chunk, &loc, &policy)
+                                .await?;
                         }
                         Some(loc) if self.on_leaving_slab(&loc).await => {
-                            match self.cow_write(vext_idx, off_in_slot, chunk, &loc, &policy).await {
+                            match self
+                                .cow_write(vext_idx, off_in_slot, chunk, &loc, &policy)
+                                .await
+                            {
                                 // Nowhere else to put it: a slab quarantined
                                 // for its health with no other of its role.
                                 // In place beats refusing the write.
                                 Err(DriveError::NoSpace(why)) => {
                                     tracing::warn!(volume = %self.id, extent = vext_idx,
                                         "no room off a slab being emptied ({why}) — writing in place");
-                                    self.write_in_place(vext_idx, &loc, off_in_slot, chunk).await?;
+                                    self.write_in_place(vext_idx, &loc, off_in_slot, chunk)
+                                        .await?;
                                 }
                                 r => r?,
                             }
@@ -3629,10 +4190,12 @@ impl ThinVolumeHandle {
                         Some(loc) => {
                             // Another writer allocated it, or the sharer went
                             // away, while we waited for the lock.
-                            self.write_in_place(vext_idx, &loc, off_in_slot, chunk).await?;
+                            self.write_in_place(vext_idx, &loc, off_in_slot, chunk)
+                                .await?;
                         }
                         None => {
-                            self.allocate_and_write(vext_idx, off_in_slot, chunk, &policy).await?;
+                            self.allocate_and_write(vext_idx, off_in_slot, chunk, &policy)
+                                .await?;
                         }
                     }
                 }
@@ -3658,7 +4221,8 @@ impl ThinVolumeHandle {
     /// a slot is mapped only once its data is there, and a failed write gives
     /// every slot of the run back, none mapped.
     async fn write_fresh_run(&self, first: u64, k: u64, buf: &[u8]) -> DriveResult<Option<u64>> {
-        let unmapped = |gem: &GlobalExtentMap| (first..first + k).all(|v| gem.lookup(self.id, v).is_none());
+        let unmapped =
+            |gem: &GlobalExtentMap| (first..first + k).all(|v| gem.lookup(self.id, v).is_none());
         if !unmapped(&*self.gem.read().await) {
             return Ok(None);
         }
@@ -3682,7 +4246,9 @@ impl ThinVolumeHandle {
         }
         let slot = self.slot_size as usize;
         let results = futures_util::future::join_all(
-            legs.iter().enumerate().map(|(i, leg)| self.write_fresh(*leg, 0, &buf[i * slot..(i + 1) * slot])),
+            legs.iter()
+                .enumerate()
+                .map(|(i, leg)| self.write_fresh(*leg, 0, &buf[i * slot..(i + 1) * slot])),
         )
         .await;
         if let Some(e) = results.into_iter().find_map(Result::err) {
@@ -3692,7 +4258,11 @@ impl ThinVolumeHandle {
         {
             let mut gem = self.gem.write().await;
             for (i, leg) in legs.iter().enumerate() {
-                gem.insert(self.id, first + i as u64, ExtentLocation::new(leg.slab_id, leg.slot_idx));
+                gem.insert(
+                    self.id,
+                    first + i as u64,
+                    ExtentLocation::new(leg.slab_id, leg.slot_idx),
+                );
             }
         }
         {
@@ -3745,16 +4315,20 @@ impl ThinVolumeHandle {
         let read = self.read_blocks(first, &mut block, true).await?;
         if read != block.len() {
             return Err(DriveError::Other(anyhow::anyhow!(
-                "short padded read at {first}: read {read} of {} bytes", block.len()
+                "short padded read at {first}: read {read} of {} bytes",
+                block.len()
             )));
         }
 
         let at = (offset - first) as usize;
         block[at..at + buf.len()].copy_from_slice(buf);
-        let written = self.write_blocks(first, &block, (offset, buf.len() as u64)).await?;
+        let written = self
+            .write_blocks(first, &block, (offset, buf.len() as u64))
+            .await?;
         if written != block.len() {
             return Err(DriveError::Other(anyhow::anyhow!(
-                "short padded write at {first}: wrote {written} of {} bytes", block.len()
+                "short padded write at {first}: wrote {written} of {} bytes",
+                block.len()
             )));
         }
 
@@ -3764,9 +4338,13 @@ impl ThinVolumeHandle {
         Ok(buf.len())
     }
 
-
     /// Whole blocks only, which is what everything below this expects.
-    async fn read_blocks(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
+    async fn read_blocks(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        use_cache: bool,
+    ) -> DriveResult<usize> {
         let buf_len = buf.len() as u64;
         let mut bytes_read = 0u64;
         let mut pos = offset;
@@ -3783,7 +4361,14 @@ impl ThinVolumeHandle {
 
             // A parity member: the whole stripe fenced (#240).
             if let Redundancy::Parity { data, .. } = self.redundancy().scheme {
-                self.read_parity_member(vext_idx, off_in_slot, &mut buf[buf_start..buf_end], data as usize, use_cache).await?;
+                self.read_parity_member(
+                    vext_idx,
+                    off_in_slot,
+                    &mut buf[buf_start..buf_end],
+                    data as usize,
+                    use_cache,
+                )
+                .await?;
                 bytes_read += to_read as u64;
                 pos += to_read as u64;
                 continue;
@@ -3796,7 +4381,14 @@ impl ThinVolumeHandle {
                 Some(loc) => {
                     // Still read from the appliance: moved first (#411).
                     crate::flowhot::note(&loc);
-                    self.read_extent(vext_idx, &loc, off_in_slot, &mut buf[buf_start..buf_end], use_cache).await?;
+                    self.read_extent(
+                        vext_idx,
+                        &loc,
+                        off_in_slot,
+                        &mut buf[buf_start..buf_end],
+                        use_cache,
+                    )
+                    .await?;
                 }
                 None => {
                     // Unallocated — return zeros
@@ -3829,7 +4421,12 @@ impl ThinVolumeHandle {
     /// Cheap for the same reason: an unmapped extent is answered with zeros
     /// and no device I/O, so widening a read on a volume being formatted costs
     /// a slightly larger `memset` and nothing else.
-    async fn read_padded_to_block(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
+    async fn read_padded_to_block(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        use_cache: bool,
+    ) -> DriveResult<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -3853,12 +4450,21 @@ impl ThinVolumeHandle {
     fn check_range(&self, offset: u64, len: u64) -> DriveResult<()> {
         let capacity = self.capacity_bytes();
         if offset > capacity || len > capacity - offset {
-            return Err(DriveError::OutOfRange { offset, len, capacity });
+            return Err(DriveError::OutOfRange {
+                offset,
+                len,
+                capacity,
+            });
         }
         Ok(())
     }
 
-    async fn read_with_cache(&self, offset: u64, buf: &mut [u8], use_cache: bool) -> DriveResult<usize> {
+    async fn read_with_cache(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        use_cache: bool,
+    ) -> DriveResult<usize> {
         self.check_range(offset, buf.len() as u64)?;
         self.refuse_if_unknown_scheme()?;
         self.resident().await?;
@@ -3871,7 +4477,6 @@ impl ThinVolumeHandle {
             self.read_padded_to_block(offset, buf, use_cache).await
         }
     }
-
 }
 
 #[async_trait]
@@ -3899,11 +4504,21 @@ impl BlockDevice for ThinVolumeHandle {
     /// registry when it is free (an Identify never waits on it), else the
     /// last answer. A volume with parity of its own has its own stripe: none.
     fn write_grid(&self) -> u32 {
-        if self.redundancy.read().unwrap_or_else(|e| e.into_inner()).scheme.is_parity() {
+        if self
+            .redundancy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .scheme
+            .is_parity()
+        {
             return 0;
         }
         if let Ok(reg) = self.registry.try_read() {
-            let g = grid_over(self.slot_size, reg.iter().map(|(_, s)| (s.device().write_grid(), s.data_offset())));
+            let g = grid_over(
+                self.slot_size,
+                reg.iter()
+                    .map(|(_, s)| (s.device().write_grid(), s.data_offset())),
+            );
             self.grid.store(g, Ordering::Relaxed);
         }
         self.grid.load(Ordering::Relaxed)
@@ -3985,7 +4600,8 @@ impl BlockDevice for ThinVolumeHandle {
         };
         let bs = u64::from(self.block_size());
         let n = if offset % bs == 0 && (buf.len() as u64) % bs == 0 {
-            self.write_blocks(offset, buf, (offset, buf.len() as u64)).await?
+            self.write_blocks(offset, buf, (offset, buf.len() as u64))
+                .await?
         } else {
             self.write_padded_to_block(offset, buf).await?
         };
@@ -4008,7 +4624,9 @@ impl BlockDevice for ThinVolumeHandle {
             self.flush().await?;
             return Ok(n);
         }
-        let scope = FuaWrite { needs_flush: std::sync::atomic::AtomicBool::new(false) };
+        let scope = FuaWrite {
+            needs_flush: std::sync::atomic::AtomicBool::new(false),
+        };
         let (n, scope) = FUA_WRITE
             .scope(scope, async {
                 let n = self.write(offset, buf).await;
@@ -4048,7 +4666,13 @@ impl BlockDevice for ThinVolumeHandle {
         };
         let slab_ids: Vec<SlabId> = {
             map.as_ref()
-                .map(|m| m.all_legs().map(|l| l.slab_id).collect::<HashSet<_>>().into_iter().collect())
+                .map(|m| {
+                    m.all_legs()
+                        .map(|l| l.slab_id)
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .collect()
+                })
                 .unwrap_or_default()
         };
 
@@ -4123,7 +4747,10 @@ impl BlockDevice for ThinVolumeHandle {
         let _mgate = self.mirror_gate.read().await;
         let mirror = self.live_mirror().filter(|m| m.is_live());
         let _locks = match &mirror {
-            Some(m) => m.lock_range(first * self.slot_size, (last - first) * self.slot_size).await,
+            Some(m) => {
+                m.lock_range(first * self.slot_size, (last - first) * self.slot_size)
+                    .await
+            }
             None => Vec::new(),
         };
         // As a write: no snapshot shares a slot between the share check
@@ -4137,11 +4764,21 @@ impl BlockDevice for ThinVolumeHandle {
         // the volume lock; a redundant one uses the extent/stripe shards,
         // which the write path takes *before* the volume lock — so taking
         // the volume lock here would invert the order.
-        let _vol = if policy.is_none() { Some(self.inner.lock().await) } else { None };
+        let _vol = if policy.is_none() {
+            Some(self.inner.lock().await)
+        } else {
+            None
+        };
         let mapped = self.gem.read().await.mapped_in(self.id, first..last);
         let released = self.discard_mapped(mapped.clone(), &policy).await;
         if let Some(m) = &mirror {
-            let still: HashSet<u64> = self.gem.read().await.mapped_in(self.id, first..last).into_iter().collect();
+            let still: HashSet<u64> = self
+                .gem
+                .read()
+                .await
+                .mapped_in(self.id, first..last)
+                .into_iter()
+                .collect();
             let cap = self.capacity_bytes();
             for x in mapped.into_iter().filter(|x| !still.contains(x)) {
                 let at = x * self.slot_size;
@@ -4167,7 +4804,10 @@ impl BlockDevice for ThinVolumeHandle {
         }
         let end = offset + len;
         // Only the mapped extents are visited (#300): the rest read as zero.
-        let mapped = self.gem.read().await.mapped_in(self.id, offset / self.slot_size..(end - 1) / self.slot_size + 1);
+        let mapped = self.gem.read().await.mapped_in(
+            self.id,
+            offset / self.slot_size..(end - 1) / self.slot_size + 1,
+        );
         let zeros = vec![0u8; self.slot_size as usize];
         for vext_idx in mapped {
             let pos = (vext_idx * self.slot_size).max(offset);
@@ -4183,7 +4823,10 @@ impl BlockDevice for ThinVolumeHandle {
     }
 
     fn smart_status(&self) -> DriveResult<SmartData> {
-        Ok(SmartData { healthy: true, ..Default::default() })
+        Ok(SmartData {
+            healthy: true,
+            ..Default::default()
+        })
     }
 }
 
@@ -4194,7 +4837,8 @@ impl ThinVolumeHandle {
         for vext_idx in mapped {
             let shared = {
                 let gem = self.gem.read().await;
-                gem.lookup(self.id, vext_idx).is_some_and(|l| l.ref_count > 1)
+                gem.lookup(self.id, vext_idx)
+                    .is_some_and(|l| l.ref_count > 1)
             };
             if shared {
                 continue;
@@ -4232,14 +4876,28 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BlockDevice for ShortTransfers {
-        fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
-        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
-        fn block_size(&self) -> u32 { self.inner.block_size() }
-        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
-        fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
+        fn id(&self) -> &crate::drive::DeviceId {
+            self.inner.id()
+        }
+        fn capacity_bytes(&self) -> u64 {
+            self.inner.capacity_bytes()
+        }
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn optimal_io_size(&self) -> u32 {
+            self.inner.optimal_io_size()
+        }
+        fn device_type(&self) -> crate::drive::DriveType {
+            self.inner.device_type()
+        }
         async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
             let n = self.inner.read(offset, buf).await?;
-            Ok(if self.mode.load(Ordering::Relaxed) == 1 { n - 1 } else { n })
+            Ok(if self.mode.load(Ordering::Relaxed) == 1 {
+                n - 1
+            } else {
+                n
+            })
         }
         async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
             if self.mode.load(Ordering::Relaxed) == 2 {
@@ -4248,8 +4906,12 @@ mod tests {
                 self.inner.write(offset, buf).await
             }
         }
-        async fn flush(&self) -> DriveResult<()> { self.inner.flush().await }
-        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> { self.inner.discard(offset, len).await }
+        async fn flush(&self) -> DriveResult<()> {
+            self.inner.flush().await
+        }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> {
+            self.inner.discard(offset, len).await
+        }
     }
 
     #[tokio::test]
@@ -4257,37 +4919,54 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let inner: Arc<dyn BlockDevice> = Arc::new(
             FileDevice::open_with_capacity(dir.path().join("thin.bin").to_str().unwrap(), 16 << 20)
-                .await.unwrap(),
+                .await
+                .unwrap(),
         );
-        let short = Arc::new(ShortTransfers { inner, mode: std::sync::atomic::AtomicU8::new(0) });
-        let slab = Slab::format(short.clone(), 1 << 20, StorageTier::Hot).await.unwrap();
+        let short = Arc::new(ShortTransfers {
+            inner,
+            mode: std::sync::atomic::AtomicU8::new(0),
+        });
+        let slab = Slab::format(short.clone(), 1 << 20, StorageTier::Hot)
+            .await
+            .unwrap();
         let mut slabs = SlabRegistry::new();
         slabs.add(slab);
         let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(slabs));
         let gem = Arc::new(crate::lockwatch::TrackedRwLock::new(GlobalExtentMap::new()));
         let volume = ThinVolume::new("short-transfers".into(), 2 << 20, 1 << 20);
-        let handle = ThinVolumeHandle::new(volume, gem.clone(), registry.clone(), PlacementPolicy::default());
+        let handle = ThinVolumeHandle::new(
+            volume,
+            gem.clone(),
+            registry.clone(),
+            PlacementPolicy::default(),
+        );
         // A failed short read marks this handle's only leg unusable. Test the
         // write failure on an independent mapped extent instead.
         let zero_handle = ThinVolumeHandle::new(
             ThinVolume::new("short-zeroing".into(), 2 << 20, 1 << 20),
-            gem, registry, PlacementPolicy::default(),
+            gem,
+            registry,
+            PlacementPolicy::default(),
         );
         handle.write(0, &[0x5a; 4096]).await.unwrap();
         zero_handle.write(0, &[0x5a; 4096]).await.unwrap();
 
         short.mode.store(1, Ordering::Relaxed);
-        let err = handle.write(1, &[0x33; 512]).await.expect_err("short read must fail padded write");
+        let err = handle
+            .write(1, &[0x33; 512])
+            .await
+            .expect_err("short read must fail padded write");
         assert!(err.to_string().contains("short read"), "{err}");
 
         short.mode.store(2, Ordering::Relaxed);
-        let err = zero_handle.write_zeroes(0, 4096).await.expect_err("short write must fail zeroing");
+        let err = zero_handle
+            .write_zeroes(0, 4096)
+            .await
+            .expect_err("short write must fail zeroing");
         assert!(err.to_string().contains("short write"), "{err}");
     }
 
-    async fn setup_test_volume(
-        slot_size: u64,
-    ) -> (Arc<ThinVolumeHandle>, Vec<String>) {
+    async fn setup_test_volume(slot_size: u64) -> (Arc<ThinVolumeHandle>, Vec<String>) {
         let test_id = uuid::Uuid::new_v4().simple().to_string();
         let dir = std::env::temp_dir().join("stormblock-volume-test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -4347,18 +5026,25 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(axum::http::header::RANGE, "bytes=0-4095".parse().unwrap());
         let response = crate::mgmt::api::releases::serve_device(
-            handle.clone(), &headers, "sealed test".into(), "sealed.img".into(),
+            handle.clone(),
+            &headers,
+            "sealed test".into(),
+            "sealed.img".into(),
         );
-        let mut download = tokio::spawn(async move {
-            axum::body::to_bytes(response.into_body(), 4096).await
-        });
+        let mut download =
+            tokio::spawn(async move { axum::body::to_bytes(response.into_body(), 4096).await });
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), &mut download).await.is_err(),
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut download)
+                .await
+                .is_err(),
             "download read through the deletion gate"
         );
         handle.refuse("volume deleted".into());
         drop(deleting);
-        assert!(download.await.unwrap().is_err(), "deleted volume was served");
+        assert!(
+            download.await.unwrap().is_err(),
+            "deleted volume was served"
+        );
         cleanup(&paths);
     }
 
@@ -4368,9 +5054,14 @@ mod tests {
     async fn a_runtime_stopping_marks_no_leg_failed() {
         let (handle, paths) = setup_test_volume(1024 * 1024).await;
         let slab = SlabId::new();
-        let stopping = DriveError::Io(std::io::Error::other("A Tokio 1.x context was found, but it is being shutdown."));
+        let stopping = DriveError::Io(std::io::Error::other(
+            "A Tokio 1.x context was found, but it is being shutdown.",
+        ));
         handle.mark_failed(slab, &stopping);
-        assert!(!handle.is_failed(slab), "a runtime stopping is not a leg failure");
+        assert!(
+            !handle.is_failed(slab),
+            "a runtime stopping is not a leg failure"
+        );
         let media = DriveError::Io(std::io::Error::other("medium error"));
         handle.mark_failed(slab, &media);
         assert!(handle.is_failed(slab), "a media error still marks the leg");
@@ -4396,7 +5087,6 @@ mod tests {
         cleanup(&paths);
     }
 
-
     #[tokio::test]
     async fn a_sub_block_write_is_padded_and_reads_back_exactly() {
         // ext4 writes its superblock at byte 1024. Before this, that reached
@@ -4409,9 +5099,18 @@ mod tests {
 
         let mut back = vec![0xFF_u8; 4096];
         handle.read(0, &mut back).await.unwrap();
-        assert!(back[..1024].iter().all(|&b| b == 0), "padding before must be zeros");
-        assert!(back[1024..2048].iter().all(|&b| b == 0xC3), "the data must survive");
-        assert!(back[2048..].iter().all(|&b| b == 0), "padding after must be zeros");
+        assert!(
+            back[..1024].iter().all(|&b| b == 0),
+            "padding before must be zeros"
+        );
+        assert!(
+            back[1024..2048].iter().all(|&b| b == 0xC3),
+            "the data must survive"
+        );
+        assert!(
+            back[2048..].iter().all(|&b| b == 0),
+            "padding after must be zeros"
+        );
 
         cleanup(&paths);
     }
@@ -4428,9 +5127,18 @@ mod tests {
 
         let mut back = vec![0_u8; 4096];
         handle.read(0, &mut back).await.unwrap();
-        assert!(back[..1024].iter().all(|&b| b == 0xAA), "bytes before must survive");
-        assert!(back[1024..1536].iter().all(|&b| b == 0x55), "the short write must land");
-        assert!(back[1536..].iter().all(|&b| b == 0xAA), "bytes after must survive");
+        assert!(
+            back[..1024].iter().all(|&b| b == 0xAA),
+            "bytes before must survive"
+        );
+        assert!(
+            back[1024..1536].iter().all(|&b| b == 0x55),
+            "the short write must land"
+        );
+        assert!(
+            back[1536..].iter().all(|&b| b == 0xAA),
+            "bytes after must survive"
+        );
 
         cleanup(&paths);
     }
@@ -4450,7 +5158,6 @@ mod tests {
 
         cleanup(&paths);
     }
-
 
     #[tokio::test]
     async fn a_sub_block_read_is_widened_and_returns_exactly_what_was_asked() {
@@ -4534,7 +5241,10 @@ mod tests {
         let mut buf = vec![0u8; 4096];
         handle.read(0, &mut buf).await.unwrap();
         let first = buf[0];
-        assert!((0xB0..0xB8).contains(&first), "unexpected content {first:#x}");
+        assert!(
+            (0xB0..0xB8).contains(&first),
+            "unexpected content {first:#x}"
+        );
         assert!(buf.iter().all(|&b| b == first), "extent must not be torn");
 
         cleanup(&paths);
@@ -4582,8 +5292,16 @@ mod tests {
         let n = handle.write(0, &data).await.unwrap();
         assert_eq!(n, data.len());
 
-        assert_eq!(handle.extent_count().await, 16, "one extent per slot spanned");
-        assert_eq!(handle.allocated().await, 16 * slot, "allocated must track the write");
+        assert_eq!(
+            handle.extent_count().await,
+            16,
+            "one extent per slot spanned"
+        );
+        assert_eq!(
+            handle.allocated().await,
+            16 * slot,
+            "allocated must track the write"
+        );
 
         // And it must read back whole.
         let mut buf = vec![0u8; data.len()];
@@ -4601,9 +5319,16 @@ mod tests {
     async fn fresh_runs_land_each_slot_in_its_place() {
         let slot = 1024 * 1024usize;
         let (handle, paths) = setup_test_volume(slot as u64).await;
-        let pattern = |n: usize, at: usize| -> Vec<u8> { (0..n).map(|i| (((at + i) / 4096) % 251) as u8 ^ 0x5A).collect() };
+        let pattern = |n: usize, at: usize| -> Vec<u8> {
+            (0..n)
+                .map(|i| (((at + i) / 4096) % 251) as u8 ^ 0x5A)
+                .collect()
+        };
         // Extent 3 mapped first, with its own byte at its end.
-        handle.write(3 * slot as u64 + slot as u64 - 4096, &[0xEEu8; 4096]).await.unwrap();
+        handle
+            .write(3 * slot as u64 + slot as u64 - 4096, &[0xEEu8; 4096])
+            .await
+            .unwrap();
         // 20 slots from 0: every run that holds extent 3 (from 0, 1, 2, 3)
         // goes extent by extent; then 4..12 and 12..20 are runs.
         let data = pattern(20 * slot, 0);
@@ -4615,13 +5340,22 @@ mod tests {
         assert!(back == data, "every slot's bytes in its place");
         // Off a slot boundary, across fresh slots: as before.
         let data2 = pattern(3 * slot, 7 * 4096);
-        handle.write(30 * slot as u64 + 7 * 4096, &data2).await.unwrap();
+        handle
+            .write(30 * slot as u64 + 7 * 4096, &data2)
+            .await
+            .unwrap();
         let mut back2 = vec![0u8; data2.len()];
-        handle.read(30 * slot as u64 + 7 * 4096, &mut back2).await.unwrap();
+        handle
+            .read(30 * slot as u64 + 7 * 4096, &mut back2)
+            .await
+            .unwrap();
         assert!(back2 == data2);
         let mut head = vec![1u8; 7 * 4096];
         handle.read(30 * slot as u64, &mut head).await.unwrap();
-        assert!(head.iter().all(|&b| b == 0), "the slot's head reads as zeros");
+        assert!(
+            head.iter().all(|&b| b == 0),
+            "the slot's head reads as zeros"
+        );
         cleanup(&paths);
     }
 
@@ -4633,14 +5367,20 @@ mod tests {
         let (handle, paths) = setup_test_volume(slot).await;
 
         let off = 40 * slot;
-        handle.write(off, &vec![0xBBu8; slot as usize]).await.unwrap();
+        handle
+            .write(off, &vec![0xBBu8; slot as usize])
+            .await
+            .unwrap();
 
         assert_eq!(handle.extent_count().await, 1);
         assert_eq!(handle.allocated().await, slot);
 
         let mut buf = vec![0u8; slot as usize];
         handle.read(off, &mut buf).await.unwrap();
-        assert!(buf.iter().all(|&b| b == 0xBB), "data at a high offset must persist");
+        assert!(
+            buf.iter().all(|&b| b == 0xBB),
+            "data at a high offset must persist"
+        );
 
         cleanup(&paths);
     }
@@ -4652,24 +5392,63 @@ mod tests {
         let block = vec![0x5au8; handle.block_size() as usize];
         let mut read = vec![0u8; block.len()];
 
-        assert!(matches!(handle.write(capacity, &block).await, Err(DriveError::OutOfRange { .. })));
+        assert!(matches!(
+            handle.write(capacity, &block).await,
+            Err(DriveError::OutOfRange { .. })
+        ));
         let overflow = handle.write(u64::MAX - 1, &block).await.unwrap_err();
         assert!(matches!(&overflow, DriveError::OutOfRange { .. }));
         assert!(overflow.to_string().contains("18446744073709551614"));
-        assert!(matches!(handle.read(capacity, &mut read).await, Err(DriveError::OutOfRange { .. })));
-        assert!(matches!(handle.read_uncached(capacity, &mut read).await, Err(DriveError::OutOfRange { .. })));
-        assert!(matches!(handle.discard(capacity, block.len() as u64).await, Err(DriveError::OutOfRange { .. })));
-        assert!(matches!(handle.write_zeroes(u64::MAX - 1, 4).await, Err(DriveError::OutOfRange { .. })));
+        assert!(matches!(
+            handle.read(capacity, &mut read).await,
+            Err(DriveError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            handle.read_uncached(capacity, &mut read).await,
+            Err(DriveError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            handle.discard(capacity, block.len() as u64).await,
+            Err(DriveError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            handle.write_zeroes(u64::MAX - 1, 4).await,
+            Err(DriveError::OutOfRange { .. })
+        ));
         assert_eq!(handle.extent_count().await, 0);
 
-        assert_eq!(handle.write(capacity - block.len() as u64, &block).await.unwrap(), block.len());
-        assert_eq!(handle.read(capacity - block.len() as u64, &mut read).await.unwrap(), read.len());
+        assert_eq!(
+            handle
+                .write(capacity - block.len() as u64, &block)
+                .await
+                .unwrap(),
+            block.len()
+        );
+        assert_eq!(
+            handle
+                .read(capacity - block.len() as u64, &mut read)
+                .await
+                .unwrap(),
+            read.len()
+        );
         assert_eq!(read, block);
+        assert!(handle
+            .plan_in_place_on(false, capacity, block.len(), false)
+            .is_none());
+        assert!(handle
+            .plan_in_place_on(true, capacity, block.len(), false)
+            .is_none());
+        assert!(handle
+            .plan_in_place_on(true, u64::MAX - 1, block.len(), false)
+            .is_none());
         handle.resize(capacity - 1).await.unwrap();
         assert_eq!(handle.write(capacity - 2, &[0x7b]).await.unwrap(), 1);
         assert_eq!(handle.read(capacity - 2, &mut read[..1]).await.unwrap(), 1);
         assert_eq!(read[0], 0x7b);
-        assert!(matches!(handle.write(capacity - 1, &[0x7b]).await, Err(DriveError::OutOfRange { .. })));
+        assert!(matches!(
+            handle.write(capacity - 1, &[0x7b]).await,
+            Err(DriveError::OutOfRange { .. })
+        ));
         cleanup(&paths);
     }
 
@@ -4725,18 +5504,30 @@ mod tests {
     }
 
     /// Two volumes on one slab over a [`SlowFlush`] device.
-    async fn two_volumes_on_a_slow_flush(
-    ) -> (Arc<ThinVolumeHandle>, Arc<ThinVolumeHandle>, Arc<AtomicU64>, Arc<AtomicU64>, String) {
+    async fn two_volumes_on_a_slow_flush() -> (
+        Arc<ThinVolumeHandle>,
+        Arc<ThinVolumeHandle>,
+        Arc<AtomicU64>,
+        Arc<AtomicU64>,
+        String,
+    ) {
         let path = std::env::temp_dir()
             .join("stormblock-volume-test")
             .join(format!("{}-338.bin", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let path = path.to_str().unwrap().to_string();
-        let file: Arc<dyn BlockDevice> =
-            Arc::new(FileDevice::open_with_capacity(&path, 32 * 1024 * 1024).await.unwrap());
+        let file: Arc<dyn BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(&path, 32 * 1024 * 1024)
+                .await
+                .unwrap(),
+        );
         let (flushes, delay_ms) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let dev: Arc<dyn BlockDevice> =
-            Arc::new(SlowFlush { inner: file, flushes: flushes.clone(), delay_ms: delay_ms.clone(), fuas: Arc::new(AtomicU64::new(0)) });
+        let dev: Arc<dyn BlockDevice> = Arc::new(SlowFlush {
+            inner: file,
+            flushes: flushes.clone(),
+            delay_ms: delay_ms.clone(),
+            fuas: Arc::new(AtomicU64::new(0)),
+        });
         let slab = Slab::format(dev, 4096, StorageTier::Hot).await.unwrap();
         let mut registry = SlabRegistry::new();
         registry.add(slab);
@@ -4764,8 +5555,11 @@ mod tests {
             .join(format!("{}-409.bin", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let path = path.to_str().unwrap().to_string();
-        let file: Arc<dyn BlockDevice> =
-            Arc::new(FileDevice::open_with_capacity(&path, 32 * 1024 * 1024).await.unwrap());
+        let file: Arc<dyn BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(&path, 32 * 1024 * 1024)
+                .await
+                .unwrap(),
+        );
         let (flushes, fuas) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let dev: Arc<dyn BlockDevice> = Arc::new(SlowFlush {
             inner: file,
@@ -4788,16 +5582,31 @@ mod tests {
         // A first write: the slot is taken, so the volume's flush follows.
         let f0 = flushes.load(Ordering::SeqCst);
         v.write_fua(0, &[1u8; 4096]).await.unwrap();
-        assert!(flushes.load(Ordering::SeqCst) > f0, "a slot just taken is published by a flush");
-        assert_eq!(fuas.load(Ordering::SeqCst), 0, "no FUA write into a slot not yet on the device");
+        assert!(
+            flushes.load(Ordering::SeqCst) > f0,
+            "a slot just taken is published by a flush"
+        );
+        assert_eq!(
+            fuas.load(Ordering::SeqCst),
+            0,
+            "no FUA write into a slot not yet on the device"
+        );
 
         // The commit record overwritten: one FUA write, no flush.
         let f1 = flushes.load(Ordering::SeqCst);
         for i in 0..5u8 {
             v.write_fua(0, &[i + 2; 4096]).await.unwrap();
         }
-        assert_eq!(flushes.load(Ordering::SeqCst), f1, "a FUA write into a slot on the device flushes nothing");
-        assert_eq!(fuas.load(Ordering::SeqCst), 5, "each was a FUA write at the device");
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            f1,
+            "a FUA write into a slot on the device flushes nothing"
+        );
+        assert_eq!(
+            fuas.load(Ordering::SeqCst),
+            5,
+            "each was a FUA write at the device"
+        );
         let mut b = vec![0u8; 4096];
         v.read(0, &mut b).await.unwrap();
         assert!(b.iter().all(|&x| x == 6), "the last FUA write reads back");
@@ -4823,7 +5632,11 @@ mod tests {
 
         v.flush().await.unwrap();
         v.flush().await.unwrap();
-        assert_eq!(flushes.load(Ordering::SeqCst), after_first, "nothing finished since: no device flush");
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            after_first,
+            "nothing finished since: no device flush"
+        );
 
         // A write, a discard, a write-zeroes: each makes the next flush full.
         v.write(4096, &[1u8; 4096]).await.unwrap();
@@ -4836,7 +5649,10 @@ mod tests {
         assert!(m > n, "write-zeroes since: the flush syncs");
         v.discard(0, 4096).await.unwrap();
         v.flush().await.unwrap();
-        assert!(flushes.load(Ordering::SeqCst) > m, "a discard since: the flush syncs");
+        assert!(
+            flushes.load(Ordering::SeqCst) > m,
+            "a discard since: the flush syncs"
+        );
 
         // Read only: still nothing to make durable.
         let before = flushes.load(Ordering::SeqCst);
@@ -4863,8 +5679,15 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let t = std::time::Instant::now();
         clone.flush().await.unwrap();
-        assert!(t.elapsed() < std::time::Duration::from_millis(100), "the clean flush waited {:?}", t.elapsed());
-        assert!(!slow.is_finished(), "the busy volume's flush is still on the device");
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(100),
+            "the clean flush waited {:?}",
+            t.elapsed()
+        );
+        assert!(
+            !slow.is_finished(),
+            "the busy volume's flush is still on the device"
+        );
         slow.await.unwrap().unwrap();
         let _ = std::fs::remove_file(&path);
     }
@@ -4886,7 +5709,10 @@ mod tests {
         delay_ms.store(0, Ordering::SeqCst);
         let before = flushes.load(Ordering::SeqCst);
         v.flush().await.unwrap();
-        assert!(flushes.load(Ordering::SeqCst) > before, "the write during the last flush is synced now");
+        assert!(
+            flushes.load(Ordering::SeqCst) > before,
+            "the write during the last flush is synced now"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -4963,7 +5789,10 @@ mod tests {
 
         let mut buf = vec![0u8; 65536];
         handle.read(0, &mut buf).await.unwrap();
-        assert!(buf.iter().all(|&b| b == 0xCD), "partial discard must not lose data");
+        assert!(
+            buf.iter().all(|&b| b == 0xCD),
+            "partial discard must not lose data"
+        );
 
         cleanup(&paths);
     }
@@ -4979,7 +5808,15 @@ mod redundancy_tests {
     type Shared<T> = Arc<crate::lockwatch::TrackedRwLock<T>>;
 
     /// `n` slabs, each on its own file — so each is its own failure domain.
-    async fn setup_slabs(n: usize, slot_size: u64) -> (Shared<GlobalExtentMap>, Shared<SlabRegistry>, Vec<SlabId>, Vec<String>) {
+    async fn setup_slabs(
+        n: usize,
+        slot_size: u64,
+    ) -> (
+        Shared<GlobalExtentMap>,
+        Shared<SlabRegistry>,
+        Vec<SlabId>,
+        Vec<String>,
+    ) {
         let test_id = uuid::Uuid::new_v4().simple().to_string();
         let dir = std::env::temp_dir().join("stormblock-redundancy-test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -4990,8 +5827,12 @@ mod redundancy_tests {
             let path = dir.join(format!("{test_id}-slab-{i}.bin"));
             let path_str = path.to_str().unwrap().to_string();
             let _ = std::fs::remove_file(&path);
-            let dev = FileDevice::open_with_capacity(&path_str, 8 * 1024 * 1024).await.unwrap();
-            let slab = Slab::format(Arc::new(dev), slot_size, StorageTier::Hot).await.unwrap();
+            let dev = FileDevice::open_with_capacity(&path_str, 8 * 1024 * 1024)
+                .await
+                .unwrap();
+            let slab = Slab::format(Arc::new(dev), slot_size, StorageTier::Hot)
+                .await
+                .unwrap();
             ids.push(slab.slab_id());
             registry.add(slab);
             paths.push(path_str);
@@ -5004,20 +5845,33 @@ mod redundancy_tests {
         )
     }
 
-    async fn add_slab(registry: &Shared<SlabRegistry>, paths: &mut Vec<String>, slot_size: u64) -> SlabId {
+    async fn add_slab(
+        registry: &Shared<SlabRegistry>,
+        paths: &mut Vec<String>,
+        slot_size: u64,
+    ) -> SlabId {
         let path = std::env::temp_dir()
             .join("stormblock-redundancy-test")
             .join(format!("{}-spare.bin", uuid::Uuid::new_v4().simple()));
         let path_str = path.to_str().unwrap().to_string();
-        let dev = FileDevice::open_with_capacity(&path_str, 8 * 1024 * 1024).await.unwrap();
-        let slab = Slab::format(Arc::new(dev), slot_size, StorageTier::Hot).await.unwrap();
+        let dev = FileDevice::open_with_capacity(&path_str, 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        let slab = Slab::format(Arc::new(dev), slot_size, StorageTier::Hot)
+            .await
+            .unwrap();
         let id = slab.slab_id();
         registry.write().await.add(slab);
         paths.push(path_str);
         id
     }
 
-    fn volume(gem: &Shared<GlobalExtentMap>, registry: &Shared<SlabRegistry>, policy: &str, slot_size: u64) -> Arc<ThinVolumeHandle> {
+    fn volume(
+        gem: &Shared<GlobalExtentMap>,
+        registry: &Shared<SlabRegistry>,
+        policy: &str,
+        slot_size: u64,
+    ) -> Arc<ThinVolumeHandle> {
         let vol = ThinVolume::new("r".into(), 64 * 1024 * 1024, slot_size);
         Arc::new(ThinVolumeHandle::with_redundancy(
             vol,
@@ -5031,7 +5885,11 @@ mod redundancy_tests {
     async fn raw(registry: &Shared<SlabRegistry>, leg: Leg, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
         let reg = registry.read().await;
-        reg.get(&leg.slab_id).unwrap().read_slot(leg.slot_idx, 0, &mut buf).await.unwrap();
+        reg.get(&leg.slab_id)
+            .unwrap()
+            .read_slot(leg.slot_idx, 0, &mut buf)
+            .await
+            .unwrap();
         buf
     }
 
@@ -5040,7 +5898,9 @@ mod redundancy_tests {
     }
 
     fn pattern(seed: u8, len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect()
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed))
+            .collect()
     }
 
     fn cleanup(paths: &[String]) {
@@ -5060,9 +5920,16 @@ mod redundancy_tests {
         let l = loc(&gem, v.volume_id(), 0).await;
         assert_eq!(l.leg_count(), 2);
         let legs: Vec<Leg> = l.legs().collect();
-        assert_ne!(legs[0].slab_id, legs[1].slab_id, "legs must be on different slabs");
+        assert_ne!(
+            legs[0].slab_id, legs[1].slab_id,
+            "legs must be on different slabs"
+        );
         for leg in legs {
-            assert_eq!(raw(&reg, leg, slot as usize).await, data, "both legs carry the data");
+            assert_eq!(
+                raw(&reg, leg, slot as usize).await,
+                data,
+                "both legs carry the data"
+            );
         }
         assert_eq!(v.physical().await, 2 * slot);
         assert_eq!(v.allocated().await, slot);
@@ -5083,7 +5950,9 @@ mod redundancy_tests {
         rebuilding.write(0, &[0x5a; 4096]).await.unwrap();
         let old = loc(&gem, rebuilding.volume_id(), 0).await;
         let legs: Vec<Leg> = old.legs().collect();
-        rebuilding.set_redundancy(RedundancyPolicy::parse("none").unwrap()).unwrap();
+        rebuilding
+            .set_redundancy(RedundancyPolicy::parse("none").unwrap())
+            .unwrap();
 
         let seal = sealing.hold_seal_writes().await;
         let worker = tokio::spawn({
@@ -5091,13 +5960,20 @@ mod redundancy_tests {
             async move { rebuilding.resync_with(&ResyncOptions::default()).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert!(!worker.is_finished(), "another volume's seal fences global map changes");
+        assert!(
+            !worker.is_finished(),
+            "another volume's seal fences global map changes"
+        );
         assert_eq!(loc(&gem, rebuilding.volume_id(), 0).await.leg_count(), 2);
         drop(seal);
 
         let report = worker.await.unwrap();
         assert_eq!(report.legs_dropped, 1, "{report:?}");
-        assert_eq!(report.owed.len(), 1, "dropped slot stays allocated until records are durable");
+        assert_eq!(
+            report.owed.len(),
+            1,
+            "dropped slot stays allocated until records are durable"
+        );
         let dropped = report.owed[0];
         assert!(legs.contains(&dropped));
         let before = reg.read().await.get(&dropped.slab_id).unwrap().free_slots();
@@ -5106,7 +5982,6 @@ mod redundancy_tests {
         assert_eq!(after, before + 1);
         cleanup(&paths);
     }
-
 
     #[tokio::test]
     async fn mirror_zero_fills_the_rest_of_the_slot_on_every_leg() {
@@ -5136,20 +6011,41 @@ mod redundancy_tests {
 
     #[async_trait::async_trait]
     impl BlockDevice for Counted {
-        fn id(&self) -> &crate::drive::DeviceId { self.inner.id() }
-        fn capacity_bytes(&self) -> u64 { self.inner.capacity_bytes() }
-        fn block_size(&self) -> u32 { self.inner.block_size() }
-        fn optimal_io_size(&self) -> u32 { self.inner.optimal_io_size() }
-        fn device_type(&self) -> crate::drive::DriveType { self.inner.device_type() }
-        async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> { self.inner.read(offset, buf).await }
+        fn id(&self) -> &crate::drive::DeviceId {
+            self.inner.id()
+        }
+        fn capacity_bytes(&self) -> u64 {
+            self.inner.capacity_bytes()
+        }
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn optimal_io_size(&self) -> u32 {
+            self.inner.optimal_io_size()
+        }
+        fn device_type(&self) -> crate::drive::DriveType {
+            self.inner.device_type()
+        }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            self.inner.read(offset, buf).await
+        }
         async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
-            self.written.fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.written
+                .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
             self.inner.write(offset, buf).await
         }
-        async fn flush(&self) -> DriveResult<()> { self.inner.flush().await }
-        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> { self.inner.discard(offset, len).await }
-        async fn write_zeroes(&self, offset: u64, len: u64) -> DriveResult<()> { self.inner.write_zeroes(offset, len).await }
-        fn smart_status(&self) -> DriveResult<crate::drive::SmartData> { self.inner.smart_status() }
+        async fn flush(&self) -> DriveResult<()> {
+            self.inner.flush().await
+        }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> {
+            self.inner.discard(offset, len).await
+        }
+        async fn write_zeroes(&self, offset: u64, len: u64) -> DriveResult<()> {
+            self.inner.write_zeroes(offset, len).await
+        }
+        fn smart_status(&self) -> DriveResult<crate::drive::SmartData> {
+            self.inner.smart_status()
+        }
     }
 
     /// #173: a first write to a fresh 1 MiB slot writes its data and zeroes
@@ -5164,18 +6060,26 @@ mod redundancy_tests {
             .join(format!("{}-zero.bin", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let path_str = path.to_str().unwrap().to_string();
-        let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_with_capacity(&path_str, 64 << 20).await.unwrap());
+        let dev: Arc<dyn BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(&path_str, 64 << 20)
+                .await
+                .unwrap(),
+        );
         // A previous tenant's bytes everywhere.
         let junk = vec![0xEEu8; 1 << 20];
         for i in 0..64u64 {
             dev.write(i << 20, &junk).await.unwrap();
         }
         let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let counted: Arc<dyn BlockDevice> = Arc::new(Counted { inner: dev, written: written.clone() });
+        let counted: Arc<dyn BlockDevice> = Arc::new(Counted {
+            inner: dev,
+            written: written.clone(),
+        });
         let slab = Slab::format(counted, slot, StorageTier::Hot).await.unwrap();
         let mut registry = SlabRegistry::new();
         registry.add(slab);
-        let gem: Shared<GlobalExtentMap> = Arc::new(crate::lockwatch::TrackedRwLock::new(GlobalExtentMap::new()));
+        let gem: Shared<GlobalExtentMap> =
+            Arc::new(crate::lockwatch::TrackedRwLock::new(GlobalExtentMap::new()));
         let reg: Shared<SlabRegistry> = Arc::new(crate::lockwatch::TrackedRwLock::new(registry));
         let v = volume(&gem, &reg, "none", slot);
 
@@ -5184,13 +6088,25 @@ mod redundancy_tests {
             v.write(e * slot + 8192, &[0x5A; 4096]).await.unwrap();
         }
         let w = written.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(w < 20 * 64 * 1024, "{w} bytes written for twenty 4 KiB first writes");
+        assert!(
+            w < 20 * 64 * 1024,
+            "{w} bytes written for twenty 4 KiB first writes"
+        );
         for e in 0..20u64 {
             let mut back = vec![0xFF; slot as usize];
             v.read(e * slot, &mut back).await.unwrap();
-            assert!(back[..8192].iter().all(|&b| b == 0), "extent {e}: before the data");
-            assert!(back[8192..12288].iter().all(|&b| b == 0x5A), "extent {e}: the data");
-            assert!(back[12288..].iter().all(|&b| b == 0), "extent {e}: after the data");
+            assert!(
+                back[..8192].iter().all(|&b| b == 0),
+                "extent {e}: before the data"
+            );
+            assert!(
+                back[8192..12288].iter().all(|&b| b == 0x5A),
+                "extent {e}: the data"
+            );
+            assert!(
+                back[12288..].iter().all(|&b| b == 0),
+                "extent {e}: after the data"
+            );
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -5204,7 +6120,11 @@ mod redundancy_tests {
         let err = v.write(0, &[1u8; 4096]).await.unwrap_err();
         assert!(err.to_string().contains("distinct"), "{err}");
         assert_eq!(v.extent_count().await, 0, "nothing half-mapped");
-        assert_eq!(reg.read().await.total_free_slots(), reg.read().await.total_slots(), "nothing leaked");
+        assert_eq!(
+            reg.read().await.total_free_slots(),
+            reg.read().await.total_slots(),
+            "nothing leaked"
+        );
         cleanup(&paths);
     }
 
@@ -5247,9 +6167,17 @@ mod redundancy_tests {
             assert_eq!(l.leg_count(), 2);
             assert!(l.legs().all(|l| l.slab_id != lost));
             assert!(l.legs().any(|l| l.slab_id == spare));
-            let want = if i == 0 { pattern(99, slot as usize) } else { datas[i as usize].clone() };
+            let want = if i == 0 {
+                pattern(99, slot as usize)
+            } else {
+                datas[i as usize].clone()
+            };
             for leg in l.legs() {
-                assert_eq!(raw(&reg, leg, slot as usize).await, want, "leg content after resync");
+                assert_eq!(
+                    raw(&reg, leg, slot as usize).await,
+                    want,
+                    "leg content after resync"
+                );
             }
         }
         cleanup(&paths);
@@ -5266,21 +6194,32 @@ mod redundancy_tests {
         let (gem, reg, ids, paths) = setup_slabs(3, slot).await;
         let v = volume(&gem, &reg, "mirror:2", slot);
         for i in 0..n {
-            v.write(i * slot, &pattern(i as u8, slot as usize)).await.unwrap();
+            v.write(i * slot, &pattern(i as u8, slot as usize))
+                .await
+                .unwrap();
         }
         reg.write().await.remove(&ids[0]);
 
         // Slow enough that writes interleave with it: 16 slots a second,
         // two at a time.
         let throttle = Arc::new(crate::volume::throttle::Throttle::new(16 * slot));
-        let opts = ResyncOptions { in_flight: 2, throttle: Some(throttle), ..Default::default() };
+        let opts = ResyncOptions {
+            in_flight: 2,
+            throttle: Some(throttle),
+            ..Default::default()
+        };
         let rv = v.clone();
         let resync = tokio::spawn(async move { rv.resync_with(&opts).await });
         let mut round = 0u8;
         while !resync.is_finished() {
             round = round.wrapping_add(1);
             for i in 0..n {
-                v.write(i * slot, &pattern(round.wrapping_mul(31).wrapping_add(i as u8), slot as usize)).await.unwrap();
+                v.write(
+                    i * slot,
+                    &pattern(round.wrapping_mul(31).wrapping_add(i as u8), slot as usize),
+                )
+                .await
+                .unwrap();
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -5294,7 +6233,11 @@ mod redundancy_tests {
             let l = loc(&gem, v.volume_id(), i).await;
             assert_eq!(l.leg_count(), 2);
             for leg in l.legs() {
-                assert_eq!(raw(&reg, leg, slot as usize).await, want, "extent {i}: every leg has the last write");
+                assert_eq!(
+                    raw(&reg, leg, slot as usize).await,
+                    want,
+                    "extent {i}: every leg has the last write"
+                );
             }
         }
         cleanup(&paths);
@@ -5312,15 +6255,24 @@ mod redundancy_tests {
         let (gem, reg, ids, paths) = setup_slabs(4, slot).await;
         {
             let mut r = reg.write().await;
-            for (id, d) in ids.iter().zip(["shelf=A/drive=a1", "shelf=A/drive=a2", "shelf=B/drive=b1", "shelf=C/drive=c1"]) {
+            for (id, d) in ids.iter().zip([
+                "shelf=A/drive=a1",
+                "shelf=A/drive=a2",
+                "shelf=B/drive=b1",
+                "shelf=C/drive=c1",
+            ]) {
                 r.set_domain(*id, FailureDomain::parse(d).unwrap());
             }
         }
         let m = volume(&gem, &reg, "mirror:2@shelf", slot);
         let p = volume(&gem, &reg, "raid5:2+1@shelf", slot);
         for i in 0..8u64 {
-            m.write(i * slot, &pattern(i as u8, slot as usize)).await.unwrap();
-            p.write(i * slot, &pattern(100 + i as u8, slot as usize)).await.unwrap();
+            m.write(i * slot, &pattern(i as u8, slot as usize))
+                .await
+                .unwrap();
+            p.write(i * slot, &pattern(100 + i as u8, slot as usize))
+                .await
+                .unwrap();
         }
         // Whichever drive in A holds more of them fails.
         async fn on_slab(gem: &Shared<GlobalExtentMap>, s: SlabId) -> usize {
@@ -5328,7 +6280,11 @@ mod redundancy_tests {
             g.slab_extents(s).len() + g.slab_parity(s).len()
         }
         let (a1, a2) = (ids[0], ids[1]);
-        let (bad, good) = if on_slab(&gem, a1).await >= on_slab(&gem, a2).await { (a1, a2) } else { (a2, a1) };
+        let (bad, good) = if on_slab(&gem, a1).await >= on_slab(&gem, a2).await {
+            (a1, a2)
+        } else {
+            (a2, a1)
+        };
         assert!(on_slab(&gem, bad).await > 0);
         m.set_failed_slabs([bad]);
         p.set_failed_slabs([bad]);
@@ -5339,9 +6295,16 @@ mod redundancy_tests {
             assert!(r.errors.is_empty(), "{r:?}");
             assert_eq!(v.health().await.state, HealthState::Healthy, "{r:?}");
             let g = gem.read().await;
-            assert!(g.get_volume_map(&v.volume_id()).unwrap().all_legs().all(|l| l.slab_id != bad));
+            assert!(g
+                .get_volume_map(&v.volume_id())
+                .unwrap()
+                .all_legs()
+                .all(|l| l.slab_id != bad));
         }
-        assert!(on_slab(&gem, good).await > 0, "the rebuilt members went to the other drive in A");
+        assert!(
+            on_slab(&gem, good).await > 0,
+            "the rebuilt members went to the other drive in A"
+        );
         for i in 0..8u64 {
             let mut back = vec![0u8; slot as usize];
             m.read(i * slot, &mut back).await.unwrap();
@@ -5361,30 +6324,50 @@ mod redundancy_tests {
         let p = volume(&gem, &reg, "raid5:2+1", slot);
         let plain = volume(&gem, &reg, "none", slot);
         for i in 0..4u64 {
-            m3.write(i * slot, &pattern(1, slot as usize)).await.unwrap();
+            m3.write(i * slot, &pattern(1, slot as usize))
+                .await
+                .unwrap();
             p.write(i * slot, &pattern(2, slot as usize)).await.unwrap();
-            plain.write(i * slot, &pattern(3, slot as usize)).await.unwrap();
+            plain
+                .write(i * slot, &pattern(3, slot as usize))
+                .await
+                .unwrap();
         }
         assert_eq!(m3.health().await.margin, 2);
         assert_eq!(p.health().await.margin, 1);
         assert_eq!(plain.health().await.margin, 0);
         reg.write().await.remove(&ids[0]);
         assert_eq!(m3.health().await.margin, 1);
-        assert_eq!(p.health().await.margin, 0, "one more loss and a stripe is gone");
+        assert_eq!(
+            p.health().await.margin,
+            0,
+            "one more loss and a stripe is gone"
+        );
         cleanup(&paths);
     }
 
     /// Slabs on emulated drives that can be failed on command (#308).
-    async fn emulated_slabs(n: usize, slot_size: u64) -> (Shared<GlobalExtentMap>, Shared<SlabRegistry>, Vec<SlabId>, Vec<String>) {
+    async fn emulated_slabs(
+        n: usize,
+        slot_size: u64,
+    ) -> (
+        Shared<GlobalExtentMap>,
+        Shared<SlabRegistry>,
+        Vec<SlabId>,
+        Vec<String>,
+    ) {
         let mut registry = SlabRegistry::new();
         let (mut ids, mut names) = (Vec::new(), Vec::new());
         for _ in 0..n {
             let name = format!("t308-{}", uuid::Uuid::new_v4().simple());
-            let spec = crate::drive::emulated::EmulatedSpec::parse(&format!("emulated://{name}?size=8M"))
-                .unwrap()
-                .unwrap();
+            let spec =
+                crate::drive::emulated::EmulatedSpec::parse(&format!("emulated://{name}?size=8M"))
+                    .unwrap()
+                    .unwrap();
             let dev = crate::drive::emulated::open(&spec).unwrap();
-            let slab = Slab::format(Arc::new(dev), slot_size, StorageTier::Hot).await.unwrap();
+            let slab = Slab::format(Arc::new(dev), slot_size, StorageTier::Hot)
+                .await
+                .unwrap();
             ids.push(slab.slab_id());
             registry.add(slab);
             names.push(name);
@@ -5407,14 +6390,22 @@ mod redundancy_tests {
         let (gem, reg, ids, names) = emulated_slabs(2, slot).await;
         let v = volume(&gem, &reg, "mirror:2", slot);
         for i in 0..4u64 {
-            v.write(i * slot, &pattern(i as u8 + 1, slot as usize)).await.unwrap();
+            v.write(i * slot, &pattern(i as u8 + 1, slot as usize))
+                .await
+                .unwrap();
         }
         assert_eq!(v.health().await.state, HealthState::Healthy);
 
         // The drive under one leg dies; nothing has noticed yet.
         assert!(crate::drive::emulated::set_failed(&names[1], true));
-        assert_eq!(v.health().await.state, HealthState::Healthy, "not noticed before any I/O");
-        v.flush().await.expect("the flush completes on the surviving leg");
+        assert_eq!(
+            v.health().await.state,
+            HealthState::Healthy,
+            "not noticed before any I/O"
+        );
+        v.flush()
+            .await
+            .expect("the flush completes on the surviving leg");
         let h = v.health().await;
         assert_eq!(h.state, HealthState::Degraded, "{h:?}");
         assert_eq!(h.failed_slabs, vec![ids[1]]);
@@ -5437,7 +6428,10 @@ mod redundancy_tests {
         let plain = volume(&g2, &r2, "none", slot);
         plain.write(0, &pattern(3, slot as usize)).await.unwrap();
         crate::drive::emulated::set_failed(&n2[0], true);
-        assert!(plain.flush().await.is_err(), "no redundancy: the error is the volume's");
+        assert!(
+            plain.flush().await.is_err(),
+            "no redundancy: the error is the volume's"
+        );
     }
 
     #[tokio::test]
@@ -5459,7 +6453,11 @@ mod redundancy_tests {
         let good = before.legs().find(|l| l.slab_id != bad).unwrap();
         let stale = before.legs().find(|l| l.slab_id == bad).unwrap();
         assert_eq!(raw(&reg, good, slot as usize).await, newer);
-        assert_ne!(raw(&reg, stale, slot as usize).await, newer, "failed leg must not be written");
+        assert_ne!(
+            raw(&reg, stale, slot as usize).await,
+            newer,
+            "failed leg must not be written"
+        );
         let mut back = vec![0u8; slot as usize];
         v.read(0, &mut back).await.unwrap();
         assert_eq!(back, newer, "reads never touch the failed leg");
@@ -5492,7 +6490,12 @@ mod redundancy_tests {
 
         let la = loc(&gem, v.volume_id(), 0).await;
         let lb = loc(&gem, v.volume_id(), 1).await;
-        let g = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().clone();
+        let g = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .clone();
         assert_eq!(g.legs.len(), 1);
         assert_eq!(g.data_width, 2);
         let mut slabs = vec![la.slab_id, lb.slab_id, g.legs[0].slab_id];
@@ -5501,7 +6504,11 @@ mod redundancy_tests {
         assert_eq!(slabs.len(), 3, "data and parity on three different slabs");
 
         let xor = |x: &[u8], y: &[u8]| -> Vec<u8> { x.iter().zip(y).map(|(p, q)| p ^ q).collect() };
-        assert_eq!(raw(&reg, g.legs[0], slot as usize).await, xor(&a, &b), "P = A ^ B");
+        assert_eq!(
+            raw(&reg, g.legs[0], slot as usize).await,
+            xor(&a, &b),
+            "P = A ^ B"
+        );
         assert_eq!(v.physical().await, 3 * slot);
 
         // A partial overwrite is folded into parity read-modify-write.
@@ -5509,7 +6516,11 @@ mod redundancy_tests {
         a2[1024..2048].copy_from_slice(&[0x5A; 1024]);
         v.write(1024, &[0x5A; 1024]).await.unwrap();
         assert_eq!(raw(&reg, la.primary(), slot as usize).await, a2);
-        assert_eq!(raw(&reg, g.legs[0], slot as usize).await, xor(&a2, &b), "P follows the delta");
+        assert_eq!(
+            raw(&reg, g.legs[0], slot as usize).await,
+            xor(&a2, &b),
+            "P follows the delta"
+        );
 
         // Lose the slab holding A: A comes back from B and P.
         reg.write().await.remove(&la.slab_id);
@@ -5540,7 +6551,14 @@ mod redundancy_tests {
 
     /// A file device whose next read stops until let go: an I/O caught
     /// between finding its slots and using them (#240).
-    struct Gated(Arc<dyn BlockDevice>, Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify, tokio::sync::Notify)>);
+    struct Gated(
+        Arc<dyn BlockDevice>,
+        Arc<(
+            std::sync::atomic::AtomicBool,
+            tokio::sync::Notify,
+            tokio::sync::Notify,
+        )>,
+    );
 
     #[async_trait]
     impl BlockDevice for Gated {
@@ -5596,24 +6614,41 @@ mod redundancy_tests {
             crate::volume::fence::OFF.store(true, Ordering::Relaxed);
         }
         let slot = 4096u64;
-        let gate = Arc::new((std::sync::atomic::AtomicBool::new(false), tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let gate = Arc::new((
+            std::sync::atomic::AtomicBool::new(false),
+            tokio::sync::Notify::new(),
+            tokio::sync::Notify::new(),
+        ));
         let dir = tempfile::tempdir().unwrap();
         let mut registry = SlabRegistry::new();
         // Three slabs for the stripe, a fourth for the parity leg to move to.
         for i in 0..4 {
-            let path = dir.path().join(format!("slab-{i}.bin")).display().to_string();
-            let dev = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024).await.unwrap();
+            let path = dir
+                .path()
+                .join(format!("slab-{i}.bin"))
+                .display()
+                .to_string();
+            let dev = FileDevice::open_with_capacity(&path, 8 * 1024 * 1024)
+                .await
+                .unwrap();
             let dev: Arc<dyn BlockDevice> = Arc::new(Gated(Arc::new(dev), gate.clone()));
             registry.add(Slab::format(dev, slot, StorageTier::Hot).await.unwrap());
         }
-        let gem: Shared<GlobalExtentMap> = Arc::new(crate::lockwatch::TrackedRwLock::new(GlobalExtentMap::new()));
+        let gem: Shared<GlobalExtentMap> =
+            Arc::new(crate::lockwatch::TrackedRwLock::new(GlobalExtentMap::new()));
         let reg: Shared<SlabRegistry> = Arc::new(crate::lockwatch::TrackedRwLock::new(registry));
         let v = volume(&gem, &reg, "raid5:2+1", slot);
         let a = pattern(1, slot as usize);
         let b = pattern(2, slot as usize);
         v.write(0, &a).await.unwrap();
         v.write(slot, &b).await.unwrap();
-        let p_slab = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().legs[0].slab_id;
+        let p_slab = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .legs[0]
+            .slab_id;
 
         // The write, stopped inside the device reading member 0's old bytes.
         gate.0.store(true, Ordering::SeqCst);
@@ -5630,12 +6665,18 @@ mod redundancy_tests {
         let first = {
             let mut g = gem.write().await;
             let mut r = reg.write().await;
-            engine.migrate_parity_leg_at(&mut g, &mut r, v.volume_id(), 0, p_slab, "drive").await.map(|_| ())
+            engine
+                .migrate_parity_leg_at(&mut g, &mut r, v.volume_id(), 0, p_slab, "drive")
+                .await
+                .map(|_| ())
         };
         gate.2.notify_one();
         writer.await.unwrap().unwrap();
         if crate::volume::fence::OFF.load(Ordering::Relaxed) {
-            assert!(first.is_ok(), "without the fence the move goes ahead: {first:?}");
+            assert!(
+                first.is_ok(),
+                "without the fence the move goes ahead: {first:?}"
+            );
         } else {
             assert!(
                 matches!(first, Err(crate::placement::PlacementError::Busy { .. })),
@@ -5644,14 +6685,27 @@ mod redundancy_tests {
             // Once it is done, the move goes ahead.
             let mut g = gem.write().await;
             let mut r = reg.write().await;
-            engine.migrate_parity_leg_at(&mut g, &mut r, v.volume_id(), 0, p_slab, "drive").await.map(|_| ()).unwrap();
+            engine
+                .migrate_parity_leg_at(&mut g, &mut r, v.volume_id(), 0, p_slab, "drive")
+                .await
+                .map(|_| ())
+                .unwrap();
         }
 
-        let g = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().clone();
+        let g = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .clone();
         assert_ne!(g.legs[0].slab_id, p_slab, "the parity leg moved");
         let a2 = vec![0x5A; slot as usize];
         let xor = |x: &[u8], y: &[u8]| -> Vec<u8> { x.iter().zip(y).map(|(p, q)| p ^ q).collect() };
-        assert_eq!(raw(&reg, g.legs[0], slot as usize).await, xor(&a2, &b), "P = A' ^ B on the moved leg");
+        assert_eq!(
+            raw(&reg, g.legs[0], slot as usize).await,
+            xor(&a2, &b),
+            "P = A' ^ B on the moved leg"
+        );
         // And member 0 reconstructs from it.
         let la = loc(&gem, v.volume_id(), 0).await;
         reg.write().await.remove(&la.slab_id);
@@ -5670,15 +6724,31 @@ mod redundancy_tests {
         let b = pattern(2, slot as usize);
         v.write(0, &a).await.unwrap();
         v.write(slot, &b).await.unwrap();
-        let g = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().clone();
+        let g = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .clone();
 
         v.discard(slot, slot).await.unwrap();
-        assert_eq!(raw(&reg, g.legs[0], slot as usize).await, a, "P = A ^ 0 after B is discarded");
+        assert_eq!(
+            raw(&reg, g.legs[0], slot as usize).await,
+            a,
+            "P = A ^ 0 after B is discarded"
+        );
         assert_eq!(v.extent_count().await, 1);
 
         v.discard(0, slot).await.unwrap();
-        assert!(gem.read().await.lookup_parity(v.volume_id(), 0).is_none(), "empty stripe has no parity");
-        assert_eq!(reg.read().await.total_free_slots(), free_before, "everything returned");
+        assert!(
+            gem.read().await.lookup_parity(v.volume_id(), 0).is_none(),
+            "empty stripe has no parity"
+        );
+        assert_eq!(
+            reg.read().await.total_free_slots(),
+            free_before,
+            "everything returned"
+        );
         cleanup(&paths);
     }
 
@@ -5691,32 +6761,69 @@ mod redundancy_tests {
         let b = pattern(2, slot as usize);
         v.write(0, &a).await.unwrap();
         v.write(slot, &b).await.unwrap();
-        let src_parity = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().clone();
+        let src_parity = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .clone();
 
         let snap = {
             let mut g = gem.write().await;
             let mut r = reg.write().await;
-            crate::volume::snapshot::create_snapshot(v.volume_id(), "snap", 64 * 1024 * 1024, slot, &mut g, &mut r)
-                .await
-                .unwrap()
+            crate::volume::snapshot::create_snapshot(
+                v.volume_id(),
+                "snap",
+                64 * 1024 * 1024,
+                slot,
+                &mut g,
+                &mut r,
+            )
+            .await
+            .unwrap()
         };
         let c = Arc::new(ThinVolumeHandle::with_redundancy(
-            snap, gem.clone(), reg.clone(), PlacementPolicy::default(), v.redundancy(),
+            snap,
+            gem.clone(),
+            reg.clone(),
+            PlacementPolicy::default(),
+            v.redundancy(),
         ));
-        assert_eq!(gem.read().await.lookup_parity(c.volume_id(), 0).unwrap().ref_count, 2);
+        assert_eq!(
+            gem.read()
+                .await
+                .lookup_parity(c.volume_id(), 0)
+                .unwrap()
+                .ref_count,
+            2
+        );
 
         let cc = pattern(7, slot as usize);
         c.write(0, &cc).await.unwrap();
 
         let xor = |x: &[u8], y: &[u8]| -> Vec<u8> { x.iter().zip(y).map(|(p, q)| p ^ q).collect() };
-        let cg = gem.read().await.lookup_parity(c.volume_id(), 0).unwrap().clone();
+        let cg = gem
+            .read()
+            .await
+            .lookup_parity(c.volume_id(), 0)
+            .unwrap()
+            .clone();
         assert_ne!(cg.legs, src_parity.legs, "the clone got its own parity");
         assert_eq!(cg.ref_count, 1);
         assert_eq!(raw(&reg, cg.legs[0], slot as usize).await, xor(&cc, &b));
-        let sg = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().clone();
+        let sg = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .clone();
         assert_eq!(sg.legs, src_parity.legs);
         assert_eq!(sg.ref_count, 1, "source's parity is exclusive again");
-        assert_eq!(raw(&reg, sg.legs[0], slot as usize).await, xor(&a, &b), "source parity untouched");
+        assert_eq!(
+            raw(&reg, sg.legs[0], slot as usize).await,
+            xor(&a, &b),
+            "source parity untouched"
+        );
 
         let mut back = vec![0u8; slot as usize];
         v.read(0, &mut back).await.unwrap();
@@ -5735,7 +6842,12 @@ mod redundancy_tests {
         for (i, d) in datas.iter().enumerate() {
             v.write(i as u64 * slot, d).await.unwrap();
         }
-        let g = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().clone();
+        let g = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .clone();
         assert_eq!(g.legs.len(), 2);
 
         let l0 = loc(&gem, v.volume_id(), 0).await;
@@ -5779,13 +6891,22 @@ mod redundancy_tests {
         d2[100..700].fill(0xC3);
         v.write(2 * slot + 100, &d2[100..700]).await.unwrap();
         let datas = vec![datas[0].clone(), datas[1].clone(), d2, datas[3].clone()];
-        let g = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().clone();
+        let g = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .clone();
         assert_eq!(g.legs.len(), 3);
         let members: Vec<Vec<u8>> = datas.clone();
         let refs: Vec<Option<&[u8]>> = members.iter().map(|m| Some(m.as_slice())).collect();
         let want = stripe::compute_parity(&refs, slot as usize, 3);
         for (j, leg) in g.legs.iter().enumerate() {
-            assert_eq!(raw(&reg, *leg, slot as usize).await, want[j], "leg {j} on disk is the Cauchy row");
+            assert_eq!(
+                raw(&reg, *leg, slot as usize).await,
+                want[j],
+                "leg {j} on disk is the Cauchy row"
+            );
         }
 
         let l0 = loc(&gem, v.volume_id(), 0).await;
@@ -5808,11 +6929,24 @@ mod redundancy_tests {
         assert_eq!(v.health().await.state, HealthState::Healthy);
         for (i, d) in datas.iter().enumerate() {
             let l = loc(&gem, v.volume_id(), i as u64).await;
-            assert_eq!(raw(&reg, l.primary(), slot as usize).await, d.clone(), "member {i} rebuilt");
+            assert_eq!(
+                raw(&reg, l.primary(), slot as usize).await,
+                d.clone(),
+                "member {i} rebuilt"
+            );
         }
-        let g = gem.read().await.lookup_parity(v.volume_id(), 0).unwrap().clone();
+        let g = gem
+            .read()
+            .await
+            .lookup_parity(v.volume_id(), 0)
+            .unwrap()
+            .clone();
         for (j, leg) in g.legs.iter().enumerate() {
-            assert_eq!(raw(&reg, *leg, slot as usize).await, want[j], "leg {j} rebuilt");
+            assert_eq!(
+                raw(&reg, *leg, slot as usize).await,
+                want[j],
+                "leg {j} rebuilt"
+            );
         }
         cleanup(&paths);
     }
@@ -5827,12 +6961,22 @@ mod redundancy_tests {
         p.write(0, &pattern(2, slot as usize)).await.unwrap();
         p.write(slot, &pattern(3, slot as usize)).await.unwrap();
 
-        let rebuilt = { let r = reg.read().await; GlobalExtentMap::rebuild_from_slabs(r.iter()).await.unwrap() };
+        let rebuilt = {
+            let r = reg.read().await;
+            GlobalExtentMap::rebuild_from_slabs(r.iter()).await.unwrap()
+        };
         let ml = rebuilt.lookup(m.volume_id(), 0).unwrap();
         assert_eq!(ml.leg_count(), 2);
         assert!(ml.same_slots(&loc(&gem, m.volume_id(), 0).await));
         let pg = rebuilt.lookup_parity(p.volume_id(), 0).unwrap();
-        assert_eq!(pg.legs, gem.read().await.lookup_parity(p.volume_id(), 0).unwrap().legs);
+        assert_eq!(
+            pg.legs,
+            gem.read()
+                .await
+                .lookup_parity(p.volume_id(), 0)
+                .unwrap()
+                .legs
+        );
         cleanup(&paths);
     }
 }
@@ -5850,15 +6994,27 @@ mod write_grid_tests {
         // One slab on a 3+1 set of 256 KiB units, slots of 3 MiB: 768 KiB.
         assert_eq!(grid_over(3 * MIB, [(s768, 3 * MIB)].into_iter()), s768);
         // A plain-drive slab beside it asks nothing.
-        assert_eq!(grid_over(3 * MIB, [(s768, 3 * MIB), (0, MIB)].into_iter()), s768);
+        assert_eq!(
+            grid_over(3 * MIB, [(s768, 3 * MIB), (0, MIB)].into_iter()),
+            s768
+        );
         // A slot not a whole number of stripes (a 1 MiB slot): none.
         assert_eq!(grid_over(MIB, [(s768, 0)].into_iter()), 0);
         // Slots that do not start on the stripe: that slab is left out.
         assert_eq!(grid_over(3 * MIB, [(s768, MIB)].into_iter()), 0);
         // Two sets: the least common multiple, when a slot holds it.
-        assert_eq!(grid_over(4 * MIB, [(MIB as u32, 0), (2 * MIB as u32, 0)].into_iter()), 2 * MIB as u32);
-        assert_eq!(grid_over(3 * MIB, [(s768, 0), (MIB as u32, 0)].into_iter()), 3 * MIB as u32);
-        assert_eq!(grid_over(2 * MIB, [(s768, 0), (MIB as u32, 0)].into_iter()), 0);
+        assert_eq!(
+            grid_over(4 * MIB, [(MIB as u32, 0), (2 * MIB as u32, 0)].into_iter()),
+            2 * MIB as u32
+        );
+        assert_eq!(
+            grid_over(3 * MIB, [(s768, 0), (MIB as u32, 0)].into_iter()),
+            3 * MIB as u32
+        );
+        assert_eq!(
+            grid_over(2 * MIB, [(s768, 0), (MIB as u32, 0)].into_iter()),
+            0
+        );
         assert_eq!(grid_over(MIB, std::iter::empty()), 0);
     }
 
@@ -5867,7 +7023,11 @@ mod write_grid_tests {
         use crate::drive::grid_if_aligned;
         assert_eq!(grid_if_aligned(786432, 4096, 0), 786432);
         assert_eq!(grid_if_aligned(786432, 4096, 2 * 786432), 786432);
-        assert_eq!(grid_if_aligned(786432, 4096, 1 << 20), 0, "a partition off the stripe");
+        assert_eq!(
+            grid_if_aligned(786432, 4096, 1 << 20),
+            0,
+            "a partition off the stripe"
+        );
         assert_eq!(grid_if_aligned(4096, 4096, 0), 0, "one block is no grid");
         assert_eq!(grid_if_aligned(0, 512, 0), 0);
         assert_eq!(grid_if_aligned(6000, 4096, 0), 0);
