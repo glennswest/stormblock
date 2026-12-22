@@ -16,9 +16,16 @@
   (`STORMBLOCK_LEGS_MEND_SECS`), no persist when nothing changed.
 - Not here: the snapshot-controller devices left attached after their
   containers exited are not detached by their caller (stormcos/kubelet side).
-- [ ] `sc-build --wait 'sh check.sh'`; a forge1 hand-over with post-boot
-  devices (container roots, control plane) mounted, and a second adopter
-  started during it.
+- [x] Fresh-VM `sh check.sh` passed at `d2372a00` (VM sc-build-190c12d577):
+  release build, all-target Clippy, initramfs checks, 1,917/1,917 Rust tests
+  (the six new ones among them), runtime tests.
+- [ ] Test round: `stormcentral test run stormblock short --commit d2372a00`
+  refused on 2026-12-22, since no test machine runs a known release
+  (pvetest1–3 on 14.30 installs that ended running/failed, server1/7/8
+  failed). Still needed: a forge1 (or test node) hand-over onto an engine
+  carrying d2372a00 with post-boot devices mounted, and a second adopter
+  started during it. The first hand-over from an older engine still needs its
+  post-boot devices released by hand (they were made non-recoverable).
 
 ## #867 golden slot snapshot under contention — 2026-12-22
 
