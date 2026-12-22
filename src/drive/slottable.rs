@@ -208,6 +208,15 @@ impl SlotTable {
         Ok(Preread { epoch, entries })
     }
 
+    /// [`read_many`](Self::read_many) with this table's writes held off
+    /// until the returned guard is dropped (#867): while the caller keeps
+    /// it, the entries are what the device holds and the epoch stays even.
+    pub async fn read_many_held(&self, idxs: &[u64]) -> DriveResult<(Preread, tokio::sync::MutexGuard<'_, ()>)> {
+        let io = self.page_io.lock().await;
+        let pre = self.read_many(idxs).await?;
+        Ok((pre, io))
+    }
+
     /// Put the pages of `idxs` in the cache, with no lock of the caller's
     /// held: what a change under the registry lock will read.
     pub async fn prefetch(&self, idxs: impl IntoIterator<Item = u64>) {

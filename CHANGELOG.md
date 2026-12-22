@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-21
+- **fix:** #867 a golden's slot snapshot no longer fails a pallet compose on contention: when three off-lock reads all see a slot table move, it reads once more with the tables' writes held off, under the registry's read guard. forge1's 14.26–14.28 composes failed with "golden slot table changed during three off-lock reads".
 - **test:** #858/#862 passed fresh-VM `sc-build 67b4dc5985` at `3c0a449d`: release compile, all-target Clippy, initramfs checks, 1,910 Rust tests and available runtime tests. The first runtime run saw one transient `/serve/v1` 503; the same-commit rerun passed. Image stage `801d800dc96e` and short node run `b68467dd98` are queued.
 
 ### 2026-12-20
