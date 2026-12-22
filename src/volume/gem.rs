@@ -795,18 +795,39 @@ impl GlobalExtentMap {
     }
 
     pub fn add_leg_beside(&mut self, existing: Leg, new: Leg) -> usize {
+        self.add_legs_beside(&[(existing, new)])
+    }
+
+    /// [`add_leg_beside`](Self::add_leg_beside) for many pairs `(existing,
+    /// new)` in one sweep of every map (#866). One sweep a pair was the legs
+    /// mend's 342 s hold of the extent map on forge1: 12,930 legs, each a
+    /// walk of every extent of every volume, under the write guard.
+    pub fn add_legs_beside(&mut self, adds: &[(Leg, Leg)]) -> usize {
         self.check_all();
+        if adds.is_empty() {
+            return 0;
+        }
+        let mut beside: HashMap<Leg, Vec<Leg>> = HashMap::with_capacity(adds.len());
+        for (existing, new) in adds {
+            beside.entry(*existing).or_default().push(*new);
+        }
         let mut added = 0usize;
         let mut touched: Vec<(VolumeId, u64)> = Vec::new();
         for (vid, vmap) in self.volumes.iter_mut() {
             vmap.extents.for_each_mut(|vext, loc| {
-                if loc.legs().any(|l| l == existing) && !loc.legs().any(|l| l == new) {
-                    loc.mirrors.push(new);
-                    added += 1;
-                    touched.push((*vid, vext));
-                    return true;
+                let news: Vec<Leg> = loc.legs().filter_map(|l| beside.get(&l)).flatten().copied().collect();
+                let mut changed = false;
+                for new in news {
+                    if !loc.legs().any(|l| l == new) {
+                        loc.mirrors.push(new);
+                        added += 1;
+                        changed = true;
+                    }
                 }
-                false
+                if changed {
+                    touched.push((*vid, vext));
+                }
+                changed
             });
         }
         for (v, e) in touched {
@@ -1354,6 +1375,41 @@ mod tests {
 
     fn loc(slab_id: SlabId, slot_idx: u64) -> ExtentLocation {
         ExtentLocation::new(slab_id, slot_idx)
+    }
+
+    /// #866: many adds in one sweep do what one sweep each did: a new leg
+    /// beside its existing one in every map that names it, once, and two
+    /// new legs beside the same one both.
+    #[test]
+    fn legs_added_beside_in_one_sweep_match_one_at_a_time() {
+        let (a, b) = (VolumeId::new(), VolumeId::new());
+        let (s1, s2, s3) = (cid(), cid(), cid());
+        let build = || {
+            let mut gem = GlobalExtentMap::new();
+            for e in 0..50 {
+                gem.insert(a, e, loc(s1, e));
+                // `b` shares the first half with `a` (a clone).
+                gem.insert(b, e, loc(s1, if e < 25 { e } else { 100 + e }));
+            }
+            gem
+        };
+        let mut adds: Vec<(Leg, Leg)> = (0..50).map(|e| (Leg::new(s1, e), Leg::new(s2, e))).collect();
+        adds.push((Leg::new(s1, 3), Leg::new(s3, 3)));
+        let mut one = build();
+        let n_one: usize = adds.iter().map(|(x, y)| one.add_leg_beside(*x, *y)).sum();
+        let mut batch = build();
+        let n_batch = batch.add_legs_beside(&adds);
+        assert_eq!(n_one, n_batch);
+        assert_eq!(n_batch, 50 + 25 + 2, "every map naming a leg, and both legs beside slot 3");
+        for v in [a, b] {
+            for e in 0..50 {
+                let x: Vec<Leg> = one.lookup(v, e).unwrap().legs().collect();
+                let y: Vec<Leg> = batch.lookup(v, e).unwrap().legs().collect();
+                assert_eq!(x, y, "{v:?} extent {e}");
+            }
+        }
+        // Once only: a second sweep adds nothing.
+        assert_eq!(batch.add_legs_beside(&adds), 0);
     }
 
     #[test]

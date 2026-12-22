@@ -565,7 +565,7 @@ impl Steps for Live {
     }
 
     async fn leg(&self, device: &str) -> Result<String, String> {
-        use crate::drive::handover::{Record, DEFAULT_PATH};
+        use crate::drive::handover::DEFAULT_PATH;
         let dev = crate::drive::open_path(device, false).await.map_err(|e| format!("cannot open {device}: {e}"))?;
         let found = crate::drive::discover::slabs_in_partitions(&dev).await;
         let registry = self.state.volume_manager.lock().await.registry().clone();
@@ -579,21 +579,20 @@ impl Steps for Live {
         }
         // The record the next start of the engine reads its legs from.
         let path = std::path::Path::new(DEFAULT_PATH);
-        let legs = match Record::read(path) {
-            Some(mut r) => {
-                if !r.system_legs.iter().any(|l| l == device) {
-                    r.system_legs.push(device.to_string());
-                }
-                if !r.slabs.iter().any(|l| l == device) {
-                    r.slabs.push(device.to_string());
-                }
-                if let Err(e) = r.write(path) {
-                    tracing::warn!("join: the handover record not written ({e}): a restart of the engine does not know {device} is a leg (#599)");
-                }
-                r.system_legs.len()
+        let mut legs = 1;
+        let updated = crate::drive::handover::update(path, |r| {
+            if !r.system_legs.iter().any(|l| l == device) {
+                r.system_legs.push(device.to_string());
             }
-            None => 1,
-        };
+            if !r.slabs.iter().any(|l| l == device) {
+                r.slabs.push(device.to_string());
+            }
+            legs = r.system_legs.len();
+            true
+        });
+        if let Err(e) = updated {
+            tracing::warn!("join: the handover record not written ({e}): a restart of the engine does not know {device} is a leg (#599)");
+        }
         let st = self.state.clone();
         let leg = device.to_string();
         tokio::spawn(crate::lockwatch::named("the legs mend (a join)", async move {

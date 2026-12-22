@@ -85,7 +85,7 @@ pub async fn pair_up_unlocked(vm: &TrackedMutex<VolumeManager>) -> PairReport {
 /// volume, when it has fewer copies: `mirror:n` at [`PAIR_RUNG`], a copy on
 /// each drive. A parity volume (already redundant across drives) and one with
 /// more copies keep theirs.
-fn mirror_policy(current: &RedundancyPolicy, n: u8) -> Option<RedundancyPolicy> {
+pub(crate) fn mirror_policy(current: &RedundancyPolicy, n: u8) -> Option<RedundancyPolicy> {
     match current.scheme {
         Redundancy::None => Some(RedundancyPolicy::mirror(n).at(PAIR_RUNG)),
         Redundancy::Mirror { copies } if copies < n => Some(RedundancyPolicy::mirror(n).at(PAIR_RUNG)),
@@ -110,6 +110,16 @@ pub async fn system_legs_here(mgr: &VolumeManager) -> usize {
     seen.len()
 }
 
+/// Count the drives with the system half here and tell the manager (#866),
+/// so a System-role volume made or cloned from now on is mirrored across
+/// them from its first write. Returns the count.
+pub async fn note_system_legs(vm: &TrackedMutex<VolumeManager>) -> usize {
+    let mut m = vm.lock().await;
+    let here = system_legs_here(&m).await;
+    m.set_system_legs(if here >= 2 { here } else { 0 });
+    here
+}
+
 /// A `storage:` layout's system half on every leg (#573): every System-role
 /// volume `mirror:n`, `n` the drives here with a System slab, resynced onto
 /// each; the data half (on the node-data set, redundant already) untouched.
@@ -117,7 +127,7 @@ pub async fn system_legs_here(mgr: &VolumeManager) -> usize {
 /// number of legs expected is said beside the number here, so a leg missing
 /// is never silent.
 pub async fn legs_up_unlocked(vm: &TrackedMutex<VolumeManager>, expected: usize) -> PairReport {
-    let here = system_legs_here(&*vm.lock().await).await;
+    let here = note_system_legs(vm).await;
     if here < expected {
         println!(
             "WARNING: SYSTEM LEGS DEGRADED: {here} of {expected} drive(s) with the system half are here; \
@@ -194,7 +204,12 @@ async fn mirror_up_unlocked(vm: &TrackedMutex<VolumeManager>, role: Option<SlabR
         owed.push((h.clone(), std::mem::take(&mut r.owed)));
     }
     // The replaced slots only once the maps that stopped naming them are on
-    // disk (#366).
+    // disk (#366). A pass that changed nothing (the periodic mend's usual
+    // case, #866) writes nothing.
+    let changed = report.policies_set > 0 || report.legs_added > 0 || owed.iter().any(|(_, o)| !o.is_empty());
+    if !changed {
+        return report;
+    }
     match VolumeManager::persist_detached_checked(vm).await {
         Ok(()) => {
             for (h, o) in owed {
@@ -417,6 +432,106 @@ mod tests {
         // Whole already: a second pass writes nothing.
         let again = legs_up_unlocked(&vm, 3).await;
         assert!(again.is_whole() && again.legs_added == 0 && again.policies_set == 0, "{again:?}");
+    }
+
+    /// #866: on a node whose system half is on three legs, a System volume
+    /// made after the count, and a clone of one made before it, are
+    /// `mirror:3` from their first write, so the mend finds nothing to add;
+    /// a data volume and a pinned one are left alone.
+    #[tokio::test]
+    async fn a_system_volume_made_after_the_count_is_on_every_leg_from_its_first_write() {
+        use crate::drive::slab::SlabFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let slot = 64 * 1024;
+        let mut mgr = VolumeManager::new(slot);
+        let mut legs = Vec::new();
+        for n in ["a", "b", "c"] {
+            let p = dir.path().join(format!("leg-{n}.raw")).display().to_string();
+            let dev = crate::drive::filedev::FileDevice::open_with_capacity(&p, 16 * 1024 * 1024).await.unwrap();
+            let slab = Slab::format(Arc::new(dev), slot, StorageTier::Hot).await.unwrap();
+            legs.push(slab.slab_id());
+            mgr.add_slab(slab).await;
+        }
+        let p = dir.path().join("data.raw").display().to_string();
+        let dev = crate::drive::filedev::FileDevice::open_with_capacity(&p, 16 * 1024 * 1024).await.unwrap();
+        mgr.add_slab(Slab::format_with(Arc::new(dev), SlabFormat::new(slot, StorageTier::Hot).with_role(SlabRole::Data)).await.unwrap()).await;
+        let before = mgr.create_volume_with("before", 4 * slot, crate::volume::CreateOptions::default()).await.unwrap();
+        assert!(mgr.get_volume_handle(&before).unwrap().redundancy().is_none(), "not counted yet");
+        let vm = TrackedMutex::new(mgr);
+        assert_eq!(note_system_legs(&vm).await, 3);
+        let mut m = vm.lock().await;
+        assert_eq!(m.system_legs(), 3);
+        let sys = m.create_volume_with("after", 4 * slot, crate::volume::CreateOptions::default()).await.unwrap();
+        let clone = m.create_snapshot(before, "clone").await.unwrap();
+        let data = m
+            .create_volume_with("data", 4 * slot, crate::volume::CreateOptions::default().in_role(SlabRole::Data))
+            .await
+            .unwrap();
+        for id in [sys, clone] {
+            assert_eq!(m.get_volume_handle(&id).unwrap().redundancy().scheme, Redundancy::Mirror { copies: 3 });
+            let v = m.get_volume(&id).unwrap();
+            v.write(0, &vec![0x66u8; 2 * slot as usize]).await.unwrap();
+            v.flush().await.unwrap();
+        }
+        assert!(m.get_volume_handle(&data).unwrap().redundancy().is_none(), "the data half is the set's");
+        {
+            let _pin = crate::volume::gem::pin_resident(m.gem()).await.unwrap();
+            let g = m.gem().read().await;
+            for id in [sys, clone] {
+                for (v, loc) in g.get_volume_map(&id).unwrap().extents.iter() {
+                    let on: HashSet<SlabId> = loc.legs().map(|l| l.slab_id).collect();
+                    assert_eq!(on, legs.iter().copied().collect(), "{id:?} extent {v}: on every leg from its write");
+                }
+            }
+        }
+        drop(m);
+        let r = legs_up_unlocked(&vm, 3).await;
+        assert!(r.is_whole(), "{r:?}");
+        assert_eq!(r.legs_added, 0, "nothing left for the mend: {r:?}");
+    }
+
+    /// #866: a golden shared by a clone, with more extents than one publish
+    /// slice, mirrored by the mend: every shared extent on every leg in both
+    /// maps (forge1's 12,930 legs were published under one guard).
+    #[tokio::test]
+    async fn the_mend_publishes_a_shared_golden_in_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = 64 * 1024;
+        let mut mgr = VolumeManager::new(slot);
+        let mut legs = Vec::new();
+        for n in ["a", "b"] {
+            let p = dir.path().join(format!("leg-{n}.raw")).display().to_string();
+            let dev = crate::drive::filedev::FileDevice::open_with_capacity(&p, 64 * 1024 * 1024).await.unwrap();
+            let slab = Slab::format(Arc::new(dev), slot, StorageTier::Hot).await.unwrap();
+            legs.push(slab.slab_id());
+            mgr.add_slab(slab).await;
+        }
+        let extents = 600u64;
+        let golden = mgr.create_volume_with("golden", extents * slot, crate::volume::CreateOptions::default()).await.unwrap();
+        {
+            let v = mgr.get_volume(&golden).unwrap();
+            for e in 0..extents {
+                v.write(e * slot, &vec![(e % 251) as u8; 4096]).await.unwrap();
+            }
+            v.flush().await.unwrap();
+        }
+        mgr.seal_volume(golden, None).await.unwrap();
+        let clone = mgr.create_snapshot(golden, "clone").await.unwrap();
+        let vm = TrackedMutex::new(mgr);
+        let r = legs_up_unlocked(&vm, 2).await;
+        assert!(r.is_whole(), "{:?}", r.problems);
+        assert!(r.legs_added as u64 >= extents, "a second leg of each shared extent: {r:?}");
+        let m = vm.lock().await;
+        let _pin = crate::volume::gem::pin_resident(m.gem()).await.unwrap();
+        let g = m.gem().read().await;
+        for id in [golden, clone] {
+            let map = g.get_volume_map(&id).unwrap();
+            assert_eq!(map.extents.iter().count() as u64, extents);
+            for (v, loc) in map.extents.iter() {
+                let on: HashSet<SlabId> = loc.legs().map(|l| l.slab_id).collect();
+                assert_eq!(on, legs.iter().copied().collect(), "{id:?} extent {v}: on both legs");
+            }
+        }
     }
 
     /// #608 (pvetest3 12.86): a sealed volume of the data half (a pvc

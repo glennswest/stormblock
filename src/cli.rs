@@ -9266,7 +9266,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
     ) -> anyhow::Result<String> {
         use crate::drive::handover::{InstallTicket, Record, DEFAULT_PATH, INSTALL_TICKET_PATH};
         let path = std::path::Path::new(DEFAULT_PATH);
-        let mut record = Record::read(path);
+        let record = Record::read(path);
         let root = record.as_ref().and_then(|r| r.devices.iter().find(|d| d.dev_id == 0).map(|d| d.volume.clone()));
         let sources: Vec<String> = record.as_ref().map(|r| r.slabs.clone()).unwrap_or_default();
         let (flow, _) = {
@@ -9289,16 +9289,19 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         flow.legs = ids;
         flow.leg_disks = legs.to_vec();
         quarantine_flow_sources(&*state.volume_manager.lock().await, &flow).await;
-        if let Some(r) = record.as_mut() {
-            for p in [flow.disk.clone(), data_disk.to_string()].into_iter().chain(legs.iter().cloned()) {
-                if !r.slabs.contains(&p) {
-                    r.slabs.push(p);
+        if record.is_some() {
+            let updated = crate::drive::handover::update(path, |r| {
+                for p in [flow.disk.clone(), data_disk.to_string()].into_iter().chain(legs.iter().cloned()) {
+                    if !r.slabs.contains(&p) {
+                        r.slabs.push(p);
+                    }
                 }
-            }
-            r.flow_over = Some(flow.clone());
-            r.local_boot = Some(flow.disk.clone());
-            r.system_legs = legs.to_vec();
-            if let Err(e) = r.write(path) {
+                r.flow_over = Some(flow.clone());
+                r.local_boot = Some(flow.disk.clone());
+                r.system_legs = legs.to_vec();
+                true
+            });
+            if let Err(e) = updated {
                 tracing::warn!("install: the handover record not written ({e}): an engine restart would not finish this flow-over (#623)");
             }
         }
@@ -9737,6 +9740,14 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         let legs = vec![first.clone(), leg.to_string()];
         lay_leg_boots(&legs, &first, &sources).await;
         Ok(true)
+    }
+
+    /// How often a running engine mends its system legs again (#866):
+    /// `STORMBLOCK_LEGS_MEND_SECS`, default 1800; 0 at start only.
+    fn legs_mend_every() -> std::time::Duration {
+        std::time::Duration::from_secs(
+            std::env::var("STORMBLOCK_LEGS_MEND_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1800),
+        )
     }
 
     /// What making a pair did, on the console (#350).
@@ -10181,6 +10192,15 @@ async fn handle_adopt_ublk(
             }
         }
 
+        // One hand-over at a time (#866): held until this engine serves. A
+        // second adopter (a boot unit restarting the engine the moment the
+        // incumbent exits, beside one started by hand) refuses here, having
+        // stood nothing down: two split forge1's 90 devices 43/47.
+        let handover_lock = crate::drive::handover::HandoverLock::take(std::path::Path::new(
+            crate::drive::handover::LOCK_PATH,
+        ))
+        .map_err(|why| anyhow::anyhow!("refused: {why}. Nothing was stood down"))?;
+
         let from_record = record.as_ref().map(|r| r.volumes_in_device_order());
         let volumes: &[String] = if !volumes.is_empty() {
             if let Some(recorded) = from_record.as_deref() {
@@ -10255,7 +10275,34 @@ async fn handle_adopt_ublk(
         // it is the only party that actually knows.
         // Device n serves the nth volume of the record: the ids are known
         // without reading anything from the slabs.
-        let dev_ids: Vec<u32> = (0..volumes.len() as u32).collect();
+        // From the record, each device by its own id (#866): the boot's are
+        // 0..n, an attach's whatever the kernel gave it. Given by hand, the
+        // nth volume is device n, as before the record.
+        let devices: Vec<crate::drive::handover::Device> = match record.as_ref() {
+            Some(r) if from_record.as_deref() == Some(volumes) => {
+                let mut d = r.devices_in_order();
+                // An attached device gone since it was recorded (a detach the
+                // record missed): nothing to adopt, said.
+                d.retain(|dev| {
+                    let gone = dev.attached.is_some() && matches!(crate::drive::ublk::dev_state(dev.dev_id), Ok(None));
+                    if gone {
+                        tracing::warn!("adopt: /dev/ublkb{} ({}) is in the handover record and no longer exists: skipped (#866)", dev.dev_id, dev.volume);
+                    }
+                    !gone
+                });
+                d
+            }
+            _ => volumes
+                .iter()
+                .enumerate()
+                .map(|(i, v)| crate::drive::handover::Device { dev_id: i as u32, volume: v.clone(), attached: None })
+                .collect(),
+        };
+        let attached_n = devices.iter().filter(|d| d.attached.is_some()).count();
+        if attached_n > 0 {
+            println!("adopt: {attached_n} device(s) attached after boot are adopted too (#866)");
+        }
+        let dev_ids: Vec<u32> = devices.iter().map(|d| d.dev_id).collect();
 
         // Refuse a handover that would abandon devices.
         //
@@ -10285,7 +10332,7 @@ async fn handle_adopt_ublk(
         // serves (#190): from the stand-down until this process serves the
         // devices, nothing on them answers — a read there is a hang, not an error.
         let restore_paths = adopt_preflight(slab_paths, meta, &dev_ids).await?;
-        steps.mark(format_args!("{} volume(s) to adopt; what the restore reads checked", volumes.len()));
+        steps.mark(format_args!("{} volume(s) to adopt; what the restore reads checked", devices.len()));
         // The window units wait in starts here: say so, for whoever holds them
         // (stormpump), until `serving`.
         write_handover_state("adopting", dev_ids.len(), None);
@@ -10329,7 +10376,7 @@ async fn handle_adopt_ublk(
                 // A test's injected failure (ci-adopt-retry-verify.sh).
                 let inject = fail_restores > 0;
                 fail_restores = fail_restores.saturating_sub(1);
-                let (opened_disks, record) = (&opened_disks, &record);
+                let (opened_disks, record, devices) = (&opened_disks, &record, &devices);
                 let pre = pre_attached.lock().unwrap().take();
                 async move {
                 if inject {
@@ -10366,22 +10413,25 @@ async fn handle_adopt_ublk(
                 // recovery with no server — loud, and retryable by running this
                 // again — where half-adopting a set would serve some queues and
                 // not others.
-                let mut serving: Vec<(u32, String, Arc<dyn BlockDevice>)> = Vec::new();
-                // Which volume each adopted device is, for the API's "in use" (#138).
+                let mut serving: Vec<(u32, String, Arc<dyn BlockDevice>, Option<(String, uuid::Uuid)>)> = Vec::new();
+                // Which volume each adopted boot device is, for the API's
+                // "in use" (#138); an attached one is an export (#866).
                 let mut adopted_ids: Vec<(u32, uuid::Uuid)> = Vec::new();
-                for (i, selector) in volumes.iter().enumerate() {
-                    let id = resolve_boot_volume(&mgr, selector).await?;
-                    adopted_ids.push((i as u32, id.0));
+                for d in devices {
+                    let id = resolve_boot_volume(&mgr, &d.volume).await?;
+                    if d.attached.is_none() {
+                        adopted_ids.push((d.dev_id, id.0));
+                    }
                     let name = mgr
                         .get_volume_handle(&id)
                         .expect("resolved volume exists")
                         .name()
                         .await;
                     let dev = mgr.get_volume(&id).expect("resolved volume exists");
-                    serving.push((i as u32, name, dev));
+                    serving.push((d.dev_id, name, dev, d.attached.clone().map(|key| (key, id.0))));
                 }
 
-                for (dev_id, name, dev) in &serving {
+                for (dev_id, name, dev, _) in &serving {
                     println!(
                         "  adopting /dev/ublkb{dev_id} ← {name} ({})",
                         crate::mgmt::config::human_size(dev.capacity_bytes())
@@ -10419,12 +10469,22 @@ async fn handle_adopt_ublk(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut threads = Vec::new();
     // As boot-local's (#522): the whole set counted against the limit first.
-    let needed: u64 = serving.iter().map(|(_, _, d)| crate::drive::ublk::fds_for(&**d)).sum();
+    let needed: u64 = serving.iter().map(|(_, _, d, _)| crate::drive::ublk::fds_for(&**d)).sum();
     match crate::fdlimit::room_for(needed) {
         Ok(f) => tracing::info!("{} device(s) need {needed} fds; {} open, limit {} (#522)", serving.len(), f.open, f.limit),
         Err(why) => adopt_failed(&format!("{} device(s) cannot all be served: {why}", serving.len()), &dev_ids),
     }
-    for (dev_id, name, dev) in serving {
+    // Attached after boot (#866): served as exports, which a detach takes
+    // down, registered once the export table exists.
+    let mut attached_exports: Vec<(String, uuid::Uuid, String, crate::mgmt::ublk_export::AdoptedExport)> = Vec::new();
+    for (dev_id, name, dev, attached) in serving {
+        if let Some((key, volume)) = attached {
+            match crate::mgmt::ublk_export::AdoptedExport::spawn(dev, dev_id, name) {
+                Ok(a) => attached_exports.push((key, volume, format!("/dev/ublkb{dev_id}"), a)),
+                Err(e) => tracing::error!("ublk adopt {dev_id}: no thread for it: {e}"),
+            }
+            continue;
+        }
         let rx = shutdown_rx.clone();
         let thread = std::thread::Builder::new()
             .name(format!("ublk-adopt-{dev_id}"))
@@ -10471,7 +10531,8 @@ async fn handle_adopt_ublk(
         dev_ids.len() - not_live.len(),
         dev_ids.len()
     ));
-    let live = threads.iter().filter(|t| !t.is_finished()).count();
+    let live = threads.iter().filter(|t| !t.is_finished()).count()
+        + attached_exports.iter().filter(|(_, _, _, a)| !a.is_finished()).count();
     if live == 0 {
         let _ = shutdown_tx.send(true);
         join_ublk_threads(threads, std::time::Duration::from_secs(10));
@@ -10490,19 +10551,23 @@ async fn handle_adopt_ublk(
     // with it, not with whoever wrote the record first.
     {
         let path = std::path::Path::new(crate::drive::handover::DEFAULT_PATH);
-        if let Some(mut rec) = crate::drive::handover::Record::read(path) {
-            if rec.engine_version.as_deref() != Some(crate::drive::handover::ENGINE_VERSION) {
-                rec.engine_version = Some(crate::drive::handover::ENGINE_VERSION.to_string());
-                if let Err(e) = rec.write(path) {
-                    tracing::warn!("could not record this engine's version in {}: {e}", path.display());
-                }
+        let stamped = crate::drive::handover::update(path, |rec| {
+            if rec.engine_version.as_deref() == Some(crate::drive::handover::ENGINE_VERSION) {
+                return false;
             }
+            rec.engine_version = Some(crate::drive::handover::ENGINE_VERSION.to_string());
+            true
+        });
+        if let Err(e) = stamped {
+            tracing::warn!("could not record this engine's version in {}: {e}", path.display());
         }
     }
-    if live < threads.len() {
+    // This engine serves: the next hand-over may begin (#866).
+    drop(handover_lock);
+    if live < threads.len() + attached_exports.len() {
         tracing::warn!(
             "adopted {live} of {} device(s); the rest are named in the errors above",
-            threads.len()
+            threads.len() + attached_exports.len()
         );
     }
     println!("Adopted {live} device(s). Serving until Ctrl+C.");
@@ -10524,6 +10589,8 @@ async fn handle_adopt_ublk(
     let mut state_store_final: Option<Arc<crate::state::StateStore>> = None;
     let mut data_dir_final: Option<String> = None;
     let mut state_final: Option<Arc<AppState>> = None;
+    // The engine whose export table holds the attached devices (#866).
+    let mut state_exports: Option<Arc<AppState>> = None;
 
     // The management API, in this process, over the manager that owns the
     // slab. There is nowhere else to put it: one writer per volume means a
@@ -10674,7 +10741,15 @@ async fn handle_adopt_ublk(
             for (dev_id, id) in &adopted_ids {
                 ublk.record_adopted(&id.to_string(), format!("/dev/ublkb{dev_id}"));
             }
+            // The predecessor's attached devices are this engine's exports
+            // now (#866): a detach takes them down, a hand-over hands them on.
+            for (key, volume, path, a) in std::mem::take(&mut attached_exports) {
+                ublk.adopt_export(&key, volume, path, a);
+            }
+            // Every device attached from here on goes into the record too.
+            ublk.set_handover_record(std::path::PathBuf::from(crate::drive::handover::DEFAULT_PATH));
         }
+        state_exports = Some(state.clone());
         // The serving surface too. An engine that took the devices over from
         // the initramfs *is* this node's engine, and layer 2 belongs to the
         // engine rather than to one of the two ways of becoming it.
@@ -10835,6 +10910,10 @@ async fn handle_adopt_ublk(
             if legs > 0 {
                 let st = state.clone();
                 tokio::spawn(crate::lockwatch::named("the legs mend", async move {
+                    // Counted at once (#866): a System volume made or cloned
+                    // from here on is mirrored across the legs from its first
+                    // write, not at the next start.
+                    crate::pair::note_system_legs(&st.volume_manager).await;
                     let grace = flow_boot_grace_for(false);
                     if !grace.is_zero() {
                         wait_for_boot_quiet(grace, FLOW_BOOT_QUIET).await;
@@ -10842,6 +10921,21 @@ async fn handle_adopt_ublk(
                     let r = crate::pair::legs_up_unlocked(&st.volume_manager, legs + 1).await;
                     if r.legs_added > 0 || !r.is_whole() {
                         say_legs(&r);
+                    }
+                    // And again while the engine runs (#866): whatever reached
+                    // one leg anyway (a volume another path made) is mirrored
+                    // within the interval, in small slices, not at the next
+                    // hand-over. A pass with nothing to do writes nothing.
+                    let every = legs_mend_every();
+                    if every.is_zero() {
+                        return;
+                    }
+                    loop {
+                        tokio::time::sleep(every).await;
+                        let r = crate::pair::legs_up_unlocked(&st.volume_manager, legs + 1).await;
+                        if r.legs_added > 0 || !r.is_whole() {
+                            say_legs(&r);
+                        }
                     }
                 }));
             }
@@ -10887,6 +10981,24 @@ async fn handle_adopt_ublk(
     }
 
     let sig = stop.wait().await?;
+    // The attached devices let go for recovery like the boot's (#866): the
+    // next engine adopts them from the handover record. Never stopped: a
+    // container's root on one stays mounted across the hand-over.
+    let attached_release: Vec<Arc<std::sync::atomic::AtomicBool>> =
+        attached_exports.into_iter().map(|(_, _, _, a)| a.release()).collect();
+    let exports_release = match state_exports.as_ref() {
+        Some(st) => match tokio::time::timeout(std::time::Duration::from_secs(3), st.ublk_exports.lock()).await {
+            Ok(mut m) => m.release_all(),
+            Err(_) => {
+                tracing::warn!("adopt: the export table is held: its attached devices not released for recovery (#866)");
+                crate::mgmt::ublk_export::ShutdownWait::none()
+            }
+        },
+        None => crate::mgmt::ublk_export::ShutdownWait::none(),
+    };
+    if !exports_release.is_empty() || !attached_release.is_empty() {
+        println!("adopt: {sig}: releasing {} attached ublk device(s) for recovery (#866)", exports_release.len() + attached_release.len());
+    }
     // An orderly stop (#144), within the ~10 s a supervisor (and a successor
     // standing this one down) waits. The devices are released for recovery
     // at once — never stopped: they outlive this process, and whoever comes
@@ -10943,8 +11055,18 @@ async fn handle_adopt_ublk(
             }
         }
     };
-    let ((), (), stuck) = tokio::join!(capture, persist, release);
-    let stuck = stuck.unwrap_or(0);
+    let attached_settle = async {
+        let left = exports_release.settle(std::time::Duration::from_secs(10)).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while attached_release.iter().any(|d| !d.load(std::sync::atomic::Ordering::SeqCst))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        left.len() + attached_release.iter().filter(|d| !d.load(std::sync::atomic::Ordering::SeqCst)).count()
+    };
+    let ((), (), stuck, attached_stuck) = tokio::join!(capture, persist, release, attached_settle);
+    let stuck = stuck.unwrap_or(0) + attached_stuck;
     if stuck > 0 {
         eprintln!("WARNING: {stuck} ublk export(s) did not finish their teardown");
     }
@@ -12504,6 +12626,7 @@ async fn handle_boot_local(
                 .map(|(dev_id, name, _)| crate::drive::handover::Device {
                     dev_id: *dev_id,
                     volume: name.clone(),
+                    attached: None,
                 })
                 .collect(),
             flow_over: laid_flow_over.clone(),

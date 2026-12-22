@@ -1,5 +1,25 @@
 # stormblock — work plan
 
+## #866 forge1 hand-over: attached devices, record, lock, legs mend — 2026-12-22
+
+- Attached (post-boot) ublk devices recoverable; detach and daemon stop
+  stop+delete (`stop_for_good`); adopt mode's stop releases them.
+- `handover.json` carries attached devices (dev id, volume id, export key),
+  rewritten by the export table on every change; `handover::update` serialises
+  every writer in the process.
+- `adopt-ublk`: devices by recorded id, attached ones adopted as exports
+  (`AdoptedExport`, `adopt_export`), gone ones skipped; `handover.lock` flock
+  from before the stand-down until serving.
+- Legs mend: `publish_deferred` in slices of 256, `add_legs_beside` one sweep.
+- System volumes `mirror:N` at create/clone once the legs are counted
+  (`VolumeManager::set_system_legs`, `pair::note_system_legs`); periodic mend
+  (`STORMBLOCK_LEGS_MEND_SECS`), no persist when nothing changed.
+- Not here: the snapshot-controller devices left attached after their
+  containers exited are not detached by their caller (stormcos/kubelet side).
+- [ ] `sc-build --wait 'sh check.sh'`; a forge1 hand-over with post-boot
+  devices (container roots, control plane) mounted, and a second adopter
+  started during it.
+
 ## #867 golden slot snapshot under contention — 2026-12-22
 
 - forge1 (3c0a449, wave 14.27): both release pallets failed `golden slot

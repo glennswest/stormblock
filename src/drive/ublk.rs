@@ -521,6 +521,10 @@ pub struct UblkServer {
     /// Adopt the device that already exists at this id rather than creating
     /// one. See [`UblkServer::adopting`].
     adopt: Option<u32>,
+    /// Stop and delete the device when the server is told to stop, even
+    /// though it is recoverable (#866): a detach is the end of the device;
+    /// only a hand-over lets it go for the next engine.
+    for_good: AtomicBool,
 }
 
 impl UblkServer {
@@ -540,7 +544,17 @@ impl UblkServer {
             dev_sectors: Arc::new(AtomicU64::new(0)),
             recoverable: false,
             adopt: None,
+            for_good: AtomicBool::new(false),
         }
+    }
+
+    /// When told to stop, stop and delete the device rather than let it go
+    /// for recovery (#866). A recoverable device made by an attach is still
+    /// the attach's: its detach takes it down, as before it was recoverable,
+    /// and only an engine handing over leaves it for its successor. Set
+    /// before the stop is signalled.
+    pub fn stop_for_good(&self) {
+        self.for_good.store(true, Ordering::SeqCst);
     }
 
     /// Request a specific device ID (e.g., 0 for `/dev/ublkb0`).
@@ -1249,7 +1263,7 @@ impl UblkServer {
         // Adopted devices too: this server inherited a device that was created
         // recoverable, and handing it on is the same act as handing it over
         // was. A node upgrades its engine by doing this repeatedly.
-        let recoverable = self.recoverable || self.adopt.is_some();
+        let recoverable = (self.recoverable || self.adopt.is_some()) && !self.for_good.load(Ordering::SeqCst);
         // Whatever ends now is this engine's own doing (#299).
         note_stopping(assigned_id);
         if recoverable {

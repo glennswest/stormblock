@@ -388,6 +388,13 @@ pub struct UblkExportManager {
     /// attach of the same volume waits for the first's answer instead of
     /// starting another server. The lock is not held while one comes up.
     pending: HashMap<String, Answer>,
+    /// The handover record this engine's attached devices are written into
+    /// as they come and go (#866), so the next engine adopts them too. Set
+    /// by a node's engine (`adopt-ublk`); `None` in a daemon.
+    record: Option<std::path::PathBuf>,
+    /// The engine is handing its devices over (#866): every export was let
+    /// go for recovery, and no new device is made.
+    releasing: bool,
 }
 
 /// What an attach that is still coming up will answer: `None` until it has,
@@ -409,6 +416,64 @@ pub enum Begin {
 
 /// What holds a volume while its ublk device is coming up (#493).
 const STARTING: &str = "a ublk device being started";
+
+/// Why no device is made while the engine hands its devices over (#866).
+pub const HANDING_OVER: &str = "the engine is handing its ublk devices over to its successor; attach again once it serves";
+
+/// A device an adopting engine serves that its predecessor had attached
+/// (#866): its server, run on a thread of its own as an export's is, and
+/// what [`UblkExportManager::adopt_export`] needs to take it down later.
+#[cfg(target_os = "linux")]
+pub struct AdoptedExport {
+    server: Arc<crate::drive::ublk::UblkServer>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    exit: Exit,
+    /// The export table's holds, once it has the device: a detach leaves
+    /// one for the thread to release as it exits.
+    holds: Arc<std::sync::OnceLock<crate::volume::holds::ServeHolds>>,
+}
+
+#[cfg(target_os = "linux")]
+impl AdoptedExport {
+    /// Adopt `/dev/ublkb{dev_id}` for `device`, on a thread of its own.
+    pub fn spawn(device: Arc<dyn BlockDevice>, dev_id: u32, name: String) -> std::io::Result<AdoptedExport> {
+        let server = Arc::new(crate::drive::ublk::UblkServer::new(device).adopting(dev_id));
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exit: Exit = Default::default();
+        let holds: Arc<std::sync::OnceLock<crate::volume::holds::ServeHolds>> = Default::default();
+        let (runner, thread_done, thread_exit, thread_holds) = (server.clone(), done.clone(), exit.clone(), holds.clone());
+        std::thread::Builder::new().name(format!("ublk-adopt-{dev_id}")).spawn(move || {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => {
+                    let listed = crate::mgmt::debug::register_runtime(format!("ublk-adopt-{dev_id} ({name})"), rt.handle().clone());
+                    if let Err(e) = rt.block_on(runner.run(rx)) {
+                        tracing::error!("ublk adopt {dev_id} ({name}): {e}");
+                    }
+                    drop(listed);
+                }
+                Err(e) => tracing::error!("ublk adopt {dev_id} ({name}): runtime init failed: {e}"),
+            }
+            // Not yet in the table: nothing was left to release.
+            let none = crate::volume::holds::ServeHolds::default();
+            server_exited(thread_holds.get().unwrap_or(&none), &thread_exit, &thread_done);
+        })?;
+        Ok(AdoptedExport { server, shutdown, done, exit, holds })
+    }
+
+    /// Whether its server has exited (an adopt that failed early).
+    pub fn is_finished(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Let the device go for recovery without registering it: an adopt
+    /// that gives up.
+    pub fn release(self) -> Arc<std::sync::atomic::AtomicBool> {
+        let _ = self.shutdown.send(true);
+        self.done
+    }
+}
 
 /// Why no device is made on a node without ublk (#554: said only then, never
 /// for a device that did not come up).
@@ -645,7 +710,93 @@ impl UblkExportManager {
             available: ublk_available(),
             holds: Default::default(),
             pending: HashMap::new(),
+            record: None,
+            releasing: false,
         }
+    }
+
+    /// Keep the devices this engine attaches in the handover record at
+    /// `path` (#866): written now, and whenever one is made or taken down.
+    pub fn set_handover_record(&mut self, path: std::path::PathBuf) {
+        self.record = Some(path);
+        self.write_record();
+    }
+
+    /// The attached devices, as the handover record names them (#866): the
+    /// kernel's id, the engine's volume id and the export's key.
+    fn attached_devices(&self) -> Vec<crate::drive::handover::Device> {
+        let mut out: Vec<crate::drive::handover::Device> = self
+            .exports
+            .iter()
+            .filter_map(|(key, e)| {
+                let dev_id = e.device_path.strip_prefix("/dev/ublkb")?.parse().ok()?;
+                let (volume, _) = e.held.as_ref()?;
+                Some(crate::drive::handover::Device { dev_id, volume: volume.to_string(), attached: Some(key.clone()) })
+            })
+            .collect();
+        out.sort_by_key(|d| d.dev_id);
+        out
+    }
+
+    /// The handover record brought up to date with the attached devices
+    /// (#866). Not fatal: said, and the next change writes it again.
+    fn write_record(&self) {
+        let Some(path) = self.record.as_deref() else { return };
+        let devices = self.attached_devices();
+        if let Err(e) = crate::drive::handover::update(path, |r| r.set_attached(devices)) {
+            tracing::warn!(
+                "the handover record at {} not brought up to date with the attached ublk devices ({e}): \
+                 a hand-over now would refuse, naming them (#866)",
+                path.display()
+            );
+        }
+    }
+
+    /// Let every attached device go for recovery, for an engine handing over
+    /// (#866): their servers stop without stopping the devices, which the
+    /// next engine adopts from the handover record; no new device is made
+    /// from now on. Signals, and returns; the caller waits.
+    #[cfg(target_os = "linux")]
+    pub fn release_all(&mut self) -> ShutdownWait {
+        self.releasing = true;
+        let exports: Vec<Export> = self.exports.drain().map(|(_, e)| e).collect();
+        let devices = exports
+            .into_iter()
+            .map(|export| {
+                let _ = export.shutdown.send(true);
+                self.release(&export);
+                (export.device_path, export.done)
+            })
+            .collect();
+        ShutdownWait { devices }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn release_all(&mut self) -> ShutdownWait {
+        self.releasing = true;
+        self.shutdown_all()
+    }
+
+    /// Serve, as an export a detach takes down, a device this engine adopted
+    /// that its predecessor had attached (#866): `key` is the export's key
+    /// as the predecessor recorded it.
+    #[cfg(target_os = "linux")]
+    pub fn adopt_export(&mut self, key: &str, volume: uuid::Uuid, device_path: String, adopted: AdoptedExport) {
+        let _ = adopted.holds.set(self.holds.clone());
+        let what = format!("ublk device {device_path}");
+        self.holds.hold(volume, what.clone());
+        self.exports.insert(
+            key.to_string(),
+            Export {
+                device_path,
+                shutdown: adopted.shutdown,
+                server: Some(adopted.server),
+                done: adopted.done,
+                exit: adopted.exit,
+                held: Some((volume, what)),
+            },
+        );
+        self.write_record();
     }
 
     /// Hold every volume served here in the volume manager's `holds`, so it
@@ -694,6 +845,9 @@ impl UblkExportManager {
         if !self.available {
             return Begin::Unavailable(NOT_AVAILABLE.into());
         }
+        if self.releasing {
+            return Begin::Unavailable(HANDING_OVER.into());
+        }
         match self.start(volume_id, device) {
             Some(launch) => {
                 // Held from now, not from when the device is ready (#493): a
@@ -713,10 +867,18 @@ impl UblkExportManager {
     /// server down. Returns what the attach answers.
     pub fn finish(&mut self, volume_id: &str, launch: Launch, ready: Result<String, String>) -> Result<String, String> {
         self.pending.remove(volume_id);
+        // Came up while the engine hands over (#866): not in the record the
+        // successor reads, so taken down rather than left to nobody.
+        let ready = if self.releasing { ready.and_then(|_| Err(HANDING_OVER.to_string())) } else { ready };
         let device_path = match ready {
             Ok(p) => p,
             Err(why) => {
                 tracing::error!(volume = volume_id, "ublk export did not come up: {why}");
+                // Recoverable (#866), and never handed over: deleted.
+                #[cfg(target_os = "linux")]
+                if let Some(server) = &launch.server {
+                    server.stop_for_good();
+                }
                 let _ = launch.shutdown.send(true);
                 // Held until the server has exited (#554): told to stop, it
                 // can still bring the device up, and on forge1 the kernel's
@@ -759,6 +921,7 @@ impl UblkExportManager {
             existing_before = %launch.before,
             "ublk export created"
         );
+        self.write_record();
         Ok(device_path)
     }
 
@@ -839,6 +1002,11 @@ impl UblkExportManager {
         let devices = exports
             .into_iter()
             .map(|export| {
+                // Recoverable since #866, and a stopping daemon has no
+                // successor to hand them to: stopped and deleted, as before.
+                if let Some(server) = &export.server {
+                    server.stop_for_good();
+                }
                 let _ = export.shutdown.send(true);
                 self.release(&export);
                 (export.device_path, export.done)
@@ -866,10 +1034,23 @@ impl UblkExportManager {
     /// that had been deleted (EIO). The returned wait says when the device
     /// is gone, for a caller that wants to answer only then.
     pub fn remove(&mut self, volume_id: &str) -> ShutdownWait {
+        let had = self.exports.contains_key(volume_id);
+        let wait = self.remove_export(volume_id);
+        if had {
+            self.write_record();
+        }
+        wait
+    }
+
+    fn remove_export(&mut self, volume_id: &str) -> ShutdownWait {
         let Some(e) = self.exports.remove(volume_id) else { return ShutdownWait::none() };
         #[cfg(target_os = "linux")]
         {
-            // The server removes the kernel device on exit.
+            // The server removes the kernel device on exit: stopped and
+            // deleted, though it was made recoverable (#866).
+            if let Some(server) = &e.server {
+                server.stop_for_good();
+            }
             let _ = e.shutdown.send(true);
             if e.server.is_some() {
                 if let Some((volume, what)) = &e.held {
@@ -934,7 +1115,11 @@ impl UblkExportManager {
         let seq = self.next_id;
         self.next_id += 1;
         let (shutdown, rx) = tokio::sync::watch::channel(false);
-        let server = Arc::new(UblkServer::new(device));
+        // Recoverable (#866): a device made after boot is handed to the next
+        // engine like a boot device. forge1's container roots and control
+        // plane were not, and a hand-over left their mounts on EIO. A detach
+        // still stops and deletes it (`stop_for_good`).
+        let server = Arc::new(UblkServer::new(device).recoverable(true));
         let runner = server.clone();
         let id = seq;
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1414,6 +1599,46 @@ mod tests {
         server_exited(&holds, &launch.exit.clone(), &launch.done.clone());
         assert!(mgr.finish(&b.to_string(), launch, Err("x".into())).is_err());
         assert!(holds.held_by(b).is_empty(), "a server already gone holds nothing");
+    }
+
+    /// #866: the devices this engine attaches are in the handover record,
+    /// by the kernel's id, the volume and the export's key, as they come and
+    /// go; the boot devices stay. Once the engine hands over, no new device
+    /// is made.
+    #[test]
+    fn attached_devices_follow_the_handover_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handover.json");
+        std::fs::write(&path, r#"{"slabs":["/dev/sda"],"devices":[{"dev_id":0,"volume":"root"}]}"#).unwrap();
+        let mut mgr = UblkExportManager::new();
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        mgr.insert_fake(&a.to_string(), "/dev/ublkb93");
+        mgr.set_handover_record(path.clone());
+        mgr.insert_fake(&b.to_string(), "/dev/ublkb91");
+        mgr.write_record();
+        let r = crate::drive::handover::Record::read(&path).unwrap();
+        let got: Vec<(u32, String, Option<String>)> =
+            r.devices_in_order().into_iter().map(|d| (d.dev_id, d.volume, d.attached)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "root".to_string(), None),
+                (91, b.to_string(), Some(b.to_string())),
+                (93, a.to_string(), Some(a.to_string())),
+            ]
+        );
+        let _ = mgr.remove(&a.to_string());
+        let r = crate::drive::handover::Record::read(&path).unwrap();
+        assert_eq!(r.devices_in_order().iter().map(|d| d.dev_id).collect::<Vec<_>>(), vec![0, 91], "a detach leaves the record");
+
+        let _ = mgr.release_all();
+        mgr.available = true;
+        let spec = crate::drive::emulated::EmulatedSpec::parse("emulated://ublk-handing-over?size=16M").unwrap().unwrap();
+        let dev: Arc<dyn BlockDevice> = Arc::new(crate::drive::emulated::open(&spec).unwrap());
+        match mgr.begin(&uuid::Uuid::new_v4().to_string(), dev) {
+            Begin::Unavailable(why) => assert_eq!(why, HANDING_OVER),
+            _ => panic!("no device is made while the engine hands over"),
+        }
     }
 
     /// #554: no ublk on the node is the only "not available"; a device

@@ -417,6 +417,11 @@ pub struct VolumeManager {
     /// flow-over from a fresh clone (#171) instead of finding volumes missing
     /// and re-installing.
     flowing_into: std::sync::Mutex<Vec<(SlabId, Vec<SlabId>)>>,
+    /// The drives a `storage:` layout's system half is on here (#573), once
+    /// it is two or more: every System-role volume made or cloned from then
+    /// on is `mirror:n` from its first write (#866), as the legs mend makes
+    /// the ones already there. 0: not such a node.
+    system_legs: u8,
     /// What serves each volume as a device right now (#267): a held volume
     /// is not deleted, whichever path asks.
     holds: holds::ServeHolds,
@@ -807,6 +812,7 @@ impl VolumeManager {
             records_on_slab: Default::default(),
             lost: HashMap::new(),
             v2: Default::default(),
+            system_legs: 0,
         }
     }
 
@@ -850,6 +856,7 @@ impl VolumeManager {
             records_on_slab: Default::default(),
             lost: HashMap::new(),
             v2: Default::default(),
+            system_legs: 0,
         })
     }
 
@@ -2392,6 +2399,28 @@ impl VolumeManager {
         paired
     }
 
+    /// The drives this node's system half is on (#573, #866), as the legs
+    /// mend counted them: from now on a System-role volume made or cloned
+    /// here is mirrored across them from its first write, never left for
+    /// the next start's mend (forge1: 12,930 extents on one leg after 29 h).
+    pub fn set_system_legs(&mut self, n: usize) {
+        self.system_legs = u8::try_from(n).unwrap_or(u8::MAX);
+    }
+
+    pub fn system_legs(&self) -> u8 {
+        self.system_legs
+    }
+
+    /// `policy`, raised to `mirror:n` at the drive for a System-role volume
+    /// not pinned to a slab on a node whose system half is on `n` >= 2
+    /// drives (#866): what the legs mend would give it, given at once.
+    fn with_system_legs(&self, role: SlabRole, pinned: bool, policy: RedundancyPolicy) -> RedundancyPolicy {
+        if self.system_legs < 2 || role != SlabRole::System || pinned {
+            return policy;
+        }
+        crate::pair::mirror_policy(&policy, self.system_legs).unwrap_or(policy)
+    }
+
     pub async fn create_volume_with(
         &mut self,
         name: &str,
@@ -2449,6 +2478,9 @@ impl VolumeManager {
             (None, Some(r)) => r,
             (None, None) => self.registry.read().await.default_role(opts.extent_size.unwrap_or(0)),
         };
+        // A `storage:` layout's system half (#866): mirrored across its legs
+        // from the first write, as the pair above.
+        opts.redundancy = self.with_system_legs(role, opts.placement.pinned.is_some(), opts.redundancy);
         let extent_size = self.choose_extent_size(role, opts.placement.pinned, virtual_size, opts.extent_size).await?;
         let needed = opts.redundancy.scheme.width();
         if needed > 1 {
@@ -4051,6 +4083,9 @@ impl VolumeManager {
             None => (RedundancyPolicy::none(), Vec::new(), SlabRole::System, None, thin::Lba::DEFAULT, StorageTier::Hot, thin::Layout::default()),
         };
         let tier = asked.unwrap_or(tier);
+        // A clone's own extents (its copy-on-writes) on every system leg
+        // (#866), whatever its source was given.
+        let policy = self.with_system_legs(role, pinned.is_some(), policy);
         // A clone of a pinned volume shares its slots on that slab, and its
         // copy-on-writes stay there with them (#150).
         let handle = ThinVolumeHandle::with_redundancy(

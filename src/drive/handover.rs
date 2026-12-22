@@ -38,6 +38,13 @@ pub struct Device {
     /// what the node's operator and its logs both use, and it is resolved
     /// through the same metadata the successor has already loaded.
     pub volume: String,
+    /// A device the engine made after boot, by an attach (a container root,
+    /// a pod's volume), with the key its export is known by (#866): the
+    /// successor adopts it like a boot device and serves it as an export a
+    /// detach takes down. `volume` is then the engine's volume id. Absent:
+    /// a boot device, served as long as the engine runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<String>,
 }
 
 /// A local disk the boot laid out but did not fill.
@@ -421,12 +428,114 @@ impl Record {
         std::fs::rename(&tmp, path)
     }
 
+    /// The devices in device order, ids and all: what an adopting server
+    /// takes over (#866: the boot devices' ids are 0..n, an attach's are
+    /// whatever the kernel gave it).
+    pub fn devices_in_order(&self) -> Vec<Device> {
+        let mut d = self.devices.clone();
+        d.sort_by_key(|e| e.dev_id);
+        d
+    }
+
+    /// The devices made after boot replaced by `attached` (#866); the boot
+    /// devices kept. Whether anything changed.
+    pub fn set_attached(&mut self, mut attached: Vec<Device>) -> bool {
+        attached.sort_by_key(|d| d.dev_id);
+        let now: Vec<Device> = self.devices.iter().filter(|d| d.attached.is_some()).cloned().collect();
+        if now == attached {
+            return false;
+        }
+        self.devices.retain(|d| d.attached.is_none());
+        self.devices.extend(attached);
+        self.devices.sort_by_key(|d| d.dev_id);
+        true
+    }
+
     /// Read it, or `None` when there is none — which is not an error. A node
     /// where the devices were created by something that predates this record
     /// still adopts, from the explicit list.
     pub fn read(path: &std::path::Path) -> Option<Record> {
         let bytes = std::fs::read(path).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+}
+
+/// One rewrite of a record at a time in this process (#866): the export
+/// table's devices, a join's legs and an install's flow-over each read,
+/// change and write it, and two at once lost one's change.
+static UPDATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Read the record at `path`, change it with `f`, and write it if `f` says
+/// it changed. `Ok(false)`: no record there (not a node that boots through
+/// a handover) or nothing changed.
+pub fn update(path: &std::path::Path, f: impl FnOnce(&mut Record) -> bool) -> std::io::Result<bool> {
+    let _one = UPDATING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut record) = Record::read(path) else { return Ok(false) };
+    if !f(&mut record) {
+        return Ok(false);
+    }
+    record.write(path)?;
+    Ok(true)
+}
+
+/// Where an adopter holds its hand-over (#866), beside the record: one
+/// hand-over at a time on a node.
+pub const LOCK_PATH: &str = "/run/stormblock/handover.lock";
+
+/// A hand-over in progress, held from before the incumbent is stood down
+/// until this engine serves (#866). forge1 (2026-12-22): a hand-started
+/// `adopt-ublk` stood the incumbent down, the boot unit started another the
+/// moment it exited, and the two split the 90 devices 43/47, both serving
+/// the same slabs. An flock: the kernel lets go of it when its holder dies,
+/// so a crashed adopter never blocks the next.
+pub struct HandoverLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+impl HandoverLock {
+    /// Take the lock at `path`, or say who holds it. Never waits: a second
+    /// adopter refuses, and the incumbent keeps (or the first adopter
+    /// takes) the devices.
+    #[cfg(unix)]
+    pub fn take(path: &std::path::Path) -> Result<HandoverLock, String> {
+        use std::io::{Read, Seek, Write};
+        use std::os::unix::io::AsRawFd;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            let mut holder = String::new();
+            let _ = file.read_to_string(&mut holder);
+            let holder = holder.trim();
+            return Err(if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                format!(
+                    "another hand-over is in progress{}: only one adopter may stand the incumbent down",
+                    if holder.is_empty() { String::new() } else { format!(" (pid {holder})") }
+                )
+            } else {
+                format!("cannot lock {}: {err}", path.display())
+            });
+        }
+        let _ = file.set_len(0);
+        let _ = file.rewind();
+        let _ = write!(file, "{}", std::process::id());
+        let _ = file.flush();
+        Ok(HandoverLock { _file: file })
+    }
+
+    #[cfg(not(unix))]
+    pub fn take(_path: &std::path::Path) -> Result<HandoverLock, String> {
+        Ok(HandoverLock {})
     }
 }
 
@@ -635,6 +744,52 @@ mod retry_tests {
 mod tests {
     use super::*;
 
+    /// #866: the attached devices are replaced as the export table changes;
+    /// the boot devices stay; an older record (no `attached`) still reads.
+    #[test]
+    fn the_record_keeps_the_boot_devices_and_follows_the_attached_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handover.json");
+        std::fs::write(
+            &path,
+            r#"{"slabs":["/dev/sda"],"devices":[{"dev_id":1,"volume":"data"},{"dev_id":0,"volume":"root"}]}"#,
+        )
+        .unwrap();
+        let ctr = |id: u32, key: &str| Device { dev_id: id, volume: format!("vol-{id}"), attached: Some(key.into()) };
+        assert!(update(&path, |r| r.set_attached(vec![ctr(97, "k97"), ctr(90, "k90")])).unwrap());
+        let r = Record::read(&path).unwrap();
+        let ids: Vec<u32> = r.devices_in_order().iter().map(|d| d.dev_id).collect();
+        assert_eq!(ids, vec![0, 1, 90, 97]);
+        assert_eq!(r.volumes_in_device_order(), vec!["root", "data", "vol-90", "vol-97"]);
+        // The same set again: nothing written.
+        assert!(!update(&path, |r| r.set_attached(vec![ctr(90, "k90"), ctr(97, "k97")])).unwrap());
+        // One detached.
+        assert!(update(&path, |r| r.set_attached(vec![ctr(97, "k97")])).unwrap());
+        let r = Record::read(&path).unwrap();
+        let ids: Vec<u32> = r.devices_in_order().iter().map(|d| d.dev_id).collect();
+        assert_eq!(ids, vec![0, 1, 97]);
+        assert_eq!(r.devices_in_order()[2].attached.as_deref(), Some("k97"));
+        // No record: not a node that hands over; nothing made.
+        let none = dir.path().join("none.json");
+        assert!(!update(&none, |r| r.set_attached(vec![ctr(5, "k")])).unwrap());
+        assert!(!none.exists());
+    }
+
+    /// #866: one hand-over at a time; the next once the first is done, or
+    /// its adopter gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_adopter_refuses_while_a_hand_over_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handover.lock");
+        let first = HandoverLock::take(&path).unwrap();
+        let why = HandoverLock::take(&path).err().expect("a second hand-over refused");
+        assert!(why.contains("another hand-over is in progress"), "{why}");
+        assert!(why.contains(&std::process::id().to_string()), "names the holder: {why}");
+        drop(first);
+        let _again = HandoverLock::take(&path).expect("free once the first let go");
+    }
+
     fn a_record() -> Record {
         Record {
             slabs: vec!["/dev/sda4".into()],
@@ -646,9 +801,9 @@ mod tests {
             engine_version: None,
             system_legs: Vec::new(),
             devices: vec![
-                Device { dev_id: 0, volume: "stormpump".into() },
-                Device { dev_id: 2, volume: "sbregistry".into() },
-                Device { dev_id: 1, volume: "stormblock".into() },
+                Device { dev_id: 0, volume: "stormpump".into(), attached: None },
+                Device { dev_id: 2, volume: "sbregistry".into(), attached: None },
+                Device { dev_id: 1, volume: "stormblock".into(), attached: None },
             ],
         }
     }

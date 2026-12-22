@@ -484,6 +484,11 @@ struct Deferred {
     shares: u32,
 }
 
+/// Deferred legs published under one guard of the extent map (#866): a
+/// sweep of every map each (rewrite, add, count), so a slice holds the map
+/// for three sweeps, never one a leg.
+const PUBLISH_SLICE: usize = 256;
+
 /// What one extent or stripe of a resync did.
 #[derive(Debug, Default)]
 struct UnitOutcome {
@@ -3674,9 +3679,18 @@ impl ThinVolumeHandle {
         // The exact count each still-unpublished new slot needs after the
         // map rewrite. It may be above or below the count at allocation.
         let mut adjusted: Vec<(Leg, u32)> = Vec::new();
-        {
+        // In slices, the extent map let go between them (#866): one guard
+        // for every deferred leg held forge1's map 342 s after a hand-over
+        // (12,930 legs), with every ublk flush and API call behind it. Each
+        // slice is judged and published whole under its own guard, so a
+        // slice is as atomic as the whole sweep was; nothing here does I/O.
+        let mut deferred = deferred.into_iter().peekable();
+        while deferred.peek().is_some() {
+            let slice: Vec<Deferred> = deferred.by_ref().take(PUBLISH_SLICE).collect();
+            let mut slice_moves: HashMap<Leg, Leg> = HashMap::new();
+            let mut slice_adds: Vec<(Leg, Leg)> = Vec::new();
             let mut gem = self.gem.write().await;
-            for d in deferred {
+            for d in slice {
                 raised.insert(d.new, d.shares);
                 let still_shared = if d.parity {
                     gem.lookup_parity(self.id, d.vext).map(|g| {
@@ -3696,9 +3710,9 @@ impl ThinVolumeHandle {
                 match still_shared {
                     Some(true) => match d.old {
                         Some(o) => {
-                            moves.insert(o, d.new);
+                            slice_moves.insert(o, d.new);
                         }
-                        None => adds.push((d.beside, d.new)),
+                        None => slice_adds.push((d.beside, d.new)),
                     },
                     Some(false) => {
                         back.push(d.new);
@@ -3709,20 +3723,20 @@ impl ThinVolumeHandle {
                     None => back.push(d.new),
                 }
             }
-            gem.rewrite_legs(&moves);
-            for (beside, new) in &adds {
-                gem.add_leg_beside(*beside, *new);
-            }
+            gem.rewrite_legs(&slice_moves);
+            // One sweep for the slice's adds, never one a leg (#866).
+            gem.add_legs_beside(&slice_adds);
             // The count a new slot got is the sharers when it was copied; a
             // clone taken since shares it too (#760: pvetest3's root, cloned
             // while the system legs were laid). Counted now, under the lock
             // that published it, and the slot set to that.
-            let new_legs: HashSet<Leg> = moves
+            let new_legs: HashSet<Leg> = slice_moves
                 .values()
                 .copied()
-                .chain(adds.iter().map(|(_, n)| *n))
+                .chain(slice_adds.iter().map(|(_, n)| *n))
                 .collect();
             let named = gem.count_naming(&new_legs);
+            drop(gem);
             for leg in &new_legs {
                 let want = named.get(leg).copied().unwrap_or(0);
                 let had = raised.get(leg).copied().unwrap_or(1);
@@ -3730,6 +3744,10 @@ impl ThinVolumeHandle {
                     adjusted.push((*leg, want));
                 }
             }
+            moves.extend(slice_moves);
+            adds.extend(slice_adds);
+            // Whoever queued behind the guard goes before the next slice.
+            tokio::task::yield_now().await;
         }
         let published: Vec<Leg> = moves
             .values()
