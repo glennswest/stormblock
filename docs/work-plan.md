@@ -15,8 +15,13 @@
   is retried (up to 60 s) rather than counted as one of the three.
 - Regression: a writer moving the epoch every millisecond against a slow
   device; the snapshot succeeds with a device-only and a memory-only entry.
-- [ ] `sc-build --wait` (`sh check.sh`) on the pushed commit; forge1 release
-  compose of both pallets at once on an engine carrying it.
+- [x] Fresh-VM `sh check.sh` passed at `74a4ae06` (VM sc-build-288db26372):
+  release build, all-target Clippy, initramfs checks, 1,911/1,911 Rust tests,
+  runtime tests. The contention test took 1.58 s: three overtaken 300 ms
+  reads, then the held read (the first round at `b9afd89d` passed without
+  reaching the device; the test now drops the table cache and checks it).
+- [ ] Field: forge1 composing both release pallets at once on an engine
+  carrying `74a4ae06`.
 
 ## #862 and #858 capacity and compose batch — 2026-12-20
 
