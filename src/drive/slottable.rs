@@ -208,6 +208,26 @@ impl SlotTable {
         Ok(Preread { epoch, entries })
     }
 
+    /// [`read_many`](Self::read_many) a page at a time with this table's
+    /// writes held off for the page's read and for `each` (#867): the epoch
+    /// cannot move meanwhile, so each page's entries are the device's at its
+    /// `Preread::epoch` however busy the slab is. Only the page lock is
+    /// held, for one page's I/O as [`read`](Self::read) holds it; `each`
+    /// must not wait on anything.
+    pub async fn read_many_held(&self, idxs: &[u64], mut each: impl FnMut(Preread)) -> DriveResult<()> {
+        let mut by_page: std::collections::BTreeMap<u64, Vec<u64>> = Default::default();
+        for &idx in idxs {
+            by_page.entry(Self::page_of(idx).0).or_default().push(idx);
+        }
+        for idxs in by_page.into_values() {
+            let _io = self.page_io.lock().await;
+            let pre = self.read_many(&idxs).await?;
+            debug_assert!(pre.epoch % 2 == 0 && pre.epoch == self.epoch());
+            each(pre);
+        }
+        Ok(())
+    }
+
     /// Put the pages of `idxs` in the cache, with no lock of the caller's
     /// held: what a change under the registry lock will read.
     pub async fn prefetch(&self, idxs: impl IntoIterator<Item = u64>) {

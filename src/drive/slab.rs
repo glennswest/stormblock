@@ -1213,6 +1213,34 @@ impl ViewSource {
         }
         Ok(map.into_iter().collect())
     }
+
+    /// The table's write epoch now.
+    pub fn epoch(&self) -> u64 {
+        self.table.epoch()
+    }
+
+    /// The slots `idxs` as the engine has them, each with the table epoch
+    /// it was read at, read with the table's writes held off a page at a
+    /// time (#867): the device's entry and the one changed in memory agree
+    /// at that epoch, whatever else writes the slab meanwhile. Neither
+    /// registry guard is held, only this table's page lock for one page:
+    /// what an off-lock read that keeps being overtaken falls back to. An
+    /// index past the table has no slot.
+    pub async fn slots_held(&self, idxs: &[u64]) -> DriveResult<HashMap<u64, (u64, Slot)>> {
+        let mut out = HashMap::with_capacity(idxs.len());
+        self.table.read_many_held(idxs, |pre| {
+            // The page lock is still held: a publish removes an entry from
+            // memory only after its write, so an entry is either here or
+            // already what `pre` read.
+            let p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, slot) in pre.entries {
+                if idx < self.total {
+                    out.insert(idx, (pre.epoch, p.entries.get(&idx).cloned().unwrap_or(slot)));
+                }
+            }
+        }).await?;
+        Ok(out)
+    }
 }
 
 /// A slot to overwrite (#286), taken from a slab with

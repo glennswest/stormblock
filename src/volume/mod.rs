@@ -723,6 +723,10 @@ impl LegacyPressureSnapshot {
 /// and registry let go, before it reads what is left under them (#805).
 pub const PREREAD_TRIES: u32 = 3;
 
+/// How long a golden's slot repair is retried while table writes keep
+/// overtaking it, before the check reports it unrepaired (#867).
+const GOLDEN_REPAIR_CONTENTION: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What one delete queued for overwrite (#313, #286): every slot whose last
 /// reference went with it. They are overwritten (and discarded on flash) by
 /// the eraser, then freed; the volume's record in `GET /api/v1/erasures`
@@ -979,10 +983,15 @@ impl VolumeManager {
                 // A table writer can advance its epoch between the off-lock
                 // read and the short registry guard. Re-read and retry there
                 // rather than treating that race as an unrepaired golden.
+                // A round whose repairs were overtaken by a table write is
+                // not one of the three (#867): on a busy slab it is retried
+                // until a deadline, never failed on contention alone.
                 let mut last = why;
-                for _ in 0..3 {
+                let mut tries = 0;
+                let deadline = std::time::Instant::now() + GOLDEN_REPAIR_CONTENTION;
+                loop {
                     match Self::repair_golden_slots(gem, registry, id, lineage).await {
-                        Ok(n) => {
+                        Ok((n, overtaken)) => {
                             if n > 0 {
                                 tracing::warn!("volume {id}: {n} slot(s) recorded as another volume's set right online (#760): {last}");
                             }
@@ -991,11 +1000,21 @@ impl VolumeManager {
                                 Err(e) if e.contains("another volume's") => last = e,
                                 Err(e) => return Err(e),
                             }
+                            if overtaken == 0 {
+                                tries += 1;
+                                if tries >= 3 {
+                                    return Err(last);
+                                }
+                            } else if std::time::Instant::now() >= deadline {
+                                return Err(format!("{last}; its repair overtaken by slot-table writes for {}s",
+                                    GOLDEN_REPAIR_CONTENTION.as_secs()));
+                            } else {
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
                         }
                         Err(e) => return Err(format!("{last}; not repaired: {e}")),
                     }
                 }
-                Err(last)
             }
             other => other,
         }
@@ -1003,7 +1022,11 @@ impl VolumeManager {
 
     /// Read a golden's slot entries without holding either global guard.
     /// A short registry read validates the table epochs and combines pending
-    /// in-memory entries with the preread device entries (#825).
+    /// in-memory entries with the preread device entries (#825). Overtaken
+    /// by a table write three times (any allocation on a busy forge's slab,
+    /// 14.27's two pallets at once), the entries are read a page at a time
+    /// with that table's writes held off (#867): contention costs a wait,
+    /// never a failed compose.
     async fn golden_slot_snapshot(
         registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
         legs: &[(u64, gem::Leg)],
@@ -1042,20 +1065,60 @@ impl VolumeManager {
             }
             return Ok(snapshot);
         }
-        Err("golden slot table changed during three off-lock reads".into())
+        Self::golden_slot_snapshot_held(registry, legs).await
+    }
+
+    /// [`golden_slot_snapshot`](Self::golden_slot_snapshot)'s fallback
+    /// (#867): each slab's entries read with its table's writes held off a
+    /// page at a time ([`crate::drive::slab::ViewSource::slots_held`]), each
+    /// leg with the epoch its page was read at. No registry guard is held
+    /// across the reads.
+    async fn golden_slot_snapshot_held(
+        registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
+        legs: &[(u64, gem::Leg)],
+    ) -> Result<Vec<(u64, gem::Leg, Option<crate::drive::slab::Slot>, Option<u64>)>, String> {
+        let sources: HashMap<SlabId, (crate::drive::slab::ViewSource, Vec<u64>)> = {
+            let reg = registry.read().await;
+            let mut sources = HashMap::new();
+            for (_, leg) in legs {
+                if let Some(slab) = reg.get(&leg.slab_id) {
+                    sources.entry(leg.slab_id).or_insert_with(|| (slab.view_source(), Vec::new())).1.push(leg.slot_idx);
+                }
+            }
+            sources
+        };
+        let mut read: HashMap<SlabId, HashMap<u64, (u64, crate::drive::slab::Slot)>> =
+            HashMap::with_capacity(sources.len());
+        for (id, (source, slots)) in &sources {
+            let got = source.slots_held(slots).await
+                .map_err(|e| format!("golden slot table on slab {}: {e}", id.0))?;
+            read.insert(*id, got);
+        }
+        Ok(legs.iter().map(|(vext, leg)| {
+            match read.get(&leg.slab_id) {
+                Some(slots) => match slots.get(&leg.slot_idx) {
+                    Some((epoch, slot)) => (*vext, *leg, Some(slot.clone()), Some(*epoch)),
+                    // Past the table: no slot, read at the table's epoch.
+                    None => (*vext, *leg, None, sources.get(&leg.slab_id).map(|(s, _)| s.epoch())),
+                },
+                None => (*vext, *leg, None, None),
+            }
+        }).collect())
     }
 
     /// Set right each slot a golden maps that its slab records as another
     /// volume's with a count of one (#760): a slot two or more maps name gets
     /// that count; one only the golden names is given back to the golden
     /// (what a restore's reclaim does, #370). Counts are only raised: a
-    /// count too high costs a needless copy, never data.
+    /// count too high costs a needless copy, never data. The slots set
+    /// right, and those left because their table was written since they
+    /// were read (#867): the caller reads again for those.
     async fn repair_golden_slots(
         gem: &Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
         registry: &Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
         id: VolumeId,
         lineage: &HashSet<VolumeId>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, usize), String> {
         let _pin = gem::pin_resident(gem).await.map_err(|e| format!("the maps do not load: {e}"))?;
         let legs: Vec<(u64, gem::Leg)> = {
             let g = gem.read().await;
@@ -1080,10 +1143,15 @@ impl VolumeManager {
         };
         let reg = registry.write().await;
         let mut done = 0usize;
+        let mut overtaken = 0usize;
         let mut changed = HashSet::new();
         for (vext, leg, slot, epoch) in bad {
             let n = named.get(&leg).copied().unwrap_or(0);
             let Some(slab) = reg.get(&leg.slab_id) else { continue };
+            if slab.table().epoch() != epoch {
+                overtaken += 1;
+                continue;
+            }
             let owner = (n < 2).then_some((id, vext));
             if slab.repair_golden_slot_pending(leg.slot_idx, &slot, epoch, owner, n.max(slot.ref_count)) {
                 done += 1;
@@ -1095,7 +1163,7 @@ impl VolumeManager {
             crate::drive::slab::sync_registered(registry, slab_id).await
                 .map_err(|e| format!("golden {id}: slot repair on slab {}: {e}", slab_id.0))?;
         }
-        Ok(done)
+        Ok((done, overtaken))
     }
 
     async fn golden_slots_counted(
@@ -6091,7 +6159,7 @@ mod tests {
         }).await.expect("repair did not reach slow table write");
         let read = tokio::time::timeout(std::time::Duration::from_millis(100), gem.read()).await;
         assert!(read.is_ok(), "extent map reader waited for slot-table I/O");
-        assert_eq!(task.await.unwrap().unwrap(), 1);
+        assert_eq!(task.await.unwrap().unwrap(), (1, 0));
         let reg = registry.read().await;
         assert_eq!(reg.get(&slab_id).unwrap().get_slot(slot).await.unwrap().volume_id, golden);
     }
@@ -6141,6 +6209,83 @@ mod tests {
             .expect("registry reader waited for golden slot-table read");
         drop(guard);
         assert_eq!(task.await.unwrap().unwrap()[0].2.as_ref().unwrap().volume_id, volume);
+    }
+
+    /// #867: a slab whose table is written all the time (14.27's two
+    /// pallets composing at once on forge1) overtakes every off-lock read;
+    /// the snapshot falls back to reads with the table's writes held off and
+    /// succeeds, with the entry still only in memory taken from there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn golden_slot_snapshot_survives_table_contention() {
+        use crate::drive::slab::Slab;
+        use crate::drive::filedev::FileDevice;
+        use crate::placement::topology::StorageTier;
+        let dir = tempfile::tempdir().unwrap();
+        let file: Arc<dyn crate::drive::BlockDevice> = Arc::new(
+            FileDevice::open_with_capacity(dir.path().join("slab.bin").to_str().unwrap(), 64 << 20)
+                .await.unwrap(),
+        );
+        let slow_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dev: Arc<dyn crate::drive::BlockDevice> = Arc::new(SlowRepairWrites {
+            inner: file,
+            slow: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            writing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            slow_reads: slow_reads.clone(),
+            reading,
+        });
+        let mut slab = Slab::format(dev.clone(), 4096, StorageTier::Hot).await.unwrap();
+        let volume = VolumeId::new();
+        let on_disk = slab.allocate(volume, 0).await.unwrap();
+        slab.sync().await.unwrap();
+        drop(slab);
+        // Reopened: nothing cached, so every read reaches the slow device.
+        let mut slab = Slab::open(dev).await.unwrap();
+        let in_memory = slab.allocate(volume, 1).await.unwrap();
+        let slab_id = slab.slab_id();
+        let mut registry = SlabRegistry::new();
+        registry.add(slab);
+        let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(registry));
+        let table = registry.read().await.get(&slab_id).unwrap().table();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let writer = {
+            let (table, stop, writes) = (table.clone(), stop.clone(), writes.clone());
+            tokio::spawn(async move {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    table.write(&[]).await.unwrap();
+                    writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while writes.load(std::sync::atomic::Ordering::Relaxed) < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }).await.expect("the table writer did not start");
+        slow_reads.store(true, std::sync::atomic::Ordering::Release);
+        let legs = [(0, gem::Leg::new(slab_id, on_disk)), (1, gem::Leg::new(slab_id, in_memory))];
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(30),
+            VolumeManager::golden_slot_snapshot(&registry, &legs)).await
+            .expect("snapshot waited out the contention")
+            .expect("contention failed the snapshot");
+        let held = tokio::time::timeout(std::time::Duration::from_secs(30),
+            VolumeManager::golden_slot_snapshot_held(&registry, &legs)).await
+            .expect("held read waited out the contention")
+            .expect("held read failed");
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        writer.await.unwrap();
+        for snap in [snap, held] {
+            assert_eq!(snap.len(), 2);
+            for (i, (vext, _, slot, epoch)) in snap.iter().enumerate() {
+                let slot = slot.as_ref().expect("a slot for each leg");
+                assert_eq!(*vext, i as u64);
+                assert_eq!(slot.volume_id, volume);
+                assert_eq!(slot.virtual_extent_idx, i as u64);
+                assert_eq!(epoch.expect("an epoch for each leg") % 2, 0);
+            }
+        }
     }
 
     /// #476: a disk whose records name a slab that is not attached drops

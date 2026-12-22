@@ -4,6 +4,9 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-22
+- **fix:** #867 a golden's slot snapshot (pallet compose's preflight, #825) no longer fails on contention: after three off-lock reads overtaken by table writes it reads each page with that slab table's writes held off (no registry guard held), so 14.27's `golden slot table changed during three off-lock reads` on forge1 cannot recur. A golden repair overtaken by a table write is retried rather than counted as a failed try.
+
 ### 2026-12-21
 - **test:** #858/#862 passed fresh-VM `sc-build 67b4dc5985` at `3c0a449d`: release compile, all-target Clippy, initramfs checks, 1,910 Rust tests and available runtime tests. The first runtime run saw one transient `/serve/v1` 503; the same-commit rerun passed. Image stage `801d800dc96e` and short node run `b68467dd98` are queued.
 

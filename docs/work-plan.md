@@ -1,5 +1,23 @@
 # stormblock — work plan
 
+## #867 golden slot snapshot under contention — 2026-12-22
+
+- forge1 (3c0a449, wave 14.27): both release pallets failed `golden slot
+  table changed during three off-lock reads`; any allocation on the slab
+  moves its table epoch, so three optimistic reads lose on a busy forge.
+- Keep the three off-lock tries (#825), then fall back to reads with the
+  slab table's writes held off one page at a time (`SlotTable::read_many_held`,
+  `ViewSource::slots_held`): the page's device entries and the in-memory
+  entries agree at one even epoch, with no registry guard held, and each leg
+  carries its page's epoch. A publish drops an entry from memory only after
+  its write, so the overlay is sound under the page lock.
+- Repair (#760): a round whose repairs were skipped because the table moved
+  is retried (up to 60 s) rather than counted as one of the three.
+- Regression: a writer moving the epoch every millisecond against a slow
+  device; the snapshot succeeds with a device-only and a memory-only entry.
+- [ ] `sc-build --wait` (`sh check.sh`) on the pushed commit; forge1 release
+  compose of both pallets at once on an engine carrying it.
+
 ## #862 and #858 capacity and compose batch — 2026-12-20
 
 - #862: enforce overflow-safe advertised-capacity bounds at the thin-device
