@@ -6247,6 +6247,8 @@ mod tests {
         registry.add(slab);
         let registry = Arc::new(crate::lockwatch::TrackedRwLock::new(registry));
         let table = registry.read().await.get(&slab_id).unwrap().table();
+        // The allocation cached the page: every read must reach the device.
+        table.forget_cached();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let writer = {
@@ -6266,10 +6268,14 @@ mod tests {
         }).await.expect("the table writer did not start");
         slow_reads.store(true, std::sync::atomic::Ordering::Release);
         let legs = [(0, gem::Leg::new(slab_id, on_disk)), (1, gem::Leg::new(slab_id, in_memory))];
+        let started = std::time::Instant::now();
         let snap = tokio::time::timeout(std::time::Duration::from_secs(30),
             VolumeManager::golden_slot_snapshot(&registry, &legs)).await
             .expect("snapshot waited out the contention")
             .expect("contention failed the snapshot");
+        // Three off-lock reads of 300 ms, each overtaken, then the held one.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1100),
+            "the off-lock reads were not overtaken: {:?}", started.elapsed());
         let held = tokio::time::timeout(std::time::Duration::from_secs(30),
             VolumeManager::golden_slot_snapshot_held(&registry, &legs)).await
             .expect("held read waited out the contention")

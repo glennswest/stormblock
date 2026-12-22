@@ -228,6 +228,14 @@ impl SlotTable {
         Ok(())
     }
 
+    /// Every cached page forgotten: a test's next read reaches the device.
+    #[cfg(test)]
+    pub(crate) fn forget_cached(&self) {
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.pages.clear();
+        c.order.clear();
+    }
+
     /// Put the pages of `idxs` in the cache, with no lock of the caller's
     /// held: what a change under the registry lock will read.
     pub async fn prefetch(&self, idxs: impl IntoIterator<Item = u64>) {
