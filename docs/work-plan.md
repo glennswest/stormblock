@@ -1,5 +1,24 @@
 # stormblock — work plan
 
+## #869 per-block checksums (bit rot) — 2026-12-22
+
+- Read the scrub (`volume/thin/scrub.rs`), the leg read/write paths
+  (`read_leg_with_cache`, `write_leg_uncached`, `write_fresh_uncached`),
+  the v2 metadata log (`persist_v2.rs`) and the dirty-stripe log.
+- **Stopped for the owner's decision before coding**: the issue places the
+  checksums in the volume's metadata. Clones share slots by reference
+  count, and the v2 log is copied whole into the state volume every 10 s, so
+  per-volume checksums would copy ~1 KiB per extent on every clone and add a
+  record on every write. Proposed instead: crc32c per 4 KiB of each physical
+  slot, in checksum slots taken from the slab's own free slots (no reformat),
+  made crash-safe by a dirty-extent log like the stripe log (one fsync the
+  first time an extent goes dirty after a flush); checksum pages written at
+  flush. Also asked: engine checksums on PI drives too (recommended: yes,
+  PI misses lost writes), and a read error rewriting the one block from a
+  good leg instead of failing the whole slab.
+- [ ] Owner's answer on #869; then code, one `check.sh`, the bit-flip tests
+  and a throughput measurement on hardware.
+
 ## #866 forge1 hand-over: attached devices, record, lock, legs mend — 2026-12-22
 
 - Attached (post-boot) ublk devices recoverable; detach and daemon stop
