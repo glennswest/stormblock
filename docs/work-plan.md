@@ -45,6 +45,13 @@
   carrying d2372a00 with post-boot devices mounted, and a second adopter
   started during it. The first hand-over from an older engine still needs its
   post-boot devices released by hand (they were made non-recoverable).
+- 2026-12-23: forge1's cold boot on 24.47.0 `8542f78a34b2` held the extent map
+  60.6 s in the legs mend (thin.rs:3678 there: `publish_deferred`'s one
+  `gem.write()` over the whole batch). That engine predates `d2372a00`, which
+  takes 256 legs per guard with one sweep of the maps each; nothing new to
+  change. The test round was refused again (every machine's last install
+  failed). Still open until an engine carrying `d2372a00` boots forge1 or a
+  test node.
 
 ## #867 golden slot snapshot under contention — 2026-12-22
 
