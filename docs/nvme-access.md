@@ -401,7 +401,9 @@ What #411 asked for, and where each stands:
 `<data_dir>/nvme_hosts.json` (mode 0600 — it holds the secrets): every host
 subsystem, its hosts and their secrets, and its namespaces with their NSIDs.
 The keys themselves are in `<data_dir>/nvme_credentials.json` (0600, #822),
-with the ones other engines gave this one. It is written before a key is
+with the ones other engines gave this one. The DH-HMAC-CHAP secrets are in
+`nvme_hosts.json` as well: an engine from before #822, after a rollback, reads
+that file alone and would otherwise admit the host by its name. It is written before a key is
 handed out. If it does not parse, no host but firmware is admitted until it
 does.
 

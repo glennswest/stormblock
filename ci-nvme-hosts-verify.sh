@@ -176,6 +176,10 @@ for a in sh mount insmod ip sleep cat echo ls grep dd cmp poweroff dmesg head ta
 done
 cp "$NVME" "$I/bin/nvme"
 [ -n "$TLSHD" ] && cp "$TLSHD" "$I/bin/tlshd" && chmod +x "$I/bin/tlshd"
+# tlshd asks GnuTLS for the system's priorities at its start, and ends without.
+for f in /etc/gnutls/config /etc/crypto-policies/back-ends/gnutls.config; do
+    [ -r "$f" ] && mkdir -p "$I$(dirname "$f")" && cp -L "$f" "$I$f"
+done
 printf '[debug]\nloglevel=1\ntls=0\nnl=0\n[authenticate]\nkeyrings=.nvme\n' > "$I/etc/tlshd.conf"
 { ldd "$NVME"; [ -n "$TLSHD" ] && ldd "$TLSHD"; } | grep -o '/[^ ]*' | sort -u | while read -r lib; do
     mkdir -p "$I$(dirname "$lib")"; cp -L "$lib" "$I$lib"
@@ -309,7 +313,7 @@ if [ -x /bin/tlshd ]; then
     done
     nvme discover $T --hostnqn "$H5" --tls > /tmp/d 2>&1
     subs=$(grep '^subnqn:' /tmp/d | sed 's/^subnqn: *//')
-    [ "$subs" = "$SUB5" ] && r h5-tls-discovers-its-own PASS || r h5-tls-discovers-its-own "FAIL ($(head -2 /tmp/d); tlshd: $(tail -3 /tmp/tlshd | tr '\n' ' '))"
+    [ "$subs" = "$SUB5" ] && r h5-tls-discovers-its-own PASS || r h5-tls-discovers-its-own "FAIL ($(head -2 /tmp/d); tlshd: $(tail -6 /tmp/tlshd | tr '\n' ' '))"
     if nvme connect $T -n "$SUB5" --hostnqn "$H5" --dhchap-secret "$S5" --tls >/tmp/o 2>&1; then
         sleep 2
         r h5-tls-connects PASS

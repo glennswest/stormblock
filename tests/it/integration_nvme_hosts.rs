@@ -696,9 +696,10 @@ async fn a_drive_whose_host_has_a_secret_is_opened_with_it() {
     for e in std::fs::read_dir(dir.path()).unwrap().flatten() {
         if e.path().is_file() && e.path().extension().is_some_and(|x| x == "json") {
             let text = std::fs::read_to_string(e.path()).unwrap_or_default();
-            if e.file_name() == "nvme_credentials.json" {
-                // The target's own record of the host's secret (#210, #822),
-                // once: the drive opened with it adds none.
+            if e.file_name() == "nvme_credentials.json" || e.file_name() == "nvme_hosts.json" {
+                // The target's own record of the host's secret, and the copy
+                // an engine from before it reads (#210, #822), once each: the
+                // drive opened with it adds none.
                 assert_eq!(text.matches(secret.as_str()).count(), 1);
                 continue;
             }
@@ -1035,6 +1036,10 @@ async fn an_enrolled_host_brings_its_own_keys() {
     assert!(a["dhchap_secret"].is_null() && a["tls_psk"].is_null(), "{a}");
     let mut s = spec_of(n.nvme, &a);
     assert!(NvmeofDevice::connect(&s).await.is_err());
+    // An engine from before the credentials' record reads this table alone,
+    // and must find the host's secret there.
+    let table = std::fs::read_to_string(dir.path().join("nvme_hosts.json")).unwrap();
+    assert!(table.contains(e["dhchap_secret"].as_str().unwrap()));
     keys_of(&e).apply(&mut s).unwrap();
     NvmeofDevice::connect(&s).await.expect("with what it was enrolled with");
 

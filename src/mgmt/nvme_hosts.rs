@@ -343,8 +343,11 @@ async fn attach_into(
     }
     for h in host_nqns {
         let entry = rec.host_mut(h);
-        if keys.dhchap_secret.is_some() {
-            entry.dhchap_secret = keys.dhchap_secret.clone();
+        // An enrolled host's too, which the attach does not answer.
+        if boothost.is_none() {
+            if let Some(k) = state.nvme_creds.live().get(h).and_then(|c| c.dhchap) {
+                entry.dhchap_secret = Some(k.to_secret());
+            }
         }
     }
     let sub = target.ensure_subsystem(nqn, rec.access());
