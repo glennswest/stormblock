@@ -314,7 +314,9 @@ async fn format_and_register(
     slot_size: u64,
 ) -> Response {
     match crate::drive::slab::Slab::format_with(device, opts).await {
-        Ok(slab) => {
+        Ok(mut slab) => {
+            // Its checksums (#869), where `[checksums] create` says so.
+            slab.prepare_sums().await;
             let slab_id = slab.slab_id();
             let total = slab.total_slots();
             // A slab with a region for its own record should be keeping one.
