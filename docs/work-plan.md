@@ -30,6 +30,10 @@
 4. Config, health, metrics, docs. Tests: a flipped bit at `mirror:2` and parity 1, power cuts, the cost.
 5. One `check.sh`; the cost on hardware when a machine is free.
 
+**State (2026-12-24).** 1-4 written; `28e94a6d` passed all 1,961 tests, the bit flips at `mirror:2` and parity 1 and the power cuts among them. The tests found one bug: pages of newly written regions were not held to the cache's bound. The check then failed in a runtime test that took the `starting` answer for the engine's health (not from this change; it waits now).
+- [ ] The cost on hardware (`examples/checksum_cost.rs`, a drive that may be overwritten).
+- [ ] `[checksums] create` on by default, once no release a node can roll back to is from before this.
+
 ## #866 forge1 hand-over: attached devices, record, lock, legs mend — 2026-12-22
 
 - Attached (post-boot) ublk devices recoverable; detach and daemon stop

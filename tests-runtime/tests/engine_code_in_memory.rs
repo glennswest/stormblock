@@ -48,7 +48,10 @@ async fn start(dir: &TempDir, opt_out: bool) -> (Child, serde_json::Value) {
     for _ in 0..150 {
         if let Ok(r) = c.get(&url).send().await {
             if let Ok(v) = r.json::<serde_json::Value>().await {
-                return (child, v);
+                // Up before it serves, it answers `starting` and no more.
+                if v["status"] != "starting" {
+                    return (child, v);
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
