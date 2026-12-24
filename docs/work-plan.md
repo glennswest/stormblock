@@ -16,8 +16,19 @@
   flush. Also asked: engine checksums on PI drives too (recommended: yes,
   PI misses lost writes), and a read error rewriting the one block from a
   good leg instead of failing the whole slab.
-- [ ] Owner's answer on #869; then code, one `check.sh`, the bit-flip tests
-  and a throughput measurement on hardware.
+- **Decided (owner, 2026-12-24): all three as proposed.**
+
+**What reading the code changed (2026-12-24).**
+- `gc.rs` frees any slot no volume maps, whoever owns it, so an engine from before this frees checksum slots, and it writes data in place leaving no trace. So, as #580's extent runs: every engine from here keeps and checks checksums that are there, and *making* them (`[checksums] create`) is off until no node can roll back past it.
+- A node's data directory is RAM, so the dirty log is a bitmap in the slab's own checksum slots, a bit per 64 MiB (md's chunk), written and flushed before the first write to a clean region.
+- The checksums sit under the slab's device (`src/drive/sums.rs`, a `BlockDevice` over the drive), so moves, rebuilds, erases and copies are covered without a change to each.
+
+**Plan.**
+1. `src/drive/sums.rs`: layout, page cache, intent bitmap, per-block range lock, verify on read, suspect regions after a crash, settling in the background.
+2. `slab.rs`: the pointer in the v2 header, the reserved owner, making them, wrapped at `open`; the slots hidden from every slot-table reader.
+3. `thin.rs`: a checksum error (and a media read error) is one block to heal from another leg or parity, not a failed slab; the healer; the scrub names the bad copy at `mirror:2` and parity 1, and fills checksums where copies agree.
+4. Config, health, metrics, docs. Tests: a flipped bit at `mirror:2` and parity 1, power cuts, the cost.
+5. One `check.sh`; the cost on hardware when a machine is free.
 
 ## #866 forge1 hand-over: attached devices, record, lock, legs mend — 2026-12-22
 
