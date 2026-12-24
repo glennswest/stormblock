@@ -725,11 +725,21 @@ pass is claimed from this attempt.
 
 Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context window, so the session compacted again and again without doing any work. Nothing was removed; this is the full plan and its history, as it was.
 
-## #822 — authenticated and encrypted NVMe/TCP attach (2026-12-18)
+## #822 — authenticated and encrypted NVMe/TCP attach (2026-12-18, decided 2026-12-24)
 
-**Read.** Per-host DH-HMAC-CHAP is optional today. Discovery filters exports by the presented host NQN, but a discovery connection does not authenticate that claim. NVMe/TCP connections carry plain PDUs. Firmware boot hosts have a distinct NQN-only exception.
+**Decided (owner, 2026-12-24).** Standard NVMe/TCP TLS 1.3 PSK where the deployment's crypto profile permits it, refused (fail closed) elsewhere, one gap issue per profile that has no conforming transport.
 
-**Decision needed before implementation.** The issue asks for TP 8011 TLS 1.3 PSK and the jurisdiction profiles referenced by sqlair#120. NVMe/TCP's TLS PSK exchange and the SQLair post-quantum default, FIPS module requirement, and China SM/TLCP profile need an explicit compatibility rule. Ask the owner which profiles this issue must make operational for NVMe/TCP and what a host does when its configured profile has no conforming transport. Then implement enrollment, authenticated discovery, required host authentication and TLS as one change; commit and push before one build and one test round.
+**Read.** rustls has no external PSK, and this repo takes no OpenSSL, so the PSK handshake (psk_dhe_ke, no certificates) is written here on `ring`. Per-host DH-HMAC-CHAP exists and is optional; discovery filters by a host NQN nobody proved; no caller repo reads `dhchap_secret` today.
+
+**Plan.**
+1. `crates/nvmeof-target/src/psk.rs`: the `NVMeTLSkey-1:` interchange key, retained PSK, TLS PSK and identity, checked with libnvme's and the kernel's vectors.
+2. `src/target/nvmeof/tls.rs`: TLS 1.3 PSK, both sides, on `ring`; checked against the `openssl` command line. The target tells TLS from plain by a connection's first byte, on the same port.
+3. `src/target/nvmeof/access.rs`: one credential table a node, shared by the forge target and `/serve/v1`'s listener. A host with a key proves it on every subsystem and on discovery; one with a TLS key is refused in the clear. Boot subsystems stay NQN-only.
+4. Issue: `dhchap`/`tls` on every attach door, `/serve/v1` exports too; enrolment at `/api/v1/nvme-hosts` (admin). `[nvmeof] require_dhchap`, `require_tls`; `[management] crypto_profile`.
+5. Initiator: peers, image build, drives, mirror and ship answer with both keys.
+6. Tests: another host's NQN refused; discovery shows none of B's to A; a capture of an attach and a read has no plaintext; Linux as the initiator.
+
+**Rollout, as #212 did.** The switches land first; `require_dhchap` becomes the default when every caller asks for and uses its key. Until then `GET /api/v1/forge` names the hosts that connected without proof. #822 stays open for that flip.
 
 ## #819 — deterministic journaled golden tar images (2026-12-18)
 
