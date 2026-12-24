@@ -4,6 +4,14 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-24 (#822)
+- **feat:** #822 NVMe/TCP TLS 1.3 by pre-shared key, as target and as initiator, on the same port as the clear. `tls: true` on an attach, export, claim or `/serve/v1` export gives its host a key (`tls_psk`, `NVMeTLSkey-1:…`); from then on it is refused in the clear. The handshake is written on `ring` (rustls takes no external PSK): `psk_dhe_ke` with X25519, P-256 or P-384, AES-GCM, no certificates or resumption. Linux connects with `nvme connect --tls`.
+- **feat:** #822 a host's keys are asked for everywhere: every subsystem on both listeners, and discovery, which told anyone a host's exports for its name. Only a machine's firmware, on its own boot subsystem, goes by its NQN. `/serve/v1` exports take `dhchap` and `tls` too. Keys are kept in `nvme_credentials.json` (0600); one that does not parse closes every door but firmware's.
+- **feat:** #822 `/api/v1/nvme-hosts`: a host enrolled (admin) gets its keys once and keeps them; the list names every host that connected without proof or in the clear.
+- **feat:** #822 `[nvmeof] require_dhchap` now also refuses a host with no key, and `require_tls` one in the clear. Both off by default until every caller uses its keys.
+- **feat:** #822 `[management] crypto_profile`: `default`, `fips`, `china-sm`. The last two have no conforming NVMe/TCP transport here, so attaches and connections are refused.
+- **change:** #822 peer attaches, pulls, replication and `image build`'s golden reader ask for both keys. `image build` names itself `nqn.2024.io.stormblock:build-<uuid>` where the machine has no host NQN, instead of one name for every machine. A mirror, a ship and `POST /api/v1/drives` take `tls_psk` (and the first two `dhchap_secret`).
+
 ### 2026-12-22 (#866)
 - **test:** #866 passed fresh-VM `sh check.sh` at `d2372a00`: release compile, all-target Clippy, initramfs checks, 1,917 Rust tests and runtime tests. No node test yet: no test machine runs a known release.
 - **fix:** #866 devices an engine attaches after boot are handed over. Their ublk devices are made recoverable (`UBLK_F_USER_RECOVERY`; as on the boot devices, no batch I/O or zero copy unless `=always`), a detach still stops and deletes them (`UblkServer::stop_for_good`), and the daemon's stop still does. A node's engine keeps them in `handover.json` (`devices[].attached`, the export key, with the volume's id) as they come and go, under one in-process lock with the record's other writers (join, runtime install, version stamp). On SIGTERM it releases them for recovery and makes no new device. `adopt-ublk` adopts every recorded device by its own id (not 0..n), skips an attached one that is gone, and serves the attached ones as exports a detach takes down. forge1's container roots, control-plane pods and stormbootx devices (`/dev/ublkb90`–`102`) were refused and went to EIO.
