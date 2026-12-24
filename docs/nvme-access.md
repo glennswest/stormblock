@@ -273,8 +273,8 @@ curl -X POST http://node:9090/api/v1/nvme-hosts -d '{"host_nqn":"nqn.2014-08…"
 | profile | NVMe/TCP |
 |---|---|
 | `default` | as above |
-| `fips` | refused: `ring` is not a validated module |
-| `china-sm` | refused: there is no SM2/SM3/SM4 suite here |
+| `fips` | refused: `ring` is not a validated module (#873) |
+| `china-sm` | refused: there is no SM2/SM3/SM4 suite here (#874) |
 
 Refused means every NVMe/TCP attach, claim and connection, as target and as
 initiator, firmware's boot included (the owner's decision on #822). A

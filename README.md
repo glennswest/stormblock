@@ -4035,8 +4035,8 @@ What earlier docs described and the code does not do, each with its issue:
 
 - **NVMe/TCP proof and TLS required of every host by default** (#822): built,
   enforced for each host that has a key, and off as a node's rule until every
-  caller uses its keys. Under `crypto_profile` `fips` and `china-sm` there is
-  no NVMe/TCP at all.
+  caller uses its keys. Under `crypto_profile` `fips` (#873) and `china-sm`
+  (#874) there is no NVMe/TCP at all.
 - **BIG TCP's numbers** (#808): the PDUs go out in one piece each, but no throughput or CPU-per-GB run on the 25G blades exists yet. It waits for the NICs' gso/gro max (network-operator#61).
 - **The ISO install's firmware boot** (#442): `stormdist://` and
   `rd.stormblock.iso` read the ISO from a file, a CD or a USB stick, and the

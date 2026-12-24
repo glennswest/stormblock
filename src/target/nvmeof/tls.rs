@@ -30,7 +30,7 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
-use super::auth::{ct_eq, hash_len, hmac, HASH_SHA256, HASH_SHA384};
+use super::auth::{ct_eq, hash_len, hmac, HASH_SHA384};
 use super::psk::TlsPsk;
 
 /// How long a handshake may take.
@@ -94,7 +94,6 @@ enum Alert {
     DecodeError = 50,
     DecryptError = 51,
     ProtocolVersion = 70,
-    InternalError = 80,
     MissingExtension = 109,
     UnknownPskIdentity = 115,
 }
@@ -1157,6 +1156,7 @@ impl AsyncWrite for Writer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::auth::HASH_SHA256;
     use super::*;
     use crate::target::nvmeof::psk::TlsKey;
 
