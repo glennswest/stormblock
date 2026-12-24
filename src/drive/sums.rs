@@ -299,12 +299,18 @@ impl Cache {
         if self.pages.insert(no, p).is_none() {
             self.order.push_back(no);
         }
-        self.trim();
+        self.trim(256);
     }
 
-    /// Down to the bound, keeping what is dirty or in use.
-    fn trim(&mut self) {
-        let mut tries = self.order.len().min(256);
+    /// Well past the bound: mostly dirty pages, to be written out.
+    fn is_over(&self) -> bool {
+        self.pages.len() > self.cap + self.cap / 4
+    }
+
+    /// Down to the bound, looking at `most` pages and keeping what is dirty
+    /// or in use.
+    fn trim(&mut self, most: usize) {
+        let mut tries = self.order.len().min(most);
         while self.pages.len() > self.cap && tries > 0 {
             tries -= 1;
             let Some(no) = self.order.pop_front() else { return };
@@ -605,6 +611,12 @@ impl Summed {
                 return Ok(Entered { of: self, region });
             }
             self.mark(region).await?;
+            // A region's first write brings all its pages at once: many of
+            // them must not outgrow the cache until they are idle.
+            let over = lock(&self.cache).is_over();
+            if over {
+                self.shrink().await;
+            }
         }
     }
 
@@ -698,16 +710,20 @@ impl Summed {
             });
             let mut c = lock(&self.cache);
             c.put(no, page.clone());
-            (page, c.pages.len() > c.cap + c.cap / 4)
+            (page, c.is_over())
         };
         if full {
-            // Mostly dirty: written now, so they can go.
-            if let Err(e) = self.write_back(None).await {
-                tracing::warn!(device = %self.inner.id().path, "writing checksums back: {e}");
-            }
-            lock(&self.cache).trim();
+            self.shrink().await;
         }
         page
+    }
+
+    /// Write the dirty pages so they can go, and let them.
+    async fn shrink(&self) {
+        if let Err(e) = self.write_back(None).await {
+            tracing::warn!(device = %self.inner.id().path, "writing checksums back: {e}");
+        }
+        lock(&self.cache).trim(usize::MAX);
     }
 
     /// Write the dirty pages (of `regions`, or all). Their regions are

@@ -291,6 +291,7 @@ mod tests {
 
     /// A drive with bad sectors: reads of them fail until they are written.
     struct BadSectors {
+        id: DeviceId,
         inner: CrashDevice,
         bad: std::sync::Mutex<HashSet<u64>>,
         /// Writes do not mend them.
@@ -300,7 +301,7 @@ mod tests {
     #[async_trait]
     impl BlockDevice for BadSectors {
         fn id(&self) -> &DeviceId {
-            self.inner.id()
+            &self.id
         }
         fn capacity_bytes(&self) -> u64 {
             self.inner.capacity_bytes()
@@ -346,8 +347,16 @@ mod tests {
         async fn new(slabs: usize, sums: bool) -> Node {
             let mut registry = SlabRegistry::new();
             let mut raw = HashMap::new();
-            for _ in 0..slabs {
+            for i in 0..slabs {
+                // A path of its own: two legs never share a drive.
                 let dev = Arc::new(BadSectors {
+                    id: DeviceId {
+                        uuid: uuid::Uuid::new_v4(),
+                        serial: format!("BAD{i}"),
+                        model: "bad-sectors".into(),
+                        path: format!("bad://{i}"),
+                        wwn: String::new(),
+                    },
                     inner: CrashDevice::new(8 << 20),
                     bad: Default::default(),
                     for_good: false.into(),
