@@ -4527,7 +4527,7 @@ mod tests {
             total_slots: 5_000_000_000, free_slots: 5_000_000_000, data_offset: 1 << 40, table_offset: 4096,
             create_time: 1, update_time: 1, tier: StorageTier::Cold, flags: 0,
             role: SlabRole::Data, meta_offset: 4096, meta_size: 1 << 30, table_capacity: 9_000_000_000,
-            table_room: 9_000_000_000, span: 5_000_000_000, partner: Uuid::from_u128(0x402), moved_to: Uuid::from_u128(0x350), checksum: 0, version: SLAB_VERSION_2,
+            table_room: 9_000_000_000, span: 5_000_000_000, partner: Uuid::from_u128(0x402), moved_to: Uuid::from_u128(0x350), sums_slot: 7, sums_id: 0x869, checksum: 0, version: SLAB_VERSION_2,
         };
         let mut b = h.to_bytes();
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 2);
@@ -4537,6 +4537,7 @@ mod tests {
         assert_eq!(back.total_slots, 5_000_000_000);
         assert_eq!(back.partner, Uuid::from_u128(0x402), "the partner (#402) round-trips");
         assert_eq!(back.moved_to, Uuid::from_u128(0x350), "where the system moved (#350) round-trips");
+        assert_eq!((back.sums_slot, back.sums_id), (7, 0x869), "where the checksums are (#869) round-trips");
         b[160] ^= 1;
         assert!(SlabHeader::from_bytes(&b).is_err(), "the partner is checksummed");
         b[160] ^= 1;
