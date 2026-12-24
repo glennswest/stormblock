@@ -214,6 +214,7 @@ pub fn default_settings(state: &AppState) -> NvmeofExportConfig {
         allow_any_host: false,
         allowed_hosts: Vec::new(),
         require_dhchap: false,
+        require_tls: false,
         boothost_host_nqn: None,
     }
 }
@@ -281,9 +282,9 @@ async fn start_as(
     if let Some(old) = state.nvmeof_target.write().await.take() {
         old.stop_accepting();
     }
-    let before = state.nvmeof_settings.write().unwrap().replace(settings.clone());
+    let before = put_settings(state, Some(settings.clone()));
     if let Err(e) = serve(state, &reactor, Arc::new(target)).await {
-        *state.nvmeof_settings.write().unwrap() = before;
+        put_settings(state, before);
         forge.source = None;
         return Err(ForgeError::Invalid(format!("serving on {}: {e}", settings.listen_addr)));
     }
@@ -294,6 +295,14 @@ async fn start_as(
     forge.off = false;
     tracing::info!("forge mode: NVMe/TCP target on {} ({})", settings.listen_addr, settings.nqn);
     Ok(())
+}
+
+/// The settings in force, and with them what every host must prove (#822);
+/// the ones before.
+fn put_settings(state: &AppState, to: Option<NvmeofExportConfig>) -> Option<NvmeofExportConfig> {
+    let before = std::mem::replace(&mut *state.nvmeof_settings.write().unwrap_or_else(|e| e.into_inner()), to);
+    crate::mgmt::nvme_creds::apply_rules(state);
+    before
 }
 
 /// Turn forge mode off, and keep it off (#287): `forge.json` says so, so a
@@ -322,7 +331,7 @@ pub async fn stop(state: &Arc<AppState>) -> Result<usize, ForgeError> {
         }
         None => 0,
     };
-    *state.nvmeof_settings.write().unwrap() = state.config.nvmeof.clone();
+    put_settings(state, state.config.nvmeof.clone());
     forge.source = None;
     tracing::info!("forge mode off ({live} connection(s) left to finish)");
     Ok(live)
@@ -350,7 +359,7 @@ pub async fn to_default(state: &Arc<AppState>) -> Result<(), ForgeError> {
             let same = state.nvmeof_target.read().await.is_some()
                 && running.as_ref().is_some_and(|r| r.listen_addr == d.listen_addr && r.nqn == d.nqn
                     && r.allow_any_host == d.allow_any_host && r.allowed_hosts == d.allowed_hosts
-                    && r.require_dhchap == d.require_dhchap && r.boothost_host_nqn == d.boothost_host_nqn);
+                    && r.require_dhchap == d.require_dhchap && r.require_tls == d.require_tls && r.boothost_host_nqn == d.boothost_host_nqn);
             if same {
                 // Serving the default already (from it, or from a kept copy
                 // of it): nothing to restart, only who it is from.
@@ -368,7 +377,7 @@ pub async fn to_default(state: &Arc<AppState>) -> Result<(), ForgeError> {
             if let Some(t) = state.nvmeof_target.write().await.take() {
                 t.stop_accepting();
             }
-            *state.nvmeof_settings.write().unwrap() = state.config.nvmeof.clone();
+            put_settings(state, state.config.nvmeof.clone());
             f.source = None;
             f.off = false;
         }
@@ -443,6 +452,10 @@ pub async fn status(state: &AppState) -> Value {
         "allow_any_host": settings.as_ref().map(|s| s.allow_any_host),
         "allowed_hosts": settings.as_ref().map(|s| s.allowed_hosts.clone()),
         "require_dhchap": settings.as_ref().map(|s| s.require_dhchap),
+        "require_tls": settings.as_ref().map(|s| s.require_tls),
+        "crypto_profile": state.config.management.crypto_profile.as_str(),
+        // Who a stricter rule would shut out (#822).
+        "unprotected_hosts": state.nvme_creds.live().bare(),
         "boothost_host_nqn": settings.as_ref().and_then(|s| s.boothost_host_nqn.clone()),
         "live_connections": target.map(|t| t.live_connections()),
     })

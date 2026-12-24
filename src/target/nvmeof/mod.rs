@@ -4,11 +4,13 @@
 
 // The wire half is the portable crate's (#474): the laptop's boot server and
 // the engine speak it from one copy, so the two cannot drift.
-pub use stormblock_nvmeof::{auth, discovery, fabric, pdu};
+pub use stormblock_nvmeof::{auth, discovery, fabric, pdu, psk};
+pub mod access;
 pub mod admin;
 pub mod io;
 pub mod ana;
 pub mod nsid;
+pub mod tls;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -312,6 +314,9 @@ pub struct Subsystem {
     accepting: std::sync::atomic::AtomicBool,
     /// Connections bound to it by their Connect, admin and I/O queues alike.
     live: std::sync::atomic::AtomicUsize,
+    /// A machine's firmware boots from it (#822): firmware holds no secret,
+    /// so its host goes by its NQN here, and only here.
+    boot: std::sync::atomic::AtomicBool,
 }
 
 impl Subsystem {
@@ -346,7 +351,17 @@ impl Subsystem {
             ns_changed,
             accepting: std::sync::atomic::AtomicBool::new(true),
             live: std::sync::atomic::AtomicUsize::new(0),
+            boot: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether firmware boots from it (#822).
+    pub fn is_boot(&self) -> bool {
+        self.boot.load(Ordering::SeqCst)
+    }
+
+    pub fn set_boot(&self, boot: bool) {
+        self.boot.store(boot, Ordering::SeqCst);
     }
 
     pub fn nqn(&self) -> &str {
@@ -533,6 +548,9 @@ struct Session {
     #[allow(dead_code)]
     remote: Option<crate::target::remote::Registered>,
     hostnqn: String,
+    /// The host's NQN is more than its word: a TLS key opened the connection,
+    /// or `auth` stands between it and every command (#822).
+    proved: bool,
     /// The queue's DH-HMAC-CHAP exchange, when its host has a key. Until it
     /// has authenticated, nothing but Authentication Send/Receive runs.
     auth: Option<auth::ControllerAuth>,
@@ -662,6 +680,15 @@ pub struct NvmeofTarget {
     /// the other storage addresses when it was told a wildcard (or one of
     /// them) on a node with several storage interfaces.
     listen_addrs: Vec<SocketAddr>,
+    /// What each host proves itself with, shared with this node's other
+    /// listener (#822).
+    creds: std::sync::RwLock<Arc<access::Credentials>>,
+}
+
+/// What a connection is before its Connect: whose TLS key opened it.
+struct Channel {
+    /// The host and subsystem the PSK's identity names; `None` in the clear.
+    psk: Option<(String, String)>,
 }
 
 impl NvmeofTarget {
@@ -709,7 +736,17 @@ impl NvmeofTarget {
             accepting: std::sync::atomic::AtomicBool::new(true),
             stop_accept: tokio::sync::Notify::new(),
             listen_addrs,
+            creds: std::sync::RwLock::new(Arc::new(access::Credentials::default())),
         }
+    }
+
+    /// Ask of hosts what `creds` says (#822): set before it serves.
+    pub fn set_credentials(&self, creds: Arc<access::Credentials>) {
+        *self.creds.write().unwrap_or_else(|e| e.into_inner()) = creds;
+    }
+
+    pub fn credentials(&self) -> Arc<access::Credentials> {
+        self.creds.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Every address this target listens on (#90), the first being
@@ -935,10 +972,17 @@ impl NvmeofTarget {
     }
 
     async fn handle_connection(&self, stream: TcpStream, peer: SocketAddr) -> std::io::Result<()> {
-        let (reader, writer) = stream.into_split();
+        let opened = std::time::Instant::now();
+        let (channel, reader, writer) = match self.open_channel(stream).await {
+            Ok(x) => x,
+            Err(e) => {
+                metrics::counter!("stormblock_nvmeof_connections_closed_total", "reason" => "tls").increment(1);
+                tracing::warn!("NVMe-oF connection from {peer} refused: {e}");
+                return Err(e);
+            }
+        };
         let mut reader = BufReader::new(reader);
         let mut writer = BufWriter::new(writer);
-        let opened = std::time::Instant::now();
 
         // Step 1: ICReq/ICResp handshake
         let (hdgst, ddgst) = match self.handle_ic_handshake(&mut reader, &mut writer).await {
@@ -955,7 +999,7 @@ impl NvmeofTarget {
         // this host is let in at all.
         let dg = Digests { header: hdgst, data: ddgst };
         let (cntlid, qid, mut session) =
-            match self.handle_fabric_connect(&mut reader, &mut writer, dg, peer).await {
+            match self.handle_fabric_connect(&mut reader, &mut writer, dg, peer, &channel).await {
                 Ok(c) => c,
                 Err(e) => {
                     metrics::counter!("stormblock_nvmeof_connections_closed_total", "reason" => "connect").increment(1);
@@ -970,9 +1014,10 @@ impl NvmeofTarget {
         )
         .increment(1);
         tracing::info!(
-            "NVMe-oF controller {cntlid} connected from {peer} ({}), QID={qid}{}{}",
+            "NVMe-oF controller {cntlid} connected from {peer} ({}), QID={qid}{}{}{}",
             session.hostnqn,
             if session.sub.is_none() { " (discovery)" } else { "" },
+            if channel.psk.is_some() { ", TLS" } else { "" },
             if session.auth.is_some() { ", authenticating" } else { "" },
         );
 
@@ -1021,6 +1066,24 @@ impl NvmeofTarget {
         result
     }
 
+    /// The connection as its host opened it (#822): TLS when it starts with
+    /// a TLS record, in the clear when it starts with a PDU, on one port.
+    /// Nothing at all under a crypto profile this transport cannot meet.
+    async fn open_channel(&self, stream: TcpStream) -> std::io::Result<(Channel, tls::Reader, tls::Writer)> {
+        if let Some(why) = self.credentials().rules().profile.refuses_nvme() {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
+        }
+        let mut first = [0u8; 1];
+        let n = stream.peek(&mut first).await?;
+        let (r, w) = stream.into_split();
+        if n == 0 || first[0] != tls::FIRST_BYTE {
+            return Ok((Channel { psk: None }, tls::Reader::Plain(r), tls::Writer::Plain(w)));
+        }
+        let creds = self.credentials();
+        let (who, r, w) = tls::accept(r, w, |identity| creds.psk(identity)).await?;
+        Ok((Channel { psk: Some(who) }, tls::Reader::Tls(Box::new(r)), tls::Writer::Tls(Box::new(w))))
+    }
+
     /// Admin-queue command loop with async event delivery.
     ///
     /// `read_pdu` is not cancellation-safe, so the socket is drained by a
@@ -1032,7 +1095,7 @@ impl NvmeofTarget {
     #[allow(clippy::too_many_arguments)]
     async fn admin_loop<W>(
         &self,
-        reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+        reader: BufReader<tls::Reader>,
         writer: &mut W,
         cntlid: u16,
         session: &mut Session,
@@ -1237,6 +1300,7 @@ impl NvmeofTarget {
         writer: &mut W,
         dg: Digests,
         peer: SocketAddr,
+        channel: &Channel,
     ) -> std::io::Result<(u16, u16, Session)>
     where
         R: AsyncReadExt + Unpin,
@@ -1272,7 +1336,22 @@ impl NvmeofTarget {
         let is_discovery = connect.subnqn == discovery::DISCOVERY_NQN;
 
         let mut session =
-            Session { sub: None, bound: None, remote: None, hostnqn: connect.hostnqn.clone(), auth: None, commands: 0, last: None };
+            Session { sub: None, bound: None, remote: None, hostnqn: connect.hostnqn.clone(), proved: false, auth: None, commands: 0, last: None };
+        // A TLS key opens one host's connection to one subsystem (#822): the
+        // Connect is for the pair the PSK's identity named, or refused.
+        if let Some((host, sub)) = &channel.psk {
+            if *host != connect.hostnqn || *sub != connect.subnqn {
+                tracing::warn!(
+                    "NVMe-oF: refused {peer}: a Connect as '{}' to '{}' over the TLS of '{host}' to '{sub}'",
+                    connect.hostnqn, connect.subnqn
+                );
+                let cqe = refuse_connect(sqe.cid(), SC_CONNECT_INVALID_HOST, CONNECT_DATA_HOSTNQN);
+                pdu::write_capsule_resp(writer, &cqe, hdgst).await?;
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not the TLS key's host"));
+            }
+        }
+        let mut given = None;
+        let mut found = None;
         if !is_discovery {
             // A subsystem this target has, or nothing.
             let Some(sub) = self.subsystem(&connect.subnqn) else {
@@ -1301,7 +1380,21 @@ impl NvmeofTarget {
                 pdu::write_capsule_resp(writer, &cqe, hdgst).await?;
                 return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "subsystem draining"));
             }
-            session.auth = key.map(|k| auth::ControllerAuth::new(k, &connect.hostnqn, &connect.subnqn));
+            (given, found) = (key, Some(sub));
+        }
+        // What the host still has to prove, on discovery as anywhere (#822).
+        let key = match self.credentials().admit(found.as_deref(), &connect.hostnqn, given, channel.psk.is_some()) {
+            Ok(k) => k,
+            Err(why) => {
+                tracing::warn!("NVMe-oF: refused {peer} on '{}': {why}", connect.subnqn);
+                let cqe = refuse_connect(sqe.cid(), SC_CONNECT_INVALID_HOST, CONNECT_DATA_HOSTNQN);
+                pdu::write_capsule_resp(writer, &cqe, hdgst).await?;
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
+            }
+        };
+        session.proved = channel.psk.is_some() || key.is_some();
+        session.auth = key.map(|k| auth::ControllerAuth::new(k, &connect.hostnqn, &connect.subnqn));
+        if let Some(sub) = found {
             session.bound = Some(BoundTo::new(sub.clone()));
             session.remote = Some(crate::target::remote::register("nvme-tcp", &connect.subnqn, &connect.hostnqn, peer));
             session.sub = Some(sub);
@@ -1461,7 +1554,7 @@ impl NvmeofTarget {
                         tracing::warn!(
                             "NVMe-oF: host '{}' failed DH-HMAC-CHAP on '{}'",
                             session.hostnqn,
-                            session.sub.as_ref().map(|s| s.nqn.as_str()).unwrap_or("")
+                            session.sub.as_ref().map(|s| s.nqn.as_str()).unwrap_or(discovery::DISCOVERY_NQN)
                         );
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
@@ -1605,17 +1698,21 @@ impl NvmeofTarget {
                     // One record per address per subsystem (#90): a host's
                     // `connect-all` then makes a path through each storage NIC.
                     let addrs = self.advertised_all();
+                    let creds = self.credentials();
+                    let needs_tls = creds.needs_tls(&session.hostnqn);
                     let entries: Vec<_> = self
                         .subsystems()
                         .into_iter()
-                        .filter(|s| s.admits(&session.hostnqn))
+                        .filter(|s| s.admits(&session.hostnqn) && creds.shows(s, session.proved))
                         .flat_map(|s| {
+                            let tls = !s.is_boot() && needs_tls;
                             addrs.iter().enumerate().map(move |(i, a)| discovery::DiscoveryEntry {
                                 subnqn: s.nqn.clone(),
                                 traddr: *a,
                                 portid: i as u16 + 1,
                                 cntlid: 0xFFFF,
                                 subsys_type: discovery::SubsysType::NvmeSubsystem,
+                                tls,
                             })
                         })
                         .collect();

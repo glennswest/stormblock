@@ -247,7 +247,7 @@ async fn pallet_members_imports_and_image_members_come_from_the_blob_store_by_di
         device: pallet_drive.clone(),
         path: "/dev/pallets".into(),
         labels: Default::default(),
-        dhchap: false,
+        dhchap: false, tls: false,
     });
     let base = serve(st.clone()).await;
     let c = reqwest::Client::new();

@@ -348,13 +348,13 @@ async fn a_claims_subsystem_is_served_on_the_one_serve_listener() {
     let port = a["attach"]["port"].as_u64().unwrap() as u16;
 
     let one = |h: &str| HostAccess::Hosts([(h.to_string(), None)].into_iter().collect());
-    let (nqn_b, port_b) = stormblock::mgmt::api::v1::ensure_volume_subsystem(&state, s.vols[1], one(H1)).await.expect("served");
-    let (nqn_c, port_c) = stormblock::mgmt::api::v1::ensure_volume_subsystem(&state, s.vols[2], one(H2)).await.expect("served");
+    let (nqn_b, port_b) = stormblock::mgmt::api::v1::ensure_volume_subsystem(&state, s.vols[1], one(H1), false).await.expect("served");
+    let (nqn_c, port_c) = stormblock::mgmt::api::v1::ensure_volume_subsystem(&state, s.vols[2], one(H2), false).await.expect("served");
     assert_eq!((port_b, port_c), (port, port), "every subsystem on the one serve listener");
     assert!(nqn_b.ends_with(&format!(":vol-{}", s.vols[1])) && nqn_c.ends_with(&format!(":vol-{}", s.vols[2])));
     // Idempotent: the same address again.
     assert_eq!(
-        stormblock::mgmt::api::v1::ensure_volume_subsystem(&state, s.vols[1], one(H1)).await,
+        stormblock::mgmt::api::v1::ensure_volume_subsystem(&state, s.vols[1], one(H1), false).await,
         Some((nqn_b.clone(), port))
     );
     // Nothing else bound in the range: no listener of its own.
@@ -463,4 +463,45 @@ async fn a_new_export_of_a_volume_is_served_while_its_old_export_drains() {
     let (dw0, st) = gone.fabric_connect_raw(&nqn, H2, 0).await.unwrap();
     assert_eq!(st & !0x4000, 0x182, "{st:#x}");
     assert_eq!(dw0, (1 << 16) | 256);
+}
+
+/// `dhchap` and `tls` on a `/serve/v1` export (#822): the keys are in the
+/// reply to the create, asked for on this listener too, and gone with the
+/// export.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_gives_its_host_keys_and_asks_for_them() {
+    let dir = TempDir::new().unwrap();
+    let s = serve(&dir, None, false).await;
+    let (st, e) = export(&s, serde_json::json!({"volume_id": s.vols[0], "protocol": "nvme-tcp", "tls": true})).await;
+    assert_eq!(st, 400, "keys for nobody: {e}");
+    let (st, a) = export(&s, serde_json::json!({"volume_id": s.vols[0], "protocol": "nvme-tcp", "host_nqn": H1, "dhchap": true, "tls": true})).await;
+    assert_eq!(st, 201, "{a}");
+    let (port, nqn) = (a["attach"]["port"].as_u64().unwrap() as u16, a["attach"]["nqn"].as_str().unwrap().to_string());
+    let bare = spec(port, &nqn, H1);
+    assert!(NvmeofDevice::connect(&bare).await.is_err(), "in the clear");
+    let mut with = bare.clone();
+    stormblock::mgmt::nvme_creds::Keys {
+        dhchap_secret: a["dhchap_secret"].as_str().map(str::to_string),
+        tls_psk: a["tls_psk"].as_str().map(str::to_string),
+    }
+    .apply(&mut with)
+    .unwrap();
+    let dev = NvmeofDevice::connect(&with).await.expect("with its keys");
+    dev.write(0, &vec![3u8; 4096]).await.unwrap();
+    drop(dev);
+
+    // The list of exports never repeats them.
+    let shown = reqwest::get(format!("{}/serve/v1/exports", s.api)).await.unwrap().text().await.unwrap();
+    assert!(!shown.contains("NVMeTLSkey") && !shown.contains("DHHC-1"), "{shown}");
+
+    let id = a["export_id"].as_str().unwrap();
+    reqwest::Client::new().delete(format!("{}/serve/v1/exports/{id}", s.api)).send().await.unwrap();
+    for _ in 0..100 {
+        stormblock::serve::reconcile::pass(&s.ctx).await.unwrap();
+        if s.ctx.state.nvme_creds.live().get(H1).is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the keys outlived the export they were for");
 }

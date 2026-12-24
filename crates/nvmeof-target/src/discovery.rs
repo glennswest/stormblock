@@ -30,6 +30,8 @@ pub struct DiscoveryEntry {
     pub portid: u16,
     pub cntlid: u16,
     pub subsys_type: SubsysType,
+    /// The asking host reaches it over TLS 1.3 only (#822).
+    pub tls: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,8 +47,10 @@ fn write_discovery_entry(buf: &mut [u8], entry: &DiscoveryEntry) {
     buf[1] = if entry.traddr.is_ipv4() { 0x01 } else { 0x02 };
     // SUBTYPE (byte 2)
     buf[2] = entry.subsys_type as u8;
-    // TREQ (byte 3): not required (0)
-    buf[3] = 0;
+    // TREQ (byte 3): a secure channel is required (1), or not specified (0);
+    // TSAS byte 0 (byte 768), SECTYPE: TLS 1.3 (2), or none (#822).
+    buf[3] = entry.tls as u8;
+    buf[768] = if entry.tls { 2 } else { 0 };
     // PORTID (bytes 4-5)
     buf[4..6].copy_from_slice(&entry.portid.to_le_bytes());
     // CNTLID (bytes 6-7)
@@ -88,14 +92,26 @@ mod tests {
                 portid: 1,
                 cntlid: 0xFFFF,
                 subsys_type: SubsysType::NvmeSubsystem,
+                tls: false,
+            },
+            DiscoveryEntry {
+                subnqn: "nqn.2024.io.stormblock:vol2".into(),
+                traddr: "192.168.1.100:4420".parse().unwrap(),
+                portid: 1,
+                cntlid: 0xFFFF,
+                subsys_type: SubsysType::NvmeSubsystem,
+                tls: true,
             },
         ];
 
         let log = build_discovery_log_page(&entries);
-        assert_eq!(log.len(), 1024 + 1024);
+        assert_eq!(log.len(), 1024 + 2 * 1024);
 
         let numrec = u64::from_le_bytes(log[8..16].try_into().unwrap());
-        assert_eq!(numrec, 1);
+        assert_eq!(numrec, 2);
+        // TREQ and SECTYPE: only the second asks for TLS.
+        assert_eq!((log[1024 + 3], log[1024 + 768]), (0, 0));
+        assert_eq!((log[2048 + 3], log[2048 + 768]), (1, 2));
 
         // Entries start at offset 1024 (spec), not right after the header
         assert_eq!(log[1024], 0x03); // TRTYPE = TCP

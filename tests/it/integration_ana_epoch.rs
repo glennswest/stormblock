@@ -51,6 +51,7 @@ async fn node(dir: &TempDir) -> Node {
         allow_any_host: false,
         allowed_hosts: Vec::new(),
         require_dhchap: false,
+        require_tls: false,
         boothost_host_nqn: None,
     });
     let mut vm = VolumeManager::new(MIB);

@@ -1175,12 +1175,18 @@ impl GoldenSource {
         // Exported to this process alone, from a subsystem of its own, and
         // behind a secret: a golden is never on the shared subsystem where
         // every host would see it (#210).
-        let host_nqn = crate::drive::nvmeof_dev::default_host_nqn().to_string();
+        // A name of its own where the machine has none: two builds with one
+        // name would share one host's keys (#822).
+        let host_nqn = match crate::drive::nvmeof_dev::named_host_nqn() {
+            Some(n) => n.to_string(),
+            None => format!("nqn.2024.io.stormblock:build-{}", uuid::Uuid::new_v4()),
+        };
         let body = serde_json::json!({
             "volume_id": id,
             "protocol": "nvmeof",
             "host_nqn": host_nqn,
             "dhchap": true,
+            "tls": true,
         });
         let resp = client
             .post(format!("{base}/api/v1/exports"))
@@ -1213,19 +1219,17 @@ impl GoldenSource {
             .and_then(|h| h.split(':').next())
             .ok_or_else(|| spec_err(format!("cannot tell the host from {base}")))?;
 
-        let spec = crate::drive::nvmeof_dev::NvmeTcpSpec {
+        let mut spec = crate::drive::nvmeof_dev::NvmeTcpSpec {
             addr: format!("{host}:{port}"),
             nqn: nqn.to_string(),
             nsid,
             host_nqn: Some(host_nqn.clone()),
-            dhchap: export
-                .get("dhchap_secret")
-                .and_then(|s| s.as_str())
-                .map(crate::target::nvmeof::auth::DhchapKey::parse)
-                .transpose()
-                .map_err(|e| spec_err(format!("export reply's secret: {e}")))?,
             ..Default::default()
         };
+        let key = |name: &str| export.get(name).and_then(|s| s.as_str()).map(str::to_string);
+        crate::mgmt::nvme_creds::Keys { dhchap_secret: key("dhchap_secret"), tls_psk: key("tls_psk") }
+            .apply(&mut spec)
+            .map_err(|e| spec_err(format!("export reply: {e}")))?;
         let dev = crate::drive::nvmeof_dev::NvmeofDevice::connect(&spec)
             .await
             .map_err(|e| spec_err(format!("attaching {name} over {}: {e}", spec.addr)))?;

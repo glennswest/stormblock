@@ -52,6 +52,9 @@ pub struct ExportResponse {
     /// Its DH-HMAC-CHAP secret, on the reply to the create that asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dhchap_secret: Option<String>,
+    /// Its TLS PSK, likewise (#822).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_psk: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +70,10 @@ pub struct CreateExportRequest {
     /// NVMe-oF: give that host a DH-HMAC-CHAP secret.
     #[serde(default)]
     pub dhchap: bool,
+    /// Give that host a TLS PSK (returned as `tls_psk`), and refuse it in the
+    /// clear from now on (#822).
+    #[serde(default)]
+    pub tls: bool,
 }
 
 fn export_to_response(e: &ExportEntry) -> ExportResponse {
@@ -77,6 +84,7 @@ fn export_to_response(e: &ExportEntry) -> ExportResponse {
         portals: Vec::new(),
         host_nqn: e.host_nqn.clone(),
         dhchap_secret: None,
+        tls_psk: None,
         id: e.id,
         volume_id: e.volume_id,
         protocol: e.protocol.to_string(),
@@ -418,7 +426,7 @@ async fn create_export(
     let mut status = ExportStatus::PendingRestart;
     let mut subsystem = None;
     let mut host_nqn = None;
-    let mut secret = None;
+    let mut keys = crate::mgmt::nvme_creds::Keys::default();
     let mut nqn_port = None;
 
     match req.protocol {
@@ -454,13 +462,13 @@ async fn create_export(
                     // The export holds the namespace (#276): two exports of one
                     // volume to one host are one namespace, kept until both go.
                     let holder = format!("export:{export_id}");
-                    match crate::mgmt::nvme_hosts::attach_for_host(&state, req.volume_id, host, sealed, req.dhchap, Some(&holder)).await {
+                    match crate::mgmt::nvme_hosts::attach_for_host(&state, req.volume_id, host, sealed, crate::mgmt::nvme_creds::Want { dhchap: req.dhchap, tls: req.tls }, Some(&holder)).await {
                         Ok(a) => {
                             nsid = Some(a.nsid);
                             nqn_port = Some((a.nqn.clone(), portal_of(&target)));
                             subsystem = Some(a.nqn);
                             host_nqn = Some(a.host_nqn);
-                            secret = a.dhchap_secret;
+                            keys = a.keys;
                             status = ExportStatus::Active;
                         }
                         Err(e) => return ApiError::bad_request(e),
@@ -519,7 +527,7 @@ async fn create_export(
         resp.traddr = traddr;
         resp.portals = portals;
     }
-    resp.dhchap_secret = secret;
+    (resp.dhchap_secret, resp.tls_psk) = (keys.dhchap_secret, keys.tls_psk);
 
     {
         let mut exports = state.exports.write().await;

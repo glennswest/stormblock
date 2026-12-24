@@ -14,6 +14,11 @@ every machine's boot clone, read-write. Now:
   write-protected to the one host that reads it.
 - **DH-HMAC-CHAP**: a host can be given a secret it must prove it holds, so
   presenting another host's NQN is not enough.
+- **TLS 1.3** (#822): a host can be given a key its connections are encrypted
+  with, and is then refused in the clear.
+- **A key held is a key asked for**: on every subsystem, on both listeners and
+  on discovery. Only a machine's firmware, on its own boot subsystem, goes by
+  its NQN.
 
 ## What a host sees
 
@@ -32,8 +37,12 @@ One listener (`:4420`) carries several subsystems:
   IPO=256: SUBNQN). Linux prints the latter as "Connect Invalid Data
   Parameter, subsysnqn"; until #818 it was 0x80, which Linux prints as
   "Connect incompatible format".
-- **Discovery** is open to every host, and lists only the subsystems the
-  asking host may connect to — a host given nothing is told of nothing.
+- **Discovery** lists only the subsystems the asking host may connect to: a
+  host given nothing is told of nothing. A host that holds a key proves it to
+  discovery as well (#822), so nobody learns a host's exports by giving its
+  name. A host with no key is taken at its word, unless `require_dhchap` is
+  set: then it is shown firmware's boot subsystems alone. A record of a
+  subsystem the host needs TLS for says so (TREQ required, TSAS TLS 1.3).
 - A host subsystem goes when its last namespace does (a boot host's stays, with
   its hosts and secret, for the next claim).
 - **An NSID is never handed out twice in a subsystem** (#96). An attach's
@@ -173,6 +182,8 @@ nvme connect -t tcp -a 10.0.0.5 -s 4420 -n nqn.…:host:1f2e… \
   Linux's own target refuses it without a controller key.
 - A wrong secret, or none, ends the queue after *Failure1*.
 - A host keeps its secret: a later attach without `dhchap` does not remove it.
+  It goes with the last volume served to the host; an enrolled host's stays
+  ([below](#enrolment)).
 - The engine's own initiator (`nvme-tcp://` drives, `image build`'s golden
   reader) answers with the secret its spec carries, or
   `$STORMBLOCK_DHCHAP_SECRET`. A secret never goes in a URI.
@@ -187,6 +198,88 @@ nvme connect -t tcp -a 10.0.0.5 -s 4420 -n nqn.…:host:1f2e… \
 - Wire format and every HMAC input are Linux's
   (`drivers/nvme/{common,host,target}/auth.c`); the HMAC is pinned by RFC 4231
   vectors.
+
+## TLS
+
+`"tls": true` on an attach, an export, a claim or a `/serve/v1` export (or
+`[nvmeof] require_tls = true` for every host) gives the host a TLS PSK,
+returned as `tls_psk` in the interchange form nvme-cli takes
+(`NVMeTLSkey-1:01:<base64>:`). From then on its connections are TLS 1.3 or
+refused:
+
+```bash
+nvme check-tls-key --keyring .nvme --insert --identity 1 --keydata 'NVMeTLSkey-1:01:…:' \
+  --hostnqn nqn.2014-08.org.nvmexpress:uuid:… --subsysnqn nqn.…:host:1f2e…
+nvme connect -t tcp -a 10.0.0.5 -s 4420 -n nqn.…:host:1f2e… --tls \
+  --hostnqn nqn.2014-08.org.nvmexpress:uuid:… --dhchap-secret 'DHHC-1:01:…:'
+```
+
+A Linux host needs `CONFIG_NVME_TCP_TLS` and a running `tlshd` (ktls-utils).
+
+- **One port.** The target tells TLS from the clear by a connection's first
+  byte, so `:4420` and the `/serve/v1` listener carry both.
+- **The key names the host.** The TLS PSK is derived from the host's key for
+  one host NQN and one subsystem NQN, and its identity names both. A Connect
+  that says anything else is refused (*Connect Invalid Host*).
+- **What is spoken** (`src/target/nvmeof/tls.rs`): TLS 1.3, a PSK with an
+  ephemeral X25519, P-256 or P-384 exchange (`psk_dhe_ke`), and
+  `TLS_AES_128_GCM_SHA256` or `TLS_AES_256_GCM_SHA384` by the key's hash. No
+  certificate, no 0-RTT, no resumption, nothing older. It is written on `ring`
+  because rustls takes no external PSK. Its key schedule is checked against
+  RFC 8448, its derivations against libnvme's and the kernel's vectors, and
+  its handshake against the `openssl` command line, both ways.
+- **Against a later quantum computer** the exchange's curves protect nothing;
+  the 256-bit random PSK in the key schedule does, for as long as it stays
+  secret. There is no post-quantum key exchange here.
+- **Rekeying.** A sender changes its key every 2^24 records (256 GiB of large
+  I/O), as RFC 8446 §5.5 asks. A Linux initiator whose kernel does not follow
+  a TLS KeyUpdate drops the connection then and reconnects.
+- **What stays readable:** the PSK identity, which is the two NQNs, and the
+  size and timing of records.
+- **The engine as the host** opens with the key its spec carries, or
+  `$STORMBLOCK_NVME_TLS_KEY`; with a key it never falls back to the clear. A
+  drive's key goes beside its path: `POST /api/v1/drives {path, tls_psk}`,
+  `[[drives]] tls_psk` or `tls_psk_file`; `GET /api/v1/drives` says
+  `tls: true`. A mirror's and a ship's request take `dhchap_secret` and
+  `tls_psk` too. Peer attaches, pulls, replication and `image build`'s golden
+  reader ask for both keys and use them.
+
+## Enrolment
+
+A host that attaches often, or that should not read its keys from an attach's
+reply, is enrolled:
+
+```bash
+curl -X POST http://node:9090/api/v1/nvme-hosts -d '{"host_nqn":"nqn.2014-08…"}'   # admin
+# → 201 {"host_nqn":"…","dhchap_secret":"DHHC-1:01:…:","tls_psk":"NVMeTLSkey-1:01:…:"}
+```
+
+- The keys are answered **this once**. Attaches for the host never repeat
+  them, and they outlast every volume it is given. `"dhchap": false` or
+  `"tls": false` leaves one out.
+- Enrolling again makes new keys. The old ones open nothing from then on;
+  connections already made go on.
+- `GET /api/v1/nvme-hosts` (node token): the node's rules, who holds which key
+  (never the key), and `unprotected`: each host that connected without proof
+  or in the clear since the start, with counts. Those are the hosts
+  `require_dhchap` and `require_tls` would shut out. Also counted:
+  `stormblock_nvmeof_unprotected_connects_total{why}`.
+- `DELETE /api/v1/nvme-hosts/{host_nqn}` (admin) takes the keys away.
+
+## Crypto profiles
+
+`[management] crypto_profile` says which cryptography a deployment may use:
+
+| profile | NVMe/TCP |
+|---|---|
+| `default` | as above |
+| `fips` | refused: `ring` is not a validated module |
+| `china-sm` | refused: there is no SM2/SM3/SM4 suite here |
+
+Refused means every NVMe/TCP attach, claim and connection, as target and as
+initiator, firmware's boot included (the owner's decision on #822). A
+deployment under either profile uses local volumes until its transport is
+built.
 
 ## Checked with the Linux kernel as initiator
 
@@ -204,6 +297,11 @@ null`). Since #392 it also writes 1 MiB past the 8 KiB in-capsule allowance
 (R2T and H2CData), and connects H1 with header and data digests (`nvme
 connect -g -G`) for an R2T write, an in-capsule write and reads, with no
 digest error or C2HTermReq on either side.
+
+Since #822 also: discovery as H2 without its secret (nothing) and with it (its
+own subsystem), and a host with a TLS key, refused in the clear and connected
+with `--tls` through tlshd. That last part needs ktls-utils; without it the
+script says `NOT RUN`.
 
 ## PDUs as the transport specification has them (#392)
 
@@ -246,7 +344,8 @@ negotiated (it named the digest's first byte before).
 |---|---|---|
 | `allow_any_host` | `false` | the shared subsystem admits any host (the old behaviour; said on every boot) |
 | `allowed_hosts` | `[]` | host NQNs the shared subsystem admits otherwise |
-| `require_dhchap` | `false` | every host of a host subsystem gets a secret — except boot hosts: a claim is unauthenticated and firmware cannot be handed a secret, so a boot subsystem is bound by NQN only |
+| `require_dhchap` | `false` | every attach gives its host a secret, and a host with none is refused (#822) — except boot hosts: a claim is unauthenticated and firmware cannot be handed a secret, so a boot subsystem is bound by NQN only |
+| `require_tls` | `false` | every attach gives its host a TLS key, and a connection in the clear is refused, boot hosts excepted (#822) |
 | `boothost_host_nqn` | `nqn.2026-09.lo.storm:host-{name}` | what a boot host presents |
 
 ## Transfer size: an extent per command (#407)
@@ -295,7 +394,12 @@ What #411 asked for, and where each stands:
 
 `<data_dir>/nvme_hosts.json` (mode 0600 — it holds the secrets): every host
 subsystem, its hosts and their secrets, and its namespaces with their NSIDs.
-Put back on the target at startup, before anything is served, because an NQN
+The keys themselves are in `<data_dir>/nvme_credentials.json` (0600, #822),
+with the ones other engines gave this one. It is written before a key is
+handed out. If it does not parse, no host but firmware is admitted until it
+does.
+
+`nvme_hosts.json` is put back on the target at startup, before anything is served, because an NQN
 and an NSID are an address a machine has written down. A volume that is gone,
 or an NSID that is taken, is dropped from the record with a warning.
 
@@ -307,6 +411,15 @@ one. A record for a sealed golden is dropped; so is an export of one (left
 recorded, `pending_restart`, to be re-exported for a host).
 
 ## Rollout
+
+**Proof and TLS (#822)** go the way `[serve] allow_any_host` went (#212). A key
+asked for is enforced at once. `require_dhchap` and `require_tls` are off by
+default until every caller asks for its keys and uses them, because turning
+them on refuses every host that does not. `unprotected` on `GET
+/api/v1/nvme-hosts` (`unprotected_hosts` on `GET /api/v1/forge`) names those
+that are left.
+
+**Named hosts (#210).**
 
 The shared subsystem closing is a change for every caller that attaches without
 naming a host. On a node whose clients do not send `host_nqn` yet, set
@@ -353,4 +466,6 @@ its own count reaches zero.
   admitting no host. The count of such rows is said at start.
 - `allow_any_host = true` reopens it: an export naming no host admits any
   host, with a warning at every start.
+- `dhchap` and `tls` on either request give the host its keys, answered as
+  `dhchap_secret` and `tls_psk` in the reply to the create alone (#822).
 - `host_nqn` is for `nvme-tcp` exports; an iSCSI export taking one is a 400.

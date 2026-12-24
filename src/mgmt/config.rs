@@ -651,6 +651,11 @@ pub struct ManagementConfig {
     /// `stormblock_mgmt_plain_requests_total` says who is left. For the move
     /// only: remove it when that count stops.
     pub tls_mode: Option<String>,
+    /// The cryptography this deployment may use (#822): `default`, `fips` or
+    /// `china-sm`. NVMe/TCP runs under `default` alone; under the others this
+    /// engine's targets and initiators refuse every connection.
+    #[serde(default)]
+    pub crypto_profile: crate::target::nvmeof::access::CryptoProfile,
     /// The node CA (PEM) a client certificate is verified against (#203).
     /// With it, the HTTPS listener asks every client for a certificate; one
     /// the CA issued is a credential at the node token's tier. A client
@@ -830,6 +835,7 @@ impl Default for ManagementConfig {
             tls_key: None,
             boot_listen: None,
             tls_mode: None,
+            crypto_profile: Default::default(),
             tls_client_ca: None,
             tls_client_crl: None,
             tls_admin_ca: None,
@@ -1105,6 +1111,14 @@ pub struct DriveConfig {
     /// A file holding that secret (one line), read at startup.
     #[serde(default)]
     pub dhchap_secret_file: Option<String>,
+    /// The TLS PSK (`NVMeTLSkey-1:…`) an `nvme-tcp://` drive opens its
+    /// connections with (#822); with one, never in the clear. As
+    /// `dhchap_secret`, never part of `path`.
+    #[serde(default, skip_serializing)]
+    pub tls_psk: Option<Secret>,
+    /// A file holding that key (one line), read at startup.
+    #[serde(default)]
+    pub tls_psk_file: Option<String>,
 }
 
 impl DriveConfig {
@@ -1139,21 +1153,36 @@ impl DriveConfig {
     /// a drive that is not `nvme-tcp://`, and when both are given. An error
     /// never carries the secret.
     pub fn dhchap(&self, index: usize) -> Result<Option<crate::target::nvmeof::auth::DhchapKey>, String> {
-        let text = match (&self.dhchap_secret, &self.dhchap_secret_file) {
+        self.key_text(index, "dhchap_secret", &self.dhchap_secret, &self.dhchap_secret_file)?
+            .map(|t| {
+                crate::target::nvmeof::auth::DhchapKey::parse(&t)
+                    .map_err(|e| format!("[[drives]] #{index}: dhchap secret: {e}"))
+            })
+            .transpose()
+    }
+
+    /// The same of its TLS PSK (#822).
+    pub fn tls(&self, index: usize) -> Result<Option<crate::target::nvmeof::psk::TlsKey>, String> {
+        self.key_text(index, "tls_psk", &self.tls_psk, &self.tls_psk_file)?
+            .map(|t| {
+                crate::target::nvmeof::psk::TlsKey::parse(&t).map_err(|e| format!("[[drives]] #{index}: tls_psk: {e}"))
+            })
+            .transpose()
+    }
+
+    fn key_text(&self, index: usize, name: &str, given: &Option<Secret>, file: &Option<String>) -> Result<Option<String>, String> {
+        let text = match (given, file) {
             (None, None) => return Ok(None),
-            (Some(_), Some(_)) => {
-                return Err(format!("[[drives]] #{index}: dhchap_secret and dhchap_secret_file both given; one"))
-            }
+            (Some(_), Some(_)) => return Err(format!("[[drives]] #{index}: {name} and {name}_file both given; one")),
             (Some(s), None) => s.0.clone(),
-            (None, Some(f)) => std::fs::read_to_string(f)
-                .map_err(|e| format!("[[drives]] #{index}: dhchap_secret_file {f}: {e}"))?,
+            (None, Some(f)) => {
+                std::fs::read_to_string(f).map_err(|e| format!("[[drives]] #{index}: {name}_file {f}: {e}"))?
+            }
         };
         if !self.device_path(index)?.starts_with("nvme-tcp://") {
-            return Err(format!("[[drives]] #{index}: a DH-HMAC-CHAP secret is for an nvme-tcp:// drive"));
+            return Err(format!("[[drives]] #{index}: {name} is for an nvme-tcp:// drive"));
         }
-        crate::target::nvmeof::auth::DhchapKey::parse(&text)
-            .map(Some)
-            .map_err(|e| format!("[[drives]] #{index}: dhchap secret: {e}"))
+        Ok(Some(text))
     }
 }
 
@@ -1242,9 +1271,14 @@ pub struct NvmeofExportConfig {
     /// Host NQNs the shared subsystem admits while it is not open to all.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
-    /// Give every host a DH-HMAC-CHAP secret, asked for or not.
+    /// Give every host a DH-HMAC-CHAP secret, asked for or not, and refuse
+    /// one that has none (#822), a boot host's own subsystem excepted.
     #[serde(default)]
     pub require_dhchap: bool,
+    /// Give every host a TLS PSK and refuse one that connects in the clear
+    /// (#822). A boot host's own subsystem is firmware's and asks neither.
+    #[serde(default)]
+    pub require_tls: bool,
     /// Host NQN a boot host presents; `{name}` is its name. Default
     /// `nqn.2026-09.lo.storm:host-{name}` — what stormbootx composes.
     #[serde(default)]
@@ -1307,6 +1341,7 @@ impl StormBlockConfig {
             crate::target::nvmeof::set_default_cntlid_range(lo, hi);
             tracing::info!("NVMe controller IDs {lo}..={hi}");
         }
+        crate::mgmt::nvme_creds::set_profile(config.management.crypto_profile);
         Ok(config)
     }
 
@@ -1569,6 +1604,7 @@ impl StormBlockConfig {
                 allow_any_host: false,
                 allowed_hosts: Vec::new(),
                 require_dhchap: false,
+                require_tls: false,
                 boothost_host_nqn: None,
             });
             // `..existing` rather than a fresh struct: rebuilding it field by

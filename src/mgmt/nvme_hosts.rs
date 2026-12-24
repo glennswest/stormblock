@@ -21,6 +21,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::mgmt::nvme_creds::{self, Want};
 use crate::mgmt::AppState;
 use crate::target::nvmeof::auth::DhchapKey;
 use crate::target::nvmeof::HostAccess;
@@ -35,7 +36,9 @@ pub const DEFAULT_BOOTHOST_HOST_NQN: &str = "nqn.2026-09.lo.storm:host-{name}";
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostEntry {
     pub nqn: String,
-    /// `DHHC-1:…` when this host must authenticate.
+    /// `DHHC-1:…` when this host must authenticate. The record is
+    /// `nvme_credentials.json` (#822); this copy keeps the door shut under
+    /// an engine from before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhchap_secret: Option<String>,
 }
@@ -144,8 +147,6 @@ pub struct Policy {
     pub allow_any_host: bool,
     /// Hosts the shared subsystem admits when it is not open to all.
     pub allowed_hosts: Vec<String>,
-    /// Every host subsystem's hosts get a secret, asked for or not.
-    pub require_dhchap: bool,
     /// Template for the host NQN a boot host presents.
     pub boothost_host_nqn: String,
 }
@@ -155,7 +156,6 @@ pub fn policy(state: &AppState) -> Policy {
         Some(n) => Policy {
             allow_any_host: n.allow_any_host,
             allowed_hosts: n.allowed_hosts.clone(),
-            require_dhchap: n.require_dhchap,
             boothost_host_nqn: n
                 .boothost_host_nqn
                 .clone()
@@ -164,7 +164,6 @@ pub fn policy(state: &AppState) -> Policy {
         None => Policy {
             allow_any_host: false,
             allowed_hosts: Vec::new(),
-            require_dhchap: false,
             boothost_host_nqn: DEFAULT_BOOTHOST_HOST_NQN.to_string(),
         },
     }
@@ -232,19 +231,7 @@ fn persist(state: &AppState, hosts: &NvmeHosts) {
             return;
         }
     };
-    let tmp = path.with_extension("json.tmp");
-    let written = {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&tmp).and_then(|mut f| f.write_all(&bytes).and_then(|_| f.sync_all()))
-    };
-    if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, &path)) {
+    if let Err(e) = nvme_creds::write_private(&path, &bytes) {
         tracing::warn!("nvme hosts: cannot write {}: {e}", path.display());
     }
 }
@@ -255,7 +242,7 @@ pub struct HostAttach {
     pub nqn: String,
     pub nsid: u32,
     pub host_nqn: String,
-    pub dhchap_secret: Option<String>,
+    pub keys: nvme_creds::Keys,
 }
 
 async fn target(state: &AppState) -> Result<Arc<crate::target::nvmeof::NvmeofTarget>, String> {
@@ -270,33 +257,24 @@ async fn target(state: &AppState) -> Result<Arc<crate::target::nvmeof::NvmeofTar
 
 /// Serve `volume` to `host_nqn` from that host's own subsystem.
 ///
-/// Idempotent: an attach replay answers the same NQN and NSID. `dhchap` (or
-/// the node's `require_dhchap`) gives the host a secret if it has none; a
-/// host that has one keeps it — dropping it would be a downgrade anyone
-/// holding a token could ask for.
+/// Idempotent: an attach replay answers the same NQN and NSID. `want` (or
+/// what the node requires of every host) gives the host the keys it does not
+/// have; one it has stays ([`nvme_creds`]).
 pub async fn attach_for_host(
     state: &AppState,
     volume: Uuid,
     host_nqn: &str,
     read_only: bool,
-    dhchap: bool,
+    want: Want,
     holder: Option<&str>,
 ) -> Result<HostAttach, String> {
     let host_nqn = host_nqn.trim();
-    if host_nqn.is_empty() || host_nqn.len() > 223 || !host_nqn.starts_with("nqn.") {
-        return Err(format!("{host_nqn:?} is not a host NQN (nqn.…, at most 223 bytes)"));
-    }
+    nvme_creds::check_host_nqn(host_nqn)?;
     let target = target(state).await?;
     let nqn = host_subsystem_nqn(target.default_subsystem().nqn(), host_nqn);
-    let pol = policy(state);
-    attach_into(state, &target, &nqn, &[host_nqn.to_string()], None, volume, read_only, dhchap || pol.require_dhchap, holder)
+    attach_into(state, &target, &nqn, &[host_nqn.to_string()], None, volume, read_only, want, holder)
         .await
-        .map(|(nsid, secrets)| HostAttach {
-            nqn,
-            nsid,
-            host_nqn: host_nqn.to_string(),
-            dhchap_secret: secrets.into_iter().next().flatten(),
-        })
+        .map(|(nsid, keys)| HostAttach { nqn, nsid, host_nqn: host_nqn.to_string(), keys })
 }
 
 /// Serve a boot host's clone from the host's own subsystem, admitting the
@@ -312,11 +290,13 @@ pub async fn attach_for_boothost(
     let pol = policy(state);
     let nqn = boothost_subsystem_nqn(target.default_subsystem().nqn(), name);
     let hosts = pol.boothost_nqns(name, aliases);
-    // No secret, even under `require_dhchap`: the claim is unauthenticated
+    // No key, even where the node requires one: the claim is unauthenticated
     // and firmware has nowhere to be handed one, so a secret here would
     // stop every machine booting. The NQN binding is what a boot has until
-    // a claim can carry a host key (stormcos#35).
-    let (nsid, _) = attach_into(state, &target, &nqn, &hosts, Some(name), volume, false, false, None).await?;
+    // a claim can carry a host key (stormcos#35), and boot subsystems are the
+    // only ones it is enough for (#822).
+    let (nsid, _) =
+        attach_into(state, &target, &nqn, &hosts, Some(name), volume, false, Want::default(), None).await?;
     Ok((nqn, nsid, hosts))
 }
 
@@ -329,10 +309,16 @@ async fn attach_into(
     boothost: Option<&str>,
     volume: Uuid,
     read_only: bool,
-    dhchap: bool,
+    want: Want,
     holder: Option<&str>,
-) -> Result<(u32, Vec<Option<String>>), String> {
+) -> Result<(u32, nvme_creds::Keys), String> {
     let holder = holder.unwrap_or("").to_string();
+    // Refused under a crypto profile this transport cannot meet, boot
+    // claims too.
+    let mut want = nvme_creds::wanted(state, want)?;
+    if boothost.is_some() {
+        want = Want::default();
+    }
     let device = state
         .volume_manager
         .lock()
@@ -341,6 +327,13 @@ async fn attach_into(
         .ok_or_else(|| format!("volume {volume} is not on this node"))?;
 
     let mut hosts = state.nvme_hosts.lock().await;
+    // The keys are in force before the subsystem admits the host.
+    let mut keys = nvme_creds::Keys::default();
+    if boothost.is_none() {
+        for h in host_nqns {
+            keys = state.nvme_creds.issue(h, want, None)?;
+        }
+    }
     let rec = hosts.subsystems.entry(nqn.to_string()).or_insert_with(|| HostSubsystem {
         nqn: nqn.to_string(),
         ..Default::default()
@@ -348,15 +341,14 @@ async fn attach_into(
     if let Some(b) = boothost {
         rec.boothost = Some(b.to_string());
     }
-    let mut secrets = Vec::new();
     for h in host_nqns {
         let entry = rec.host_mut(h);
-        if dhchap && entry.dhchap_secret.is_none() {
-            entry.dhchap_secret = Some(DhchapKey::generate().to_secret());
+        if keys.dhchap_secret.is_some() {
+            entry.dhchap_secret = keys.dhchap_secret.clone();
         }
-        secrets.push(entry.dhchap_secret.clone());
     }
     let sub = target.ensure_subsystem(nqn, rec.access());
+    sub.set_boot(rec.boothost.is_some());
     let nsid = match rec.namespaces.iter_mut().find(|n| n.volume == volume) {
         Some(n) => {
             // Recorded; make sure the target has it (a restart, a replay).
@@ -379,7 +371,7 @@ async fn attach_into(
     drop(hosts);
     persist(state, &snapshot);
     tracing::info!(%volume, "served as NVMe namespace {nsid} of {nqn} to {}", host_nqns.join(", "));
-    Ok((nsid, secrets))
+    Ok((nsid, keys))
 }
 
 /// Stop serving `volume` to `host_nqn` (or, with `None`, to every host).
@@ -441,7 +433,11 @@ pub async fn detach(state: &AppState, volume: Uuid, host_nqn: Option<&str>, rele
         }
     }
     for nqn in &empty {
-        hosts.subsystems.remove(nqn);
+        let gone = hosts.subsystems.remove(nqn);
+        for h in gone.into_iter().flat_map(|s| s.hosts) {
+            let served = hosts.subsystems.values().any(|s| s.boothost.is_none() && s.hosts.iter().any(|e| e.nqn == h.nqn));
+            state.nvme_creds.release(&h.nqn, None, served);
+        }
         if let Some(t) = target.as_ref() {
             t.remove_subsystem(nqn);
         }
@@ -474,6 +470,7 @@ pub async fn restore(state: &AppState) -> usize {
     let mut restored = 0;
     for rec in loaded.subsystems.values_mut() {
         let sub = target.ensure_subsystem(&rec.nqn, rec.access());
+        sub.set_boot(rec.boothost.is_some());
         let mut keep = Vec::new();
         for n in rec.namespaces.drain(..) {
             let dev = state.volume_manager.lock().await.get_volume(&VolumeId(n.volume));
@@ -503,9 +500,41 @@ pub async fn restore(state: &AppState) -> usize {
     restored
 }
 
+/// An export or a claim served to `host_nqn` outside this table is gone: its
+/// keys go too when nothing else holds them (#822).
+pub async fn release_export(state: &AppState, host_nqn: &str, export: Uuid) {
+    let hosts = state.nvme_hosts.lock().await;
+    let served = hosts.subsystems.values().any(|s| s.boothost.is_none() && s.hosts.iter().any(|e| e.nqn == host_nqn));
+    state.nvme_creds.release(host_nqn, Some(export), served);
+}
+
+/// A host's keys were made again or taken away (#822): its secret in the
+/// host table follows.
+pub async fn rekey(state: &AppState, host_nqn: &str, dhchap_secret: Option<&str>) {
+    let target = state.nvmeof_target.read().await.as_ref().cloned();
+    let mut hosts = state.nvme_hosts.lock().await;
+    let mut changed = false;
+    for rec in hosts.subsystems.values_mut().filter(|r| r.boothost.is_none()) {
+        let Some(h) = rec.hosts.iter_mut().find(|h| h.nqn == host_nqn) else { continue };
+        h.dhchap_secret = dhchap_secret.map(str::to_string);
+        changed = true;
+        if let Some(sub) = target.as_ref().and_then(|t| t.subsystem(&rec.nqn)) {
+            sub.set_access(rec.access());
+        }
+    }
+    if changed {
+        let snapshot = hosts.clone();
+        drop(hosts);
+        persist(state, &snapshot);
+    }
+}
+
 /// Close (or open) the shared subsystem per the policy, and say which.
 pub fn apply_shared_policy(state: &AppState, target: &crate::target::nvmeof::NvmeofTarget) {
     let pol = policy(state);
+    // What hosts must prove, before any connects (#822).
+    nvme_creds::apply_rules(state);
+    target.set_credentials(state.nvme_creds.live().clone());
     let shared = target.default_subsystem();
     shared.set_access(pol.shared_access());
     if pol.allow_any_host {
@@ -544,7 +573,6 @@ mod tests {
         let p = Policy {
             allow_any_host: false,
             allowed_hosts: vec![],
-            require_dhchap: false,
             boothost_host_nqn: DEFAULT_BOOTHOST_HOST_NQN.into(),
         };
         assert_eq!(

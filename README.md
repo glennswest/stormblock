@@ -424,6 +424,8 @@ set only in the file ran a target with no authentication. Now:
 | `STORMBLOCK_STORAGE_INTERFACE` | the storage network's interfaces, comma-separated, before `[storage] interface(s)` (#85, #90). A process with no configuration (a CLI command, `boot-local` in the initramfs) binds its NVMe/TCP paths to them | one network |
 | `STORMBLOCK_CLAIM_GRACE_SECS` | how long a superseded boot clone is kept | `600` |
 | `STORMBLOCK_DHCHAP_SECRET` | the DH-HMAC-CHAP secret (`DHHC-1:…`) the engine's NVMe/TCP initiator answers with when a target asks and the drive was given none (`dhchap_secret`, #213) (#210) | no secret: a target that requires one refuses |
+| `STORMBLOCK_NVME_TLS_KEY` | the TLS PSK (`NVMeTLSkey-1:…`) the engine's NVMe/TCP initiator opens every connection with when the drive was given none (`tls_psk`, #822); one that does not parse is an error | in the clear |
+| `STORMBLOCK_CRYPTO_PROFILE` | the initiator's `[management] crypto_profile` where there is no configuration (#822); a word that is not a profile refuses NVMe/TCP | `default` |
 | `STORMBLOCK_NVME_TCP_IO_TIMEOUT_SECS` | how long one NVMe/TCP command (or connect) of the engine's initiator may take before the connection is dropped and the command fails (#358) | `30`, like Linux's `nvme_core.io_timeout` |
 | `STORMBLOCK_HOST_NQN` | host NQN the NVMe/TCP initiator connects as | `nqn.2024.io.stormblock:initiator`; when `boot-local` claims a fresh clone to resume a flow-over, `nqn.2026-09.lo.storm:host-<tag>` |
 | `STORMBLOCK_ENGINE` | `image build --engine` (engine holding `volume:` goldens) | — |
@@ -519,6 +521,8 @@ it, because a path is logged, listed and persisted. Over HTTP it is
   a caller (a RAID head) registers them again after a restart, secret
   included.
 - `GET /api/v1/drives` reports `"dhchap": true` for such a drive.
+- **Its TLS PSK** (#822) goes the same way: `tls_psk`, `tls_psk_file`,
+  `"tls": true`.
 - A wrong secret, or none, is a 400 from the target's refusal. A secret for a
   path that is not `nvme-tcp://` is a 400 too.
 
@@ -531,8 +535,10 @@ it, because a path is logged, listed and persisted. Over HTTP it is
 where the drives are the engine's pool). Who may connect
 ([docs/nvme-access.md](docs/nvme-access.md), #210): `allow_any_host`
 (`false`: the shared subsystem admits no host), `allowed_hosts` (`[]`),
-`require_dhchap` (`false`), `boothost_host_nqn`
-(`nqn.2026-09.lo.storm:host-{name}`).
+`require_dhchap` (`false`) and `require_tls` (`false`): a host without the key
+is refused, firmware's boot excepted (#822); `boothost_host_nqn`
+(`nqn.2026-09.lo.storm:host-{name}`). `[management] crypto_profile`
+(`default`; `fips` and `china-sm` refuse NVMe/TCP).
 
 **`[[luns]]`** (`iscsi`) — `id`, `path`, `size` (creates or extends a file),
 `readonly` (`false`): LUNs on the shared target at startup.
@@ -1085,7 +1091,7 @@ deleting an unsealed volume. Each destructive call is in `<data_dir>/audit.log`.
 | `/api/v1/erase-word` | the erase word delivered to a running node with no shell (#791): `PUT {volume: "stormcert-data", id, appliance?}` (destructive) writes only the word to `stormblock-state` before answering 202 with its id and state; a retry of the current pending id returns the original durable word even if the local staging file is gone. A changed, cancelled or superseded id answers 409 `id_conflict` without changing the durable word (#820). A Kubernetes bearer review taking over 8 s answers 503 before any word is recorded. A word the boot would refuse answers 400; `appliance`, `already_run`, `not_a_node` answer 409. `GET` gives the waiting word, each id's outcome and the last boot's result; an unreadable durable record answers 500 rather than reporting no pending word; `DELETE` cancels the durable pending word. docs/erase.md |
 | `/api/v1/erase-word/last` | open GET of only `{at,outcome}` from the durable state volume, readable after recovery even if the apiserver cannot review a bearer (#821); PUT and DELETE remain protected. [docs/erase.md](docs/erase.md) |
 | `/api/v1/erasures` | secure delete (#286): the node's level, slots waiting, volumes being erased, and the audit record of every finished erase (`erasures.json`). `DELETE /api/v1/volumes/{id}?erase=once\|dod3\|dod7` asks for more than the default |
-| `/api/v1/forge` | this node as its site's forge (#272): `PUT` the `[nvmeof]` settings (`listen_addr`, `nqn`, `allowed_hosts`, `allow_any_host`, `require_dhchap`, `boothost_host_nqn`; admin token) starts the shared NVMe/TCP target live and keeps them in `forge.json`, served again at every start; `DELETE` (admin) stops accepting and keeps the node off (`forge.json` = `{"enabled": false}`), so its default does not turn it back on at the next start (#287); `POST /api/v1/forge/default` (admin) forgets `forge.json` and serves the engine's default now (a node: on, `from: default`, so a later engine with another default applies its own; the daemon: off), a repeat changing nothing, so a caller turning a node back on needs no copy of the default (#290); `GET` says `state` (`on`/`off`) and `from` (`default`, `persisted` or `config`), plus `source` (`default`, `api` or `config`). On a node (`adopt-ublk`) forge mode is on by default; on the daemon it is off unless kept. A day-2 switch: nothing chooses it at install (stormcos's install-config carries no forge role); stormcluster's day-2 operation calls it (stormcluster#16, #284). A target the command line or `--config` set up answers `409` |
+| `/api/v1/forge` | this node as its site's forge (#272): `PUT` the `[nvmeof]` settings (`listen_addr`, `nqn`, `allowed_hosts`, `allow_any_host`, `require_dhchap`, `require_tls`, `boothost_host_nqn`; admin token) starts the shared NVMe/TCP target live and keeps them in `forge.json`, served again at every start; `DELETE` (admin) stops accepting and keeps the node off (`forge.json` = `{"enabled": false}`), so its default does not turn it back on at the next start (#287); `POST /api/v1/forge/default` (admin) forgets `forge.json` and serves the engine's default now (a node: on, `from: default`, so a later engine with another default applies its own; the daemon: off), a repeat changing nothing, so a caller turning a node back on needs no copy of the default (#290); `GET` says `state` (`on`/`off`) and `from` (`default`, `persisted` or `config`), plus `source` (`default`, `api` or `config`). On a node (`adopt-ublk`) forge mode is on by default; on the daemon it is off unless kept. A day-2 switch: nothing chooses it at install (stormcos's install-config carries no forge role); stormcluster's day-2 operation calls it (stormcluster#16, #284). A target the command line or `--config` set up answers `409` |
 | the maintenance image (#497, stormbootx's `maint`) | a boot claim with `"image": "maint"` (by the machine's own name, alias or `default` + MAC) answers that host's own clone of `boothost/maint`'s sealed target, `maint-<host>`. Its earlier `maint-<host>` clones are released as boot clones are, so two machines in maintenance never share one. The reply's `intent` is `maint`, and the host's record notes the claim. Its own boot clone, host golden, assignment and intent are left as they are. No `boothost/maint`: 404; any other `image`: 400. `maint`, like `default`, is no host: not listed, not claimable by name, not a host name or alias |
 | a media golden (#739, stormbootx#260) | a boot claim with `"image": "<namespace>/<name>"` (a synonym, such as the registry's `media/<name>:<ref>`) or a volume id, both of a sealed volume. It may also carry `"extra": [<golden>, …]` (at most 8) and `"target": {"name"?, "size"}`. The host's own subsystem gets, in order: `medium`, a read-only clone of the golden (`media-<host>`); `extra`, a writable clone of each (`media-<host>-extraN`); and `target`, the volume an installer writes onto (`<host>-target` by default). The target is made empty on the first claim. Every later claim attaches that same target and none releases it, so it is still there to seal (`POST /api/v1/volumes/{id}/seal`) and adopt when the bake ends. A sealed target of that name: 409. The answer's `namespaces` lists `{role, volume, attach}` in that order. `volume` and `attach` are the medium's, and `intent` is `media`. The host's earlier media clones are released as boot clones are; `extra` or `target` without a media image: 400 |
 | boot commands (#494, stormbootx#167) | one pending command a host, beside its intent, for a machine whose BMC answers nothing: `PUT /api/v1/synonyms/boothost/<name>/command {command, args, id?, issued?, by?, host?, sig?}` (admin). The verb is one of `reboot`, `poweroff`, `boot-next`, `install`, `local`, `retry`, `hold`, `inventory`, `format`, `maint`. The id grows per host: minted when not given, refused at or below one the host has had. `sig` is kept as given and checked by stormbootx. `GET …/command` (open, any name or alias) answers it, or a 404 with `next_id` and the last result. `POST …/command/done {id, result}` (open) clears it and keeps the result (text, 16 KiB), and a repeat answers again. The host record (`GET /api/v1/boothost/<name>`) shows `command`. `stormboot-serve` has the same routes, with no token |
@@ -1094,6 +1100,7 @@ deleting an unsealed volume. Each destructive call is in `<data_dir>/audit.log`.
 | `/api/v1/boothost` | boot hosts by DNS name: list (`?unnamed=1`: booted the default, not named yet, #200), find by name or alias, `PUT {aliases}`, `POST …/rename` (#199); `PUT/DELETE …/tpm` (admin) and `GET …/attestation` (#216); `DELETE /{name}`: the host record and its `boothost/` and `hostgolden/` synonyms (#416; its creator or the admin, #422) |
 | `/api/v1/fstemplates`, `/moves`, `/synonyms`, `/releases` | templates and blanks (the list carries an `ETag` and answers `If-None-Match` with `304` while nothing changed, #776; `{id}/clone`, `{id}/claim`), offline moves, names and boot claims, published releases (`index.html`, `manifest`, `notes`, `changes`) |
 | `/api/v1/pallets`, `/images` | pallets on drives (reads also on the disks the slabs came from, e.g. a netbooted node's claimed clone, #314), image build/convert/inspect (build and convert destructive, #393: the output is a file inside the images directory, `[images] dir`, by default `<data_dir>/images`, or a ublk device this engine created by an attach, raw only and not mounted; anything else `400`) |
+| `/api/v1/nvme-hosts` | the keys hosts prove themselves with over NVMe/TCP (#822): `POST {host_nqn}` (admin) enrols a host and answers its DH-HMAC-CHAP secret and TLS PSK once, `DELETE /{host_nqn}` (admin) takes them away, `GET` says who holds which, the node's rules and the hosts that connected without; [docs/nvme-access.md](docs/nvme-access.md#enrolment) |
 | `/api/v1/exports`, `/luns`, `/sessions`, `/discovery`, `/cluster` | engine exports, iSCSI LUNs and sessions, discovery (`/discovery/cluster`, `…/join`, `…/leave`), cluster (`nodes`, `nodes/{id}`, `status`, `heartbeat`) |
 | `/raft/{vote,append,snapshot}` | openraft RPCs between cluster peers (feature `cluster`) |
 | `/api/v1/stormfs` | the StormFS data path (`docs/stormfs-api.md`) |
@@ -1742,7 +1749,8 @@ In the data directory (`[management] data_dir`; `adopt-ublk --data-dir`):
 journal), `fstemplates.json`, `synonyms.json`, `releases.json`, `moves.json`,
 `pallet_mirrors.json`, `stormfs.json`, `cluster_identity.json`, `api_token`
 (0600), `nvme_hosts.json` (0600: per-host NVMe subsystems and their
-DH-HMAC-CHAP secrets, #210), `forge.json` (this node's forge settings,
+DH-HMAC-CHAP secrets, #210), `nvme_credentials.json` (0600: every host's
+NVMe/TCP keys, #822), `forge.json` (this node's forge settings,
 `PUT /api/v1/forge`, #272, or `{"enabled": false}` after a `DELETE`, #287) and `serve/wiring.json`. Each slab with a metadata region also carries
 its own volumes' records: two alternating whole copies in format 1, a
 superblock pair, a log and a copy-on-write tree in format 2. On stormcos, `adopt-ublk` restores these from, and
@@ -1922,7 +1930,8 @@ export or attach names, from a subsystem of that host's own that no other host
 can connect to or discover; the shared subsystem admits no host unless
 `[nvmeof] allow_any_host` says so; a sealed golden is only ever served
 write-protected, to a named host. `"dhchap": true` gives the host a
-DH-HMAC-CHAP secret it must prove. Boot claims are bound to the machine
+DH-HMAC-CHAP secret it must prove, and `"tls": true` a TLS 1.3 PSK without
+which it is refused (#822). Boot claims are bound to the machine
 without any option. See [docs/nvme-access.md](docs/nvme-access.md).
 
 ```bash
@@ -4024,6 +4033,10 @@ every unit there and fails one at or below the budget.
 
 What earlier docs described and the code does not do, each with its issue:
 
+- **NVMe/TCP proof and TLS required of every host by default** (#822): built,
+  enforced for each host that has a key, and off as a node's rule until every
+  caller uses its keys. Under `crypto_profile` `fips` and `china-sm` there is
+  no NVMe/TCP at all.
 - **BIG TCP's numbers** (#808): the PDUs go out in one piece each, but no throughput or CPU-per-GB run on the 25G blades exists yet. It waits for the NICs' gso/gro max (network-operator#61).
 - **The ISO install's firmware boot** (#442): `stormdist://` and
   `rd.stormblock.iso` read the ISO from a file, a CD or a USB stick, and the
@@ -4085,7 +4098,7 @@ What earlier docs described and the code does not do, each with its issue:
 | | |
 |---|---|
 | `docs/auth.md` | who may call a node's API; the boot claim; host goldens |
-| `docs/nvme-access.md` | who may connect over NVMe/TCP: per-host subsystems, allowed hosts, DH-HMAC-CHAP, goldens write-protected (#210) |
+| `docs/nvme-access.md` | who may connect over NVMe/TCP: per-host subsystems, allowed hosts, DH-HMAC-CHAP, TLS, enrolment, crypto profiles, goldens write-protected (#210, #822) |
 | `docs/storage-network.md` | the data path on its own network (a storage VLAN) and the control channel on the LAN: what binds and is advertised where, health and beacons when the data path is down (#85) |
 | `docs/migration.md` | moving a disk between nodes: NVMe ANA (states, notices, multipath across nodes) and the `/v1` epoch enforced at the target (#83, #6) |
 | `docs/data-classes.md` | the data classes system / partner / customer as designed (pallet kinds `system`, `vendor`, `user`), what an install, a demote/reset and a factory wipe do to each, where `system-data` fits, and how the code differs today: two halves, no class split (#356) |

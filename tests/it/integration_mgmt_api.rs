@@ -40,6 +40,7 @@ async fn setup_state_with_array(dir: &TempDir) -> Arc<AppState> {
             path: format!("/dev/test{i}"),
             labels: Default::default(),
             dhchap: false,
+            tls: false,
         }
     }).collect();
 

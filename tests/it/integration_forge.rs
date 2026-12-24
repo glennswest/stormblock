@@ -181,6 +181,7 @@ async fn a_configured_target_is_not_the_apis_to_change() {
         allow_any_host: false,
         allowed_hosts: Vec::new(),
         require_dhchap: false,
+        require_tls: false,
         boothost_host_nqn: None,
     };
     let target = stormblock::mgmt::forge::target_from(&settings, &state.config).unwrap();

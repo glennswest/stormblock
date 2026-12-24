@@ -20,6 +20,13 @@
 #   nvme connect   as H1 with -g -G (header and data digests, #392) → a 1 MiB
 #                  write by R2T/H2CData and a 4 KiB in-capsule one read back,
 #                  no digest error or C2HTermReq on either side
+#   nvme discover  as H2 without its secret, then with it (#822) → nothing,
+#                  then H2's subsystem alone
+#   nvme connect   as H5, which has a TLS key (#822): in the clear → refused;
+#                  --tls through tlshd → connected, a round trip
+#
+# The TLS part needs ktls-utils' tlshd (installed, or `dnf download`ed here).
+# Without it the script says NOT RUN; REQUIRE_TLS=1 makes that a failure.
 #
 # Needs: cargo, qemu-system-x86_64, /boot/vmlinuz-$(uname -r) and its modules,
 # a static busybox, nvme-cli (copied into the guest with its libraries), curl.
@@ -42,6 +49,7 @@ H1="nqn.2014-08.org.nvmexpress:uuid:11111111-2222-3333-4444-555555555501"
 H2="nqn.2014-08.org.nvmexpress:uuid:11111111-2222-3333-4444-555555555502"
 H3="nqn.2014-08.org.nvmexpress:uuid:11111111-2222-3333-4444-555555555503"
 H4="nqn.2014-08.org.nvmexpress:uuid:11111111-2222-3333-4444-555555555504"
+H5="nqn.2014-08.org.nvmexpress:uuid:11111111-2222-3333-4444-555555555505"
 SB_PID=""
 FAILS=0
 
@@ -110,6 +118,7 @@ field() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -1; }
 A=$(mkvol ci-clone-a)
 B=$(mkvol ci-clone-b)
 C=$(mkvol ci-clone-c)
+D=$(mkvol ci-clone-d)
 G=$(mkvol ci-golden)
 [ -n "$A" ] && [ -n "$B" ] && [ -n "$C" ] && [ -n "$G" ] || { echo "FAIL: volumes"; tail -20 "$W/engine.log"; exit 1; }
 api -X POST "http://127.0.0.1:$MGMT/api/v1/volumes/$G/seal" -d '{"force":true}' >/dev/null \
@@ -137,6 +146,25 @@ echo "H1 subsystem $SUB1: clone nsid $NS_A, golden nsid $NS_G"
 echo "H2 subsystem $SUB2: secret ${S2:0:14}…"
 [ -n "$SUB1" ] && [ -n "$SUB2" ] && [ -n "$S2" ] && [ -n "$S4" ] || { echo "FAIL: attach replies: $RA $RB $RC"; exit 1; }
 
+RD=$(api -X POST "http://127.0.0.1:$MGMT/api/v1/volumes/$D/attach" \
+    -d "{\"transport\":\"nvme-tcp\",\"host_nqn\":\"$H5\",\"dhchap\":true,\"tls\":true}")
+SUB5=$(echo "$RD" | field nqn); S5=$(echo "$RD" | field dhchap_secret); K5=$(echo "$RD" | field tls_psk)
+[ -n "$SUB5" ] && [ -n "$S5" ] && [ -n "$K5" ] || { echo "FAIL: TLS attach reply"; exit 1; }
+
+TLSHD=$(command -v tlshd || ls /usr/sbin/tlshd 2>/dev/null || true)
+if [ -z "$TLSHD" ]; then
+    mkdir -p "$W/rpm"
+    (cd "$W/rpm" && dnf download -q ktls-utils && rpm2cpio ktls-utils-*.rpm | cpio -idm) >"$W/rpm.log" 2>&1
+    TLSHD=$(find "$W/rpm" -type f -name tlshd | head -1)
+fi
+WANT=19
+if [ -n "$TLSHD" ]; then
+    WANT=22; echo "tlshd: $TLSHD"
+else
+    echo "NOT RUN: the kernel's TLS, no tlshd ($(tail -1 "$W/rpm.log" 2>/dev/null))"
+    [ "${REQUIRE_TLS:-0}" = 1 ] && fail "no tlshd"
+fi
+
 say "guest initramfs: busybox, nvme-cli, nvme-tcp"
 I="$W/initrd"
 mkdir -p "$I"/{bin,sbin,dev,proc,sys,run,tmp,etc/nvme,lib/mods}
@@ -145,11 +173,13 @@ for a in sh mount insmod ip sleep cat echo ls grep dd cmp poweroff dmesg head ta
     ln -sf busybox "$I/bin/$a"
 done
 cp "$NVME" "$I/bin/nvme"
-ldd "$NVME" | grep -o '/[^ ]*' | while read -r lib; do
+[ -n "$TLSHD" ] && cp "$TLSHD" "$I/bin/tlshd" && chmod +x "$I/bin/tlshd"
+printf '[debug]\nloglevel=1\ntls=0\nnl=0\n[authenticate]\nkeyrings=.nvme\n' > "$I/etc/tlshd.conf"
+{ ldd "$NVME"; [ -n "$TLSHD" ] && ldd "$TLSHD"; } | grep -o '/[^ ]*' | sort -u | while read -r lib; do
     mkdir -p "$I$(dirname "$lib")"; cp -L "$lib" "$I$lib"
 done
 : > "$I/lib/mods/order"
-for m in virtio_net nvme-tcp; do
+for m in virtio_net tls nvme-tcp; do
     modprobe -S "$KVER" --show-depends "$m" 2>/dev/null | awk '$1=="insmod"{print $2}'
 done | awk '!seen[$0]++' | while read -r ko; do
     base=$(basename "$ko" | sed 's/\.xz$//; s/\.zst$//')
@@ -172,6 +202,10 @@ H2=$H2
 H3=$H3
 S2='$S2'
 S4='$S4'
+SUB5=$SUB5
+H5=$H5
+S5='$S5'
+K5='$K5'
 EOF
 cat > "$I/init" <<'EOF'
 #!/bin/sh
@@ -248,6 +282,34 @@ if nvme connect $T -n "$SUB2" --hostnqn "$H2" --dhchap-secret "$S2" >/tmp/o 2>&1
 else
     r h2-authenticated "FAIL ($(head -2 /tmp/o))"
 fi
+# 6b. Discovery as H2 is H2's to do (#822).
+n=$(nvme discover $T --hostnqn "$H2" 2>&1 | grep -c '^subnqn:')
+[ "$n" = 0 ] && r h2-discovery-unproved-tells-nothing PASS || r h2-discovery-unproved-tells-nothing "FAIL ($n)"
+nvme discover $T --hostnqn "$H2" --dhchap-secret "$S2" > /tmp/d 2>&1
+subs=$(grep '^subnqn:' /tmp/d | sed 's/^subnqn: *//')
+[ "$subs" = "$SUB2" ] && r h2-discovers-its-own PASS || r h2-discovers-its-own "FAIL ($(head -2 /tmp/d))"
+# 6c. A host with a TLS key (#822).
+if [ -x /bin/tlshd ]; then
+    tlshd -s -c /etc/tlshd.conf >/tmp/tlshd 2>&1 &
+    sleep 1
+    nvme connect $T -n "$SUB5" --hostnqn "$H5" --dhchap-secret "$S5" >/tmp/o 2>&1 \
+        && { r h5-in-the-clear-refused FAIL; nvme disconnect -n "$SUB5" >/dev/null 2>&1; } \
+        || r h5-in-the-clear-refused PASS
+    nvme check-tls-key --keyring .nvme --hostnqn "$H5" --subsysnqn "$SUB5" --keydata "$K5" --identity 1 --insert >/tmp/k 2>&1 \
+        || nvme check-tls-key --keyring .nvme --hostnqn "$H5" --subsysnqn "$SUB5" --keydata "$K5" --insert >/tmp/k 2>&1
+    if nvme connect $T -n "$SUB5" --hostnqn "$H5" --dhchap-secret "$S5" --tls >/tmp/o 2>&1; then
+        sleep 2
+        r h5-tls-connects PASS
+        a=$(for b in $(devs); do basename $b; done | head -1); [ -n "$a" ] || a=missing
+        dd if=/dev/urandom of=/tmp/t bs=1M count=4 2>/dev/null
+        dd if=/tmp/t of=/dev/$a bs=1M count=4 oflag=direct 2>/dev/null
+        dd if=/dev/$a of=/tmp/tback bs=1M count=4 iflag=direct 2>/dev/null
+        cmp -s /tmp/t /tmp/tback && r h5-tls-round-trip PASS || r h5-tls-round-trip FAIL
+        nvme disconnect -n "$SUB5" >/dev/null 2>&1
+    else
+        r h5-tls-connects "FAIL ($(head -2 /tmp/o); key: $(tail -1 /tmp/k); tlshd: $(tail -3 /tmp/tlshd | tr '\n' ' '))"
+    fi
+fi
 # 7. Header and data digests (#392): an R2T write, an in-capsule write and
 # reads, every PDU's digests checked both ways.
 if nvme connect $T -n "$SUB1" --hostnqn "$H1" -g -G >/tmp/o 2>&1; then
@@ -287,7 +349,7 @@ tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST)|nvme' | tail -70
 
 results=$(tr -d '\r' < "$W/guest.log" | grep -c '^RESULT ')
 bad=$(tr -d '\r' < "$W/guest.log" | grep '^RESULT ' | grep -vc ' PASS')
-[ "$results" -ge 17 ] || fail "the guest reported $results results, expected 17"
+[ "$results" -ge "$WANT" ] || fail "the guest reported $results results, expected $WANT"
 # The engine took both digests on the digest connection (#392), and closed
 # no connection on a fatal transport error.
 grep -q 'hdgst=true, ddgst=true' "$W/engine.log" || fail "the engine never negotiated both digests"

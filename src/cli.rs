@@ -1879,13 +1879,13 @@ pub async fn run() -> anyhow::Result<()> {
         .map(|(i, d)| d.device_path(i))
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // Each drive's DH-HMAC-CHAP secret (#213), by position: never in its path.
-    let device_secrets: Vec<Option<crate::target::nvmeof::auth::DhchapKey>> = config
+    // Each drive's keys (#213, #822), by position: never in its path.
+    let device_secrets: Vec<crate::drive::nvmeof_dev::FabricKeys> = config
         .drives
         .iter()
         .enumerate()
-        .map(|(i, d)| d.dhchap(i))
-        .collect::<Result<_, _>>()
+        .map(|(i, d)| Ok(crate::drive::nvmeof_dev::FabricKeys { dhchap: d.dhchap(i)?, tls: d.tls(i)? }))
+        .collect::<Result<_, String>>()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // The control port answers health during a long restart, before a slow
@@ -1921,14 +1921,14 @@ pub async fn run() -> anyhow::Result<()> {
         // independent drives to answer in parallel (#307).
         let results: Vec<_> = futures_util::stream::iter(device_paths.iter().zip(&device_secrets))
             .map(|(path, secret)| async move {
-                let given = secret.is_some();
+                let given = (secret.dhchap.is_some(), secret.tls.is_some());
                 (path.clone(), given, drive::open_one_drive_with_secret(path, secret.clone()).await)
             })
             .buffered(OPEN_CONCURRENCY)
             .collect()
             .await;
         let mut drives: Vec<Arc<dyn BlockDevice>> = Vec::new();
-        for (path, dhchap, result) in results {
+        for (path, (dhchap, tls), result) in results {
             match result {
                 Ok(dev) => {
                     tracing::info!(
@@ -1948,6 +1948,7 @@ pub async fn run() -> anyhow::Result<()> {
                             path: path.clone(),
                             labels: Default::default(),
                             dhchap,
+                            tls,
                         });
                     }
                     drives.push(arc_dev);
@@ -4720,7 +4721,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
     async fn set_boot_disks(state: &AppState, disks: OpenedDisks) {
         *state.boot_disks.write().await = disks
             .into_iter()
-            .map(|(path, device)| DriveInfo { device, path, labels: Default::default(), dhchap: false })
+            .map(|(path, device)| DriveInfo { device, path, labels: Default::default(), dhchap: false, tls: false })
             .collect();
     }
 
@@ -18177,6 +18178,7 @@ mod forge_mode_tests {
             allow_any_host: false,
             allowed_hosts: Vec::new(),
             require_dhchap: false,
+            require_tls: false,
             boothost_host_nqn: None,
         }
     }
@@ -20305,7 +20307,7 @@ mod config_arrays_tests {
         let mut drives: Vec<Arc<dyn BlockDevice>> = Vec::new();
         for p in paths {
             let dev = Arc::new(FileDevice::open_with_capacity(p, 256 << 20).await.unwrap()) as Arc<dyn BlockDevice>;
-            state.drives.write().await.push(DriveInfo { device: dev.clone(), path: p.clone(), labels: Default::default(), dhchap: false });
+            state.drives.write().await.push(DriveInfo { device: dev.clone(), path: p.clone(), labels: Default::default(), dhchap: false, tls: false });
             drives.push(dev);
         }
         let (report, claimed) = crate::mgmt::raid_sets::assemble_and_adopt(&state, &drives).await;

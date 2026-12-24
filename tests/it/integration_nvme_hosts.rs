@@ -79,6 +79,7 @@ async fn node(dir: &TempDir, allow_any_host: bool) -> Node {
         allow_any_host,
         allowed_hosts: Vec::new(),
         require_dhchap: false,
+        require_tls: false,
         boothost_host_nqn: None,
     });
     let mut vm = VolumeManager::new(MIB);
@@ -783,4 +784,285 @@ async fn the_hosts_connected_to_a_volume_are_listed_while_they_are_connected() {
         }
     }).await.expect("published remote disconnect");
     assert!(remote_of(v.clone()).is_empty(), "{v}");
+}
+
+// ---------------------------------------------------------------- #822: every
+// host proves itself, discovery tells nobody else, and the wire says nothing.
+
+use stormblock::mgmt::nvme_creds::Keys;
+use stormblock::target::nvmeof::tls;
+
+/// The spec an attach's reply makes for its host, keys and all.
+fn spec_of(addr: SocketAddr, a: &serde_json::Value) -> NvmeTcpSpec {
+    let mut s = spec(addr, a["nqn"].as_str().unwrap(), a["nsid"].as_u64().unwrap_or(1) as u32, a["host_nqn"].as_str().unwrap(), None);
+    keys_of(a).apply(&mut s).unwrap();
+    s
+}
+
+fn keys_of(a: &serde_json::Value) -> Keys {
+    let key = |n: &str| a[n].as_str().map(str::to_string);
+    Keys { dhchap_secret: key("dhchap_secret"), tls_psk: key("tls_psk") }
+}
+
+/// A wire tap: a proxy to `to` that keeps every byte of both directions.
+async fn tap(to: SocketAddr) -> (SocketAddr, Arc<std::sync::Mutex<Vec<u8>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((a, _)) = listener.accept().await {
+            let b = tokio::net::TcpStream::connect(to).await.unwrap();
+            let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
+            for (mut r, mut w) in [(ar, bw), (br, aw)] {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 << 10];
+                    while let Ok(n @ 1..) = r.read(&mut buf).await {
+                        log.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if w.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (at, seen)
+}
+
+fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The issue's third test: a capture of an attach and a block read shows no
+/// plaintext. The same capture in the clear shows it, so the tap works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capture_of_a_tls_attach_and_a_read_shows_no_plaintext() {
+    let dir = TempDir::new().unwrap();
+    let n = node(&dir, false).await;
+    let (st, a) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1, "dhchap": true, "tls": true})).await;
+    assert_eq!(st, 200, "{a}");
+    assert!(a["tls_psk"].as_str().unwrap().starts_with("NVMeTLSkey-1:01:"));
+    let (_, b) = attach(&n, n.clone_b, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H2})).await;
+
+    let secret = b"the volume's own words, sixteen times over; ".repeat(93);
+    let mut block = secret[..4092].to_vec();
+    block.extend_from_slice(b"end.");
+    let words = b"the volume's own words";
+    for (reply, clear) in [(&b, true), (&a, false)] {
+        let (at, seen) = tap(n.nvme).await;
+        let dev = NvmeofDevice::connect(&spec_of(at, reply)).await.unwrap();
+        // Larger than one TLS record, and than one PDU of the writer's buffer.
+        let big = block.repeat(256);
+        dev.write(0, &big).await.unwrap();
+        dev.flush().await.unwrap();
+        let mut back = vec![0u8; big.len()];
+        dev.read(0, &mut back).await.unwrap();
+        assert!(back == big, "the data is the same either way");
+        let wire = seen.lock().unwrap().clone();
+        assert!(wire.len() > 2 * big.len(), "the tap saw the write and the read");
+        assert_eq!(holds(&wire, words), clear, "the volume's data on the wire");
+        // The model string an Identify answers with, and the exchange of the
+        // secret, are inside the TLS too.
+        assert_eq!(holds(&wire, b"StormBlock"), clear, "the controller's identity on the wire");
+        for k in [&reply["dhchap_secret"], &reply["tls_psk"]] {
+            if let Some(k) = k.as_str() {
+                assert!(!holds(&wire, k.as_bytes()));
+            }
+        }
+    }
+}
+
+/// The issue's first test, by TLS and by DH-HMAC-CHAP: another host's NQN is
+/// a name, and a name opens nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_hosts_nqn_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let n = node(&dir, false).await;
+    let both = |h: &str| serde_json::json!({"transport": "nvme-tcp", "host_nqn": h, "dhchap": true, "tls": true});
+    let (_, a) = attach(&n, n.clone_a, both(H1)).await;
+    let (_, b) = attach(&n, n.clone_b, both(H2)).await;
+    let mine = spec_of(n.nvme, &a);
+    NvmeofDevice::connect(&mine).await.expect("H1 itself");
+
+    // In the clear, whatever it can prove after.
+    let (_, status, _) = connect_as(n.nvme, &mine.nqn, H1).await;
+    assert_eq!(status & !DNR, INVALID_HOST, "{status:#x}");
+    assert!(NvmeofDevice::connect(&NvmeTcpSpec { tls: None, ..mine.clone() }).await.is_err());
+    // As H1 with H2's keys: the TLS does not open.
+    let theirs = spec_of(n.nvme, &b);
+    let forged = NvmeTcpSpec { tls: theirs.tls.clone(), dhchap: theirs.dhchap.clone(), ..mine.clone() };
+    let e = NvmeofDevice::connect(&forged).await.err().expect("H2 as H1").to_string();
+    assert!(e.contains("TLS"), "{e}");
+    // H1's TLS key without its secret, and with H2's.
+    for dhchap in [None, theirs.dhchap.clone()] {
+        assert!(NvmeofDevice::connect(&NvmeTcpSpec { dhchap, ..mine.clone() }).await.is_err());
+    }
+    // H2 through its own TLS, naming H1 in the Connect: the PSK's identity is
+    // the only host the connection is.
+    let stream = tokio::net::TcpStream::connect(n.nvme).await.unwrap();
+    let (r, w) = stream.into_split();
+    let psk = theirs.tls.as_ref().unwrap().psk(H2, &theirs.nqn).unwrap();
+    let (r, w) = tls::connect(r, w, &psk).await.expect("H2's own TLS opens");
+    let status = raw_connect(r, w, &mine.nqn, H1).await;
+    assert_eq!(status & !DNR, INVALID_HOST, "{status:#x}");
+}
+
+/// ICReq and a Connect as `host`, over halves of any kind: its status.
+async fn raw_connect<R, W>(mut r: R, mut w: W, subnqn: &str, host: &str) -> u16
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut ic = vec![0u8; 128];
+    (ic[2], ic[4]) = (128, 128);
+    w.write_all(&ic).await.unwrap();
+    let mut cmd = vec![0u8; 72 + 1024];
+    // CapsuleCmd, HLEN 72, PDO 72, PLEN 1096.
+    (cmd[0], cmd[2], cmd[3]) = (4, 72, 72);
+    cmd[4..8].copy_from_slice(&1096u32.to_le_bytes());
+    // The SQE: fabrics, CID 1, Connect.
+    (cmd[8], cmd[10], cmd[12]) = (0x7F, 1, 1);
+    cmd[8 + 44..8 + 46].copy_from_slice(&31u16.to_le_bytes());
+    cmd[72 + 16..72 + 18].copy_from_slice(&[0xFF, 0xFF]);
+    cmd[72 + 256..72 + 256 + subnqn.len()].copy_from_slice(subnqn.as_bytes());
+    cmd[72 + 512..72 + 512 + host.len()].copy_from_slice(host.as_bytes());
+    w.write_all(&cmd).await.unwrap();
+    w.flush().await.unwrap();
+    let mut answer = [0u8; 128 + 24];
+    r.read_exact(&mut answer).await.unwrap();
+    u16::from_le_bytes([answer[150], answer[151]]) >> 1
+}
+
+/// The issue's second test, against a liar: discovery as a host that holds a
+/// key is a locked door until the key is proved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_tells_a_host_of_nobody_elses_exports() {
+    const DISCOVERY: &str = "nqn.2014-08.org.nvmexpress.discovery";
+    let dir = TempDir::new().unwrap();
+    let n = node(&dir, false).await;
+    let (_, a) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1})).await;
+    attach(&n, n.clone_b, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H2, "dhchap": true})).await;
+    // As itself: its own, and nothing of H2's.
+    assert_eq!(discover(n.nvme, H1).await, vec![a["nqn"].as_str().unwrap().to_string()]);
+    // Saying it is H2: asked to prove it, and told nothing first.
+    let (dw0, status, mut i) = connect_as(n.nvme, DISCOVERY, H2).await;
+    assert_eq!(status, 0);
+    assert_ne!(dw0 & stormblock::target::nvmeof::CONNECT_AUTHREQ_ATR, 0);
+    let page = i.get_log_page(0x70, 4096).await;
+    assert!(page.map(|p| p.iter().all(|b| *b == 0)).unwrap_or(true), "no log page before authentication");
+    // With a TLS key, not even that in the clear.
+    attach(&n, n.clone_b, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H2, "tls": true})).await;
+    let (_, status, _) = connect_as(n.nvme, DISCOVERY, H2).await;
+    assert_eq!(status & !DNR, INVALID_HOST);
+}
+
+fn change_settings(n: &Node, f: impl FnOnce(&mut NvmeofExportConfig)) {
+    f(n.state.nvmeof_settings.write().unwrap().as_mut().unwrap());
+    stormblock::mgmt::nvme_creds::apply_rules(&n.state);
+}
+
+/// `require_dhchap` and `require_tls`: every host, asked for or not, except a
+/// machine's firmware on its own boot subsystem.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_requires_proof_takes_only_firmware_without() {
+    let dir = TempDir::new().unwrap();
+    let n = node(&dir, false).await;
+    // Attached before the rule, with no key: in, and on the list of those the
+    // rule would shut out.
+    let (_, a) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1})).await;
+    NvmeofDevice::connect(&spec_of(n.nvme, &a)).await.unwrap();
+    let hosts: serde_json::Value =
+        reqwest::get(format!("{}/api/v1/nvme-hosts", n.api)).await.unwrap().json().await.unwrap();
+    assert_eq!(hosts["unprotected"][0]["host_nqn"], H1, "{hosts}");
+    assert!(hosts["unprotected"][0]["unproved"].as_u64().unwrap() > 0);
+
+    let (boot, nsid, names) =
+        stormblock::mgmt::nvme_hosts::attach_for_boothost(&n.state, "blade1", &[], n.clone_b).await.unwrap();
+    change_settings(&n, |s| (s.require_dhchap, s.require_tls) = (true, true));
+
+    assert!(NvmeofDevice::connect(&spec_of(n.nvme, &a)).await.is_err(), "no key, no entry");
+    NvmeofDevice::connect(&spec(n.nvme, &boot, nsid, &names[0], None)).await.expect("firmware boots by its NQN");
+    assert!(NvmeofDevice::connect(&spec(n.nvme, &boot, nsid, H1, None)).await.is_err(), "and nobody else does");
+    // Unproved discovery is shown firmware's subsystems alone; here it is
+    // refused outright, since TLS is required.
+    let (_, status, _) = connect_as(n.nvme, "nqn.2014-08.org.nvmexpress.discovery", H1).await;
+    assert_eq!(status & !DNR, INVALID_HOST);
+
+    // The next attach gives the host both keys without being asked.
+    let (_, a) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1})).await;
+    assert!(a["dhchap_secret"].is_string() && a["tls_psk"].is_string(), "{a}");
+    NvmeofDevice::connect(&spec_of(n.nvme, &a)).await.expect("with its keys");
+
+    // `require_dhchap` alone: discovery answers, about nothing.
+    change_settings(&n, |s| s.require_tls = false);
+    assert!(discover(n.nvme, "nqn.2026-12.test:stranger").await.is_empty());
+}
+
+/// Enrolment: the admin gives a host its keys once; an attach never repeats
+/// them, and they outlast every volume and a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enrolled_host_brings_its_own_keys() {
+    let dir = TempDir::new().unwrap();
+    let n = node(&dir, false).await;
+    let c = reqwest::Client::new();
+    let url = format!("{}/api/v1/nvme-hosts", n.api);
+    let enrol = |body: serde_json::Value| {
+        let (c, url) = (c.clone(), url.clone());
+        async move {
+            let r = c.post(url).json(&body).send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let (st, _) = enrol(serde_json::json!({"host_nqn": "pve"})).await;
+    assert_eq!(st, 400);
+    let (st, e) = enrol(serde_json::json!({"host_nqn": H1})).await;
+    assert_eq!(st, 201, "{e}");
+    let (_, a) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1, "dhchap": true, "tls": true})).await;
+    assert!(a["dhchap_secret"].is_null() && a["tls_psk"].is_null(), "{a}");
+    let mut s = spec_of(n.nvme, &a);
+    assert!(NvmeofDevice::connect(&s).await.is_err());
+    keys_of(&e).apply(&mut s).unwrap();
+    NvmeofDevice::connect(&s).await.expect("with what it was enrolled with");
+
+    // The list says who, never what.
+    let shown = c.get(&url).send().await.unwrap().text().await.unwrap();
+    assert!(shown.contains(H1) && shown.contains("\"enrolled\":true"), "{shown}");
+    for k in [&e["dhchap_secret"], &e["tls_psk"]] {
+        assert!(!shown.contains(k.as_str().unwrap()));
+    }
+
+    // Kept over a restart of the engine: another one reads the same record.
+    let again = stormblock::mgmt::nvme_creds::NvmeCreds::load(Some(dir.path()));
+    assert_eq!(again.live().get(H1).unwrap().tls, s.tls);
+
+    // Enrolled again: new keys, and the old ones are nothing now.
+    let (_, e2) = enrol(serde_json::json!({"host_nqn": H1})).await;
+    assert!(NvmeofDevice::connect(&s).await.is_err(), "the old keys");
+    keys_of(&e2).apply(&mut s).unwrap();
+    NvmeofDevice::connect(&s).await.expect("the new ones");
+    // Removed: back to what the node's rules say of a host with no key.
+    let r = c.delete(format!("{url}/{H1}")).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    NvmeofDevice::connect(&spec_of(n.nvme, &a)).await.expect("no key held, none asked for");
+}
+
+/// A crypto profile with no conforming NVMe/TCP transport: nothing attaches
+/// and nothing connects, firmware included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_profile_without_a_transport_refuses_every_attach() {
+    use stormblock::target::nvmeof::access::{CryptoProfile, Rules};
+    let dir = TempDir::new().unwrap();
+    let n = node(&dir, false).await;
+    let (_, a) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1, "tls": true})).await;
+    for profile in [CryptoProfile::Fips, CryptoProfile::ChinaSm] {
+        n.state.nvme_creds.set_rules(Rules { profile, ..Default::default() });
+        assert!(NvmeofDevice::connect(&spec_of(n.nvme, &a)).await.is_err());
+        let (st, e) = attach(&n, n.clone_b, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1, "tls": true})).await;
+        assert!(st >= 400 && e.to_string().contains(profile.as_str()), "{st} {e}");
+        assert!(stormblock::mgmt::nvme_hosts::attach_for_boothost(&n.state, "b", &[], n.clone_b).await.is_err());
+    }
 }

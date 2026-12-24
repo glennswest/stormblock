@@ -562,6 +562,9 @@ pub async fn pass(ctx: &Arc<ServeContext>) -> anyhow::Result<()> {
             }
         }
         ctx.wiring.lock().await.remove(&row.export_id);
+        if let Some(h) = &row.host_nqn {
+            crate::mgmt::nvme_hosts::release_export(&ctx.state, h, row.export_id).await;
+        }
         ctx.blocked_reported.lock().await.remove(&row.export_id);
         dirty = true;
     }
@@ -701,6 +704,9 @@ pub(crate) async fn nvme_listener(ctx: &Arc<ServeContext>) -> anyhow::Result<(Ar
         ..Default::default()
     }));
     target.default_subsystem().set_access(crate::target::nvmeof::HostAccess::none());
+    // A host proves itself here as on the node's other listener (#822).
+    crate::mgmt::nvme_creds::apply_rules(&ctx.state);
+    target.set_credentials(ctx.state.nvme_creds.live().clone());
     // Every other storage NIC's address (#90).
     target
         .serve_other_listeners(ctx.reactor.clone())

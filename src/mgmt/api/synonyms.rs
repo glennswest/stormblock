@@ -602,6 +602,10 @@ pub struct ClaimRequest {
     /// Give that host a DH-HMAC-CHAP secret (returned in `attach`).
     #[serde(default)]
     pub dhchap: bool,
+    /// Give that host a TLS PSK (returned as `tls_psk`), and refuse it in the
+    /// clear from now on (#822).
+    #[serde(default)]
+    pub tls: bool,
 }
 
 /// The target of a media claim (#739).
@@ -631,7 +635,7 @@ enum AttachFor<'a> {
     /// A boot host: its own subsystem, admitting the NQNs it presents.
     Boothost { name: &'a str, aliases: Vec<String> },
     /// A named host NQN.
-    Host { nqn: &'a str, dhchap: bool },
+    Host { nqn: &'a str, want: crate::mgmt::nvme_creds::Want },
     /// Nobody was named: only where the node admits any host.
     Unnamed,
 }
@@ -839,14 +843,12 @@ async fn attach_info(state: &Arc<AppState>, volume: VolumeId, to: AttachFor<'_>)
                     }
                 };
             }
-            (AttachFor::Host { nqn, dhchap }, Some(t)) => {
-                return match crate::mgmt::nvme_hosts::attach_for_host(state, volume.0, nqn, false, *dhchap, None).await {
+            (AttachFor::Host { nqn, want }, Some(t)) => {
+                return match crate::mgmt::nvme_hosts::attach_for_host(state, volume.0, nqn, false, *want, None).await {
                     Ok(a) => {
                         let mut v = tuple(&a.nqn, t.advertised().port(), a.nsid);
                         v["host_nqn"] = json!(a.host_nqn);
-                        if let Some(s) = a.dhchap_secret {
-                            v["dhchap_secret"] = json!(s);
-                        }
+                        put_keys(&mut v, &a.keys);
                         v
                     }
                     Err(e) => {
@@ -881,7 +883,28 @@ async fn attach_info(state: &Arc<AppState>, volume: VolumeId, to: AttachFor<'_>)
         // Give it a subsystem of its own if it has not got one. A claim is
         // exactly the moment a volume acquires a consumer, so it is the right
         // moment to start serving it under its own name.
-        let own = super::v1::ensure_volume_subsystem(state, volume.0, access).await;
+        // Its host's keys first, held by this clone (#822); a boot host is
+        // firmware, which has none.
+        let boot = matches!(to, AttachFor::Boothost { .. });
+        let want = match &to {
+            AttachFor::Host { want, .. } => *want,
+            _ => Default::default(),
+        };
+        let keys = crate::mgmt::nvme_creds::wanted(state, want).and_then(|w| match &to {
+            AttachFor::Host { nqn, .. } => {
+                crate::mgmt::nvme_creds::check_host_nqn(nqn)?;
+                state.nvme_creds.issue(nqn, w, (w != Default::default()).then_some(volume.0))
+            }
+            _ => Ok(Default::default()),
+        });
+        let keys = match keys {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::warn!(%volume, "claim: the clone is not served: {e}");
+                return serde_json::Value::Null;
+            }
+        };
+        let own = super::v1::ensure_volume_subsystem(state, volume.0, access, boot).await;
         if let Some((nqn, port)) = own {
             if !nqn.is_empty() {
                 let hosts = state.config.data_hosts("0.0.0.0");
@@ -897,6 +920,7 @@ async fn attach_info(state: &Arc<AppState>, volume: VolumeId, to: AttachFor<'_>)
                     "uri": format!("nvme-tcp://{}:{port}/{nqn}", hosts[0]),
                 });
                 add_paths(&mut v, &hosts, port, &nqn);
+                put_keys(&mut v, &keys);
                 return v;
             }
         }
@@ -906,6 +930,15 @@ async fn attach_info(state: &Arc<AppState>, volume: VolumeId, to: AttachFor<'_>)
         // claim is never served from it (#98).
         tracing::warn!(%volume, "claim: this node serves no per-volume subsystems; the clone is not served");
         serde_json::Value::Null
+    }
+}
+
+/// The keys a claim's host was given, in its `attach`.
+fn put_keys(v: &mut serde_json::Value, keys: &crate::mgmt::nvme_creds::Keys) {
+    for (name, key) in [("dhchap_secret", &keys.dhchap_secret), ("tls_psk", &keys.tls_psk)] {
+        if let Some(k) = key {
+            v[name] = json!(k);
+        }
     }
 }
 
@@ -1101,7 +1134,7 @@ async fn claim(state: Arc<AppState>, namespace: &str, name: &str, req: ClaimRequ
     // already has an address would change it under whoever holds the old one.
     note_claim(c.volume_id);
     let to = match req.host_nqn.as_deref().filter(|h| !h.trim().is_empty()) {
-        Some(nqn) => AttachFor::Host { nqn, dhchap: req.dhchap },
+        Some(nqn) => AttachFor::Host { nqn, want: crate::mgmt::nvme_creds::Want { dhchap: req.dhchap, tls: req.tls } },
         None => AttachFor::Unnamed,
     };
     let attach = attach_info(&state, c.volume_id, to).await;

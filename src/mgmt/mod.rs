@@ -36,6 +36,7 @@ pub mod plain;
 pub mod boot_listen;
 pub mod raid_sets;
 pub mod recovery_runs;
+pub mod nvme_creds;
 pub mod nvme_hosts;
 pub mod ana;
 pub mod forge;
@@ -87,6 +88,8 @@ pub struct DriveInfo {
     /// Opened with a DH-HMAC-CHAP secret given for it (#213): reported as
     /// `dhchap: true`. The secret itself is the device's, never kept here.
     pub dhchap: bool,
+    /// Its connections are TLS (#822), by a key it was opened with.
+    pub tls: bool,
 }
 
 /// Information about a RAID array, stored in AppState.
@@ -455,6 +458,8 @@ pub struct AppState {
     pub nvmeof_target: tokio::sync::RwLock<Option<Arc<crate::target::nvmeof::NvmeofTarget>>>,
     /// Per-host NVMe subsystems and who may reach them (#210).
     pub nvme_hosts: tokio::sync::Mutex<nvme_hosts::NvmeHosts>,
+    /// What each host proves itself with (#822).
+    pub nvme_creds: nvme_creds::NvmeCreds,
     /// The volume listing's state generation (#218): (the last fingerprint
     /// of what the listing reports that a persist does not move, how many
     /// times it has changed). The listing's `generation` is the volume
@@ -642,6 +647,12 @@ impl AppState {
             crate::volume::target::load(std::path::Path::new(dir));
         }
         let nvmeof_settings = config.nvmeof.clone();
+        let nvme_creds = nvme_creds::NvmeCreds::load(config.management.data_dir.as_deref().map(std::path::Path::new));
+        nvme_creds.set_rules(crate::target::nvmeof::access::Rules {
+            require_dhchap: config.nvmeof.as_ref().is_some_and(|n| n.require_dhchap),
+            require_tls: config.nvmeof.as_ref().is_some_and(|n| n.require_tls),
+            profile: config.management.crypto_profile,
+        });
         let volume_manager = Arc::new(crate::lockwatch::TrackedMutex::new(volume_manager));
         let rebuilds = crate::rebuild::Rebuilds::new(volume_manager.clone(), &config.rebuild);
         let slab_registry_for_eraser = slab_registry.clone();
@@ -768,6 +779,7 @@ impl AppState {
             iscsi_target: tokio::sync::RwLock::new(None),
             nvmeof_target: tokio::sync::RwLock::new(None),
             nvme_hosts: tokio::sync::Mutex::new(nvme_hosts::NvmeHosts::default()),
+            nvme_creds,
             listing_state: std::sync::Mutex::new((0, 0)),
             nvmeof_settings: std::sync::RwLock::new(nvmeof_settings),
             forge: tokio::sync::Mutex::new(forge::Forge::default()),

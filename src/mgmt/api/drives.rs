@@ -55,6 +55,9 @@ pub struct DriveResponse {
     /// Opened with a DH-HMAC-CHAP secret (#213). The secret is never shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dhchap: bool,
+    /// Its connections are TLS (#822).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tls: bool,
     /// This node's system disk (#133): the disk its own slabs were opened
     /// from at boot, which serve its root. Listed so a drive plane sees it;
     /// closed, drained, adopted, relabelled, reported failing or faulted
@@ -86,6 +89,7 @@ fn response_of(d: &DriveInfo, system: bool) -> DriveResponse {
         labels: d.labels.to_string(),
         emulated: emulated_state(d.device.as_ref()),
         dhchap: d.dhchap,
+        tls: d.tls,
         system,
         offer: None,
         confirm: None,
@@ -239,6 +243,10 @@ pub struct OpenRequest {
     /// registers them again after a restart, secret included.
     #[serde(default)]
     pub dhchap_secret: Option<crate::mgmt::config::Secret>,
+    /// The TLS PSK (`NVMeTLSkey-1:…`) it opens its connections with (#822),
+    /// kept as the secret is.
+    #[serde(default)]
+    pub tls_psk: Option<crate::mgmt::config::Secret>,
 }
 
 async fn open_drive(State(state): State<Arc<AppState>>, Json(req): Json<OpenRequest>) -> Response {
@@ -257,22 +265,27 @@ async fn open_drive(State(state): State<Arc<AppState>>, Json(req): Json<OpenRequ
         }
     }
 
-    let dhchap = match &req.dhchap_secret {
-        None => None,
-        Some(s) => {
-            if !req.path.starts_with("nvme-tcp://") || req.size_bytes.is_some() {
-                return ApiError::bad_request(format!(
-                    "dhchap_secret is for an nvme-tcp:// drive, and {} is not one",
-                    req.path
-                ));
-            }
-            match crate::target::nvmeof::auth::DhchapKey::parse(&s.0) {
-                Ok(k) => Some(k),
-                Err(e) => return ApiError::bad_request(format!("dhchap_secret: {e}")),
+    let keys = crate::mgmt::nvme_creds::Keys {
+        dhchap_secret: req.dhchap_secret.as_ref().map(|s| s.0.clone()),
+        tls_psk: req.tls_psk.as_ref().map(|s| s.0.clone()),
+    };
+    let (given, given_tls) = (keys.dhchap_secret.is_some(), keys.tls_psk.is_some());
+    let mut remote = crate::drive::nvmeof_dev::NvmeTcpSpec::parse(&req.path).filter(|_| req.size_bytes.is_none());
+    match remote.as_mut() {
+        Some(spec) => {
+            if let Err(e) = keys.apply(spec) {
+                return ApiError::bad_request(e);
             }
         }
-    };
-    let given = dhchap.is_some();
+        None if given || given_tls => {
+            return ApiError::bad_request(format!(
+                "{} is for an nvme-tcp:// drive, and {} is not one",
+                if given { "dhchap_secret" } else { "tls_psk" },
+                req.path
+            ));
+        }
+        None => {}
+    }
     let dev: Arc<dyn crate::drive::BlockDevice> = match req.size_bytes {
         Some(bytes) => {
             match crate::drive::filedev::FileDevice::open_with_capacity(&req.path, bytes).await {
@@ -280,10 +293,16 @@ async fn open_drive(State(state): State<Arc<AppState>>, Json(req): Json<OpenRequ
                 Err(e) => return ApiError::bad_request(format!("opening {}: {e}", req.path)),
             }
         }
-        None => match crate::drive::open_one_drive_with_secret(&req.path, dhchap).await {
-            Ok(d) => Arc::from(d),
-            Err(e) => return ApiError::bad_request(format!("opening {}: {e}", req.path)),
-        },
+        None => {
+            let opened = match &remote {
+                Some(spec) => crate::mgmt::nvme_creds::connect(&state, spec).await.map(|d| Arc::new(d) as Arc<dyn crate::drive::BlockDevice>),
+                None => crate::drive::open_one_drive(&req.path).await.map(Arc::from),
+            };
+            match opened {
+                Ok(d) => d,
+                Err(e) => return ApiError::bad_request(format!("opening {}: {e}", req.path)),
+            }
+        }
     };
 
     let mut labels = crate::placement::domain::FailureDomain::from_labels(req.labels.clone());
@@ -297,6 +316,7 @@ async fn open_drive(State(state): State<Arc<AppState>>, Json(req): Json<OpenRequ
             path: req.path.clone(),
             labels: labels.clone(),
             dhchap: given,
+            tls: given_tls,
         });
         drives.len() - 1
     };
@@ -311,7 +331,12 @@ async fn open_drive(State(state): State<Arc<AppState>>, Json(req): Json<OpenRequ
         dev.capacity_bytes(),
         dev.block_size(),
         dev.device_type(),
-        if given { ", DH-HMAC-CHAP" } else { "" }
+        match (given, given_tls) {
+            (true, true) => ", DH-HMAC-CHAP, TLS",
+            (true, false) => ", DH-HMAC-CHAP",
+            (false, true) => ", TLS",
+            _ => "",
+        }
     );
     // What it holds (#154): ours is adopted, anything else is offered and
     // never formatted on its own.
@@ -347,6 +372,7 @@ async fn open_drive(State(state): State<Arc<AppState>>, Json(req): Json<OpenRequ
             labels: labels.to_string(),
             emulated: emulated_state(dev.as_ref()),
             dhchap: given,
+            tls: given_tls,
             system: false,
             offer: Some(offer),
             confirm,

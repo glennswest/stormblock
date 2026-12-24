@@ -188,6 +188,7 @@ async fn a_peers_volume_is_cloned_and_attached_through_this_nodes_engine() {
         allow_any_host: false,
         allowed_hosts: Vec::new(),
         require_dhchap: false,
+        require_tls: false,
         boothost_host_nqn: None,
     });
     ac.validate().expect("A's config validates");
@@ -361,6 +362,7 @@ async fn a_peer_is_found_among_the_clusters_nodes_even_one_that_joined_after_sta
         allow_any_host: false,
         allowed_hosts: Vec::new(),
         require_dhchap: false,
+        require_tls: false,
         boothost_host_nqn: None,
     });
     let (a, array) = engine(&tmp.path().join("a"), ac).await;

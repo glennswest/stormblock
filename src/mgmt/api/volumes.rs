@@ -2724,6 +2724,10 @@ pub struct AttachRequest {
     /// Give that host a DH-HMAC-CHAP secret (returned as `dhchap_secret`).
     #[serde(default)]
     pub dhchap: bool,
+    /// Give that host a TLS PSK (returned as `tls_psk`), and refuse it in the
+    /// clear from now on (#822).
+    #[serde(default)]
+    pub tls: bool,
     /// Who holds this attach (a build job's id), with `host_nqn` (#276): one
     /// volume attached to one host by several holders is one namespace, kept
     /// until the last of them detaches (`DELETE …/attach?host_nqn=&holder=`).
@@ -2889,7 +2893,7 @@ async fn attach_volume(
 
     {
         let ro = mode != crate::volume::Access::ReadWrite;
-        match super::v1::nvme_attach(&state, &key, uuid, req.host_nqn.as_deref(), req.dhchap, ro, req.holder.as_deref()).await {
+        match super::v1::nvme_attach(&state, &key, uuid, req.host_nqn.as_deref(), crate::mgmt::nvme_creds::Want { dhchap: req.dhchap, tls: req.tls }, ro, req.holder.as_deref()).await {
             Ok(info) => Json(info).into_response(),
             Err(super::v1::NvmeAttachError::BadRequest(m)) => ApiError::bad_request(m),
             Err(super::v1::NvmeAttachError::Conflict(m)) => ApiError::conflict(m),
@@ -2956,6 +2960,7 @@ async fn get_attach(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
     let nsid = state.v1.lock().await.nvme_nsids.get(&key).copied();
     // And every host it is served to from a host's own subsystem (#210).
     let hosts: Vec<serde_json::Value> = {
+        let creds = state.nvme_creds.live();
         let h = state.nvme_hosts.lock().await;
         h.subsystems
             .values()
@@ -2967,7 +2972,8 @@ async fn get_attach(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
                         "read_only": n.read_only,
                         "hosts": s.hosts.iter().map(|e| serde_json::json!({
                             "host_nqn": e.nqn,
-                            "dhchap": e.dhchap_secret.is_some(),
+                            "dhchap": creds.get(&e.nqn).is_some_and(|c| c.dhchap.is_some()),
+                            "tls": creds.get(&e.nqn).is_some_and(|c| c.tls.is_some()),
                         })).collect::<Vec<_>>(),
                         "boothost": s.boothost,
                     })
@@ -3624,6 +3630,12 @@ pub(crate) async fn stop_volume_subsystem(state: &Arc<AppState>, volume: Uuid) {
     let gone = state.volume_subsystems.lock().await.remove(&volume);
     state.nvme_portals.write().await.remove(&volume);
     if let Some(s) = gone {
+        // The keys its host was given for it go too (#822).
+        if let crate::target::nvmeof::HostAccess::Hosts(h) = s.sub.access() {
+            for host in h.keys() {
+                crate::mgmt::nvme_hosts::release_export(state, host, volume).await;
+            }
+        }
         {
             s.sub.remove_namespace(1).await;
             s.target.remove_subsystem(&s.nqn);

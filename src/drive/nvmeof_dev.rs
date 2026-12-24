@@ -47,6 +47,9 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::{BlockDevice, DeviceId, DriveError, DriveResult, DriveType};
+use crate::target::nvmeof::auth::DhchapKey;
+use crate::target::nvmeof::psk::TlsKey;
+use crate::target::nvmeof::tls;
 use crate::target::nvmeof::pdu::{CommonHeader, NvmeCqe, PduType};
 
 const NVME_FABRIC_OPC: u8 = 0x7F;
@@ -95,6 +98,11 @@ pub fn default_host_nqn() -> &'static str {
         .get_or_init(|| std::env::var("STORMBLOCK_HOST_NQN").unwrap_or_else(|_| HOST_NQN.to_string()))
         .as_str()
 }
+/// [`default_host_nqn`], when something named this machine.
+pub fn named_host_nqn() -> Option<&'static str> {
+    Some(default_host_nqn()).filter(|n| *n != HOST_NQN)
+}
+
 /// I/O connections per attached namespace (#331, #410):
 /// `STORMBLOCK_NVME_TCP_QUEUES`, 8, at least 1. Each carries one command at a
 /// time, so this is what a flow-over has in flight to its source.
@@ -183,6 +191,19 @@ impl IoPolicy {
     }
 }
 
+/// The keys a target asks this host for (#213, #822).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FabricKeys {
+    pub dhchap: Option<DhchapKey>,
+    pub tls: Option<TlsKey>,
+}
+
+impl FabricKeys {
+    pub fn is_empty(&self) -> bool {
+        self.dhchap.is_none() && self.tls.is_none()
+    }
+}
+
 /// A parsed `nvme-tcp://host:port[,host:port…]/<nqn>?nsid=N` attach spec.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NvmeTcpSpec {
@@ -197,7 +218,12 @@ pub struct NvmeTcpSpec {
     /// The DH-HMAC-CHAP secret to answer with when the target asks (#210).
     /// Never part of the URI — a URI is logged, listed and persisted. `None`
     /// falls back to `$STORMBLOCK_DHCHAP_SECRET`.
-    pub dhchap: Option<crate::target::nvmeof::auth::DhchapKey>,
+    pub dhchap: Option<DhchapKey>,
+    /// The TLS PSK to open every connection with (#822). With one, a target
+    /// that does not take it is an error, never a connection in the clear.
+    /// Never part of the URI. `None` falls back to
+    /// `$STORMBLOCK_NVME_TLS_KEY`.
+    pub tls: Option<TlsKey>,
     /// How operations pick a path when there are several (#90).
     pub iopolicy: IoPolicy,
     /// Whether the URI named it (#450: paths the node's NICs add share by
@@ -252,6 +278,7 @@ impl NvmeTcpSpec {
             nsid,
             host_nqn,
             dhchap: None,
+            tls: None,
             iopolicy,
             iopolicy_named,
         })
@@ -271,13 +298,28 @@ impl NvmeTcpSpec {
     }
 
     /// The secret to answer DH-HMAC-CHAP with, if there is one.
-    pub fn effective_dhchap(&self) -> Option<crate::target::nvmeof::auth::DhchapKey> {
+    pub fn effective_dhchap(&self) -> Option<DhchapKey> {
         self.dhchap.clone().or_else(|| {
             std::env::var("STORMBLOCK_DHCHAP_SECRET")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-                .and_then(|s| crate::target::nvmeof::auth::DhchapKey::parse(&s).ok())
+                .and_then(|s| DhchapKey::parse(&s).ok())
         })
+    }
+
+    /// The TLS PSK to open connections with, if there is one. A key in the
+    /// environment that does not parse is an error: ignoring it would be a
+    /// connection in the clear where TLS was asked for.
+    pub fn effective_tls(&self) -> Result<Option<TlsKey>, String> {
+        if self.tls.is_some() {
+            return Ok(self.tls.clone());
+        }
+        match std::env::var("STORMBLOCK_NVME_TLS_KEY") {
+            Ok(s) if !s.trim().is_empty() => {
+                TlsKey::parse(&s).map(Some).map_err(|e| format!("STORMBLOCK_NVME_TLS_KEY: {e}"))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The name to present on this connection.
@@ -326,8 +368,8 @@ fn cqe_status(cqe: &NvmeCqe) -> u16 {
 
 /// One NVMe-TCP queue connection (admin or I/O).
 struct Conn {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+    reader: BufReader<tls::Reader>,
+    writer: BufWriter<tls::Writer>,
     cid: u16,
     /// The connection's path MTU when it was made (#407); 0 unknown.
     mtu: u32,
@@ -484,6 +526,16 @@ impl Conn {
         qid: u16,
     ) -> io::Result<Self> {
         let (nqn, host_nqn) = (spec.nqn.as_str(), spec.effective_host_nqn());
+        let refused = |why: String| io::Error::new(io::ErrorKind::PermissionDenied, why);
+        if let Some(why) = crate::target::nvmeof::access::initiator_profile().refuses_nvme() {
+            return Err(refused(why.to_string()));
+        }
+        let psk = match spec.effective_tls().map_err(refused)? {
+            Some(k) => Some(
+                k.psk(host_nqn, nqn).ok_or_else(|| refused(format!("{host_nqn} and {nqn} are too long for a TLS PSK")))?,
+            ),
+            None => None,
+        };
         let stream = bounded("connect", connect_path(addr, source)).await?;
         stream.set_nodelay(true)?;
         // A dead peer is noticed while idle too, not only by a command's
@@ -497,6 +549,15 @@ impl Conn {
         }
         let mtu = path_mtu(&stream).unwrap_or(0);
         let (reader, writer) = stream.into_split();
+        let (reader, writer) = match &psk {
+            None => (tls::Reader::Plain(reader), tls::Writer::Plain(writer)),
+            Some(p) => {
+                let (r, w) = bounded("TLS handshake", tls::connect(reader, writer, p)).await.map_err(|e| {
+                    io::Error::new(e.kind(), format!("{nqn} did not take {host_nqn}'s TLS key: {e}"))
+                })?;
+                (tls::Reader::Tls(Box::new(r)), tls::Writer::Tls(Box::new(w)))
+            }
+        };
         let mut conn = Conn {
             // Room for an extent-sized PDU in one read (#407).
             reader: BufReader::with_capacity(256 << 10, reader),
@@ -541,7 +602,7 @@ impl Conn {
     /// read the verdict.
     async fn authenticate(
         &mut self,
-        key: &crate::target::nvmeof::auth::DhchapKey,
+        key: &DhchapKey,
         host_nqn: &str,
         nqn: &str,
     ) -> io::Result<()> {

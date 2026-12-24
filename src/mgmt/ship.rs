@@ -138,13 +138,23 @@ pub struct Request {
     pub base: Option<String>,
     #[serde(default)]
     pub max_bytes_per_sec: u64,
+    /// What the target asks this engine for, from the attach's reply
+    /// (#822): `dhchap_secret`, `tls_psk`. Kept, 0600, for a copy that
+    /// resumes; never shown.
+    #[serde(default)]
+    pub dhchap_secret: Option<crate::mgmt::config::Secret>,
+    #[serde(default)]
+    pub tls_psk: Option<crate::mgmt::config::Secret>,
 }
 
 /// A new job (the snapshot and base resolved by the caller), started.
 pub fn start(state: Arc<AppState>, snapshot: String, snap: VolumeId, base: Option<(String, VolumeId)>, req: Request) -> Result<Job, String> {
-    if crate::drive::nvmeof_dev::NvmeTcpSpec::parse(req.target_uri.trim()).is_none() {
+    let Some(mut spec) = crate::drive::nvmeof_dev::NvmeTcpSpec::parse(req.target_uri.trim()) else {
         return Err("target_uri: an nvme-tcp://host:port/<nqn>?nsid=N URI".into());
-    }
+    };
+    let keys = crate::mgmt::nvme_creds::Keys::given(req.dhchap_secret, req.tls_psk);
+    keys.apply(&mut spec)?;
+    state.nvme_creds.remember_target(&spec.nqn, &keys);
     let job = Job {
         id: format!("ship-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
         state: "copying".into(),
@@ -256,7 +266,7 @@ pub fn remaining(ranges: &[ChangedRange], from: u64) -> Vec<ChangedRange> {
 }
 
 async fn run(state: &Arc<AppState>, id: &str, cancel: &AtomicBool) -> Result<(), String> {
-    use crate::drive::nvmeof_dev::{NvmeTcpSpec, NvmeofDevice};
+    use crate::drive::nvmeof_dev::NvmeTcpSpec;
     let job = get(state, id).ok_or("the job is gone")?;
     let snap = VolumeId(job.snapshot_volume);
     let (extent, size, changed) = state
@@ -280,7 +290,7 @@ async fn run(state: &Arc<AppState>, id: &str, cancel: &AtomicBool) -> Result<(),
     if spec.host_nqn.is_none() {
         spec.host_nqn = Some(crate::mgmt::peers::host_nqn(state).await);
     }
-    let dst = NvmeofDevice::connect(&spec).await.map_err(|e| format!("connecting to {}: {e}", job.target_uri))?;
+    let dst = crate::mgmt::nvme_creds::connect(state, &spec).await.map_err(|e| format!("connecting to {}: {e}", job.target_uri))?;
     if dst.capacity_bytes() < size {
         return Err(format!("the target is {} bytes; the snapshot is {size}: make it at least that size", dst.capacity_bytes()));
     }

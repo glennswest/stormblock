@@ -4,8 +4,9 @@
 //! - **Unidirectional, NULL DH group.** The host proves it holds the secret
 //!   the engine minted for its NQN; that is what stops a host that merely
 //!   *says* another host's NQN (#210). A DH group adds a session key, which
-//!   only secure-channel concatenation (TLS) consumes, and there is no TLS
-//!   on this transport. Linux offers the NULL group whenever it is not asked
+//!   only secure-channel concatenation (a TLS key generated from this
+//!   exchange) consumes; the engine's TLS takes a configured PSK (#822).
+//!   Linux offers the NULL group whenever it is not asked
 //!   for concatenation.
 //! - **SHA-256/384/512**, the three hashes the spec defines; the host's
 //!   first usable one is taken (Linux lists SHA-256 first).
@@ -309,7 +310,8 @@ impl ControllerAuth {
         let sc_c = d[6];
         let napd = d[7];
         if sc_c != 0 {
-            // Secure concatenation needs TLS, which this transport has not.
+            // Secure concatenation (a generated PSK) is not done: TLS here
+            // takes a configured one (#822).
             return Err(FAIL_CONCAT_MISMATCH);
         }
         if napd != 1 {

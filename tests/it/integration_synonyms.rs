@@ -36,6 +36,7 @@ async fn setup(dir: &TempDir) -> (Arc<AppState>, uuid::Uuid, uuid::Uuid) {
             path: format!("/dev/test{i}"),
             labels: Default::default(),
             dhchap: false,
+            tls: false,
         })
         .collect();
     let array = RaidArray::create(RaidLevel::Raid1, devices, None).await.unwrap();

@@ -315,6 +315,11 @@ pub enum AttachInfo {
         /// (`nvme connect --dhchap-secret`), when it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dhchap_secret: Option<String>,
+        /// The TLS PSK the host opens its connections with, in the
+        /// interchange form `nvme check-tls-key` takes, when it has one
+        /// (#822). Its connections in the clear are refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_psk: Option<String>,
     },
     Ublk {
         device_hint: String,
@@ -996,10 +1001,12 @@ pub async fn ensure_volume_subsystem(
     state: &AppState,
     volume: Uuid,
     access: crate::target::nvmeof::HostAccess,
+    boot: bool,
 ) -> Option<(String, u16)> {
     if let Some(found) = state.nvme_portals.read().await.get(&volume).cloned() {
         if let Some(s) = state.volume_subsystems.lock().await.get(&volume) {
             s.sub.set_access(access);
+            s.sub.set_boot(boot);
         }
         return Some(found);
     }
@@ -1026,6 +1033,7 @@ pub async fn ensure_volume_subsystem(
     // Who may connect, before anything can (#210).
     let sub = target.ensure_subsystem(&nqn, access.clone());
     sub.set_access(access);
+    sub.set_boot(boot);
     // Namespace 1, always: the volume is the only namespace here, so the
     // number carries no information and nothing can disagree about it.
     // A golden is served write-protected.
@@ -1226,6 +1234,7 @@ pub(crate) fn attach_info_for(state: &AppState, nsid: Option<u32>) -> AttachInfo
         nsid,
         host_nqn: None,
         dhchap_secret: None,
+        tls_psk: None,
     }
 }
 
@@ -1797,6 +1806,10 @@ struct AttachRequest {
     /// Give that host a DH-HMAC-CHAP secret (returned as `dhchap_secret`).
     #[serde(default)]
     dhchap: bool,
+    /// Give that host a TLS PSK (returned as `tls_psk`), and refuse it in the
+    /// clear from now on (#822).
+    #[serde(default)]
+    tls: bool,
     /// The volume's epoch as the caller last saw it (#83, #6): what its last
     /// fence returned. Another epoch is refused (412 `stale_epoch`); so is
     /// leaving it out once the volume has been fenced, or a zombie could
@@ -2046,7 +2059,7 @@ async fn attach_data_path(state: Arc<AppState>, id: String, req: AttachRequest) 
             }
             return Ok(Json(attach_info_for(&state, None)));
         };
-        match nvme_attach(&state, &id, local, req.host_nqn.as_deref(), req.dhchap, false, None).await {
+        match nvme_attach(&state, &id, local, req.host_nqn.as_deref(), crate::mgmt::nvme_creds::Want { dhchap: req.dhchap, tls: req.tls }, false, None).await {
             Ok(info) => Ok(Json(info)),
             Err(NvmeAttachError::BadRequest(m)) => {
                 forget_attachment(&state, &id, &req.node).await;
@@ -2072,8 +2085,8 @@ pub(crate) enum NvmeAttachError {
 /// Serve an engine volume over NVMe/TCP and say where (#210).
 ///
 /// With `host_nqn` the volume goes into that host's own subsystem, which
-/// admits that host alone (and, with `dhchap` or the node's
-/// `require_dhchap`, only once it proves its secret). Without one it goes
+/// admits that host alone (and, with a key asked for in `want` or by the
+/// node's rules, only once it proves it). Without one it goes
 /// on the shared subsystem — refused for a sealed golden, which is never
 /// shown to every host the shared subsystem admits, and refused when the
 /// shared subsystem admits no host at all, since the coordinates would lead
@@ -2083,7 +2096,7 @@ pub(crate) async fn nvme_attach(
     key: &str,
     local: Uuid,
     host_nqn: Option<&str>,
-    dhchap: bool,
+    want: crate::mgmt::nvme_creds::Want,
     read_only: bool,
     holder: Option<&str>,
 ) -> Result<AttachInfo, NvmeAttachError> {
@@ -2099,7 +2112,7 @@ pub(crate) async fn nvme_attach(
     let sealed = state.volume_manager.lock().await.is_sealed(&EngineVolumeId(local));
     let read_only = read_only || sealed;
     if let Some(host) = host_nqn.filter(|h| !h.trim().is_empty()) {
-        let a = crate::mgmt::nvme_hosts::attach_for_host(state, local, host, read_only, dhchap, holder)
+        let a = crate::mgmt::nvme_hosts::attach_for_host(state, local, host, read_only, want, holder)
             .await
             .map_err(NvmeAttachError::BadRequest)?;
         return Ok(AttachInfo::NvmeTcp {
@@ -2107,7 +2120,8 @@ pub(crate) async fn nvme_attach(
             addresses: nvme_addresses(state, Some(target.advertised().port())),
             nsid: Some(a.nsid),
             host_nqn: Some(a.host_nqn),
-            dhchap_secret: a.dhchap_secret,
+            dhchap_secret: a.keys.dhchap_secret,
+            tls_psk: a.keys.tls_psk,
         });
     }
     if sealed {
@@ -3234,6 +3248,7 @@ mod transport_tests {
             allow_any_host: true,
             allowed_hosts: Vec::new(),
             require_dhchap: false,
+            require_tls: false,
             boothost_host_nqn: None,
         });
         let mut vm = VolumeManager::new(MIB);
@@ -3263,7 +3278,7 @@ mod transport_tests {
 
     async fn attach(state: &Arc<AppState>, id: &str, transport: Option<&str>) -> Result<AttachInfo, u16> {
         let node = state.v1.lock().await.local_node.clone();
-        let req = AttachRequest { node, mode: AttachMode::ReadWrite, transport: transport.map(String::from), host_nqn: None, dhchap: false, epoch: None };
+        let req = AttachRequest { node, mode: AttachMode::ReadWrite, transport: transport.map(String::from), host_nqn: None, dhchap: false, tls: false, epoch: None };
         match attach_volume(State(state.clone()), Path(id.to_string()), Json(req)).await {
             Ok(Json(info)) => Ok(info),
             Err(e) => Err(e.into_response().status().as_u16()),

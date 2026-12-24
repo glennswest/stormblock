@@ -99,11 +99,18 @@ pub async fn is_mirrored(state: &AppState, id: uuid::Uuid) -> bool {
 #[derive(Debug, Deserialize)]
 pub struct StartRequest {
     pub target: String,
+    /// What the target asks this engine for, from the attach's reply
+    /// (#822): `dhchap_secret`, `tls_psk`. Kept, 0600, for a copy that
+    /// resumes; never shown.
+    #[serde(default)]
+    pub dhchap_secret: Option<crate::mgmt::config::Secret>,
+    #[serde(default)]
+    pub tls_psk: Option<crate::mgmt::config::Secret>,
 }
 
 /// `POST /api/v1/volumes/{id}/mirror`.
 pub async fn start(state: Arc<AppState>, uuid: uuid::Uuid, req: StartRequest) -> Response {
-    use crate::drive::nvmeof_dev::{NvmeTcpSpec, NvmeofDevice};
+    use crate::drive::nvmeof_dev::NvmeTcpSpec;
     let id = VolumeId(uuid);
     let (handle, secret) = {
         let vm = state.volume_manager.lock().await;
@@ -125,7 +132,11 @@ pub async fn start(state: Arc<AppState>, uuid: uuid::Uuid, req: StartRequest) ->
     if spec.host_nqn.is_none() {
         spec.host_nqn = Some(crate::mgmt::peers::host_nqn(&state).await);
     }
-    let dev = match NvmeofDevice::connect(&spec).await {
+    let keys = crate::mgmt::nvme_creds::Keys::given(req.dhchap_secret, req.tls_psk);
+    if let Err(e) = keys.apply(&mut spec) {
+        return ApiError::bad_request(e);
+    }
+    let dev = match crate::mgmt::nvme_creds::connect(&state, &spec).await {
         Ok(d) => Arc::new(d) as Arc<dyn BlockDevice>,
         Err(e) => return ApiError::conflict(format!("connecting to {}: {e}", req.target)),
     };

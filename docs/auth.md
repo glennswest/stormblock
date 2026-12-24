@@ -584,7 +584,8 @@ machine, which hands it that machine's image and moves this record. Stage 2
 This document is about the management API. Who may *connect* to a volume over
 NVMe/TCP is a separate door with its own answer: a volume is served to the host
 an attach names, from a subsystem of that host's own, optionally behind a
-DH-HMAC-CHAP secret; the shared subsystem admits no host by default; a golden
+DH-HMAC-CHAP secret and TLS (#822; `POST` and `DELETE /api/v1/nvme-hosts` are
+the admin's); the shared subsystem admits no host by default; a golden
 is only ever served write-protected to a named host. A boot claim's clone is
 served to that machine's NQNs alone. See [nvme-access.md](nvme-access.md)
 (#210).

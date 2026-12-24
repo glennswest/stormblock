@@ -405,6 +405,10 @@ pub async fn connect_to(
             "transport": "nvme_tcp",
             "host_nqn": host_nqn,
             "holder": holder,
+            // This engine can prove itself and do TLS, so it does (#822). A
+            // peer from before that ignores what it does not know.
+            "dhchap": true,
+            "tls": true,
             "mode": if read_only { "ro" } else { "rw" },
         }))
         .send()
@@ -418,7 +422,7 @@ pub async fn connect_to(
     }
     let info: crate::mgmt::api::v1::AttachInfo =
         r.json().await.map_err(|e| PeerError::new(502, format!("{url}: {e}")))?;
-    let crate::mgmt::api::v1::AttachInfo::NvmeTcp { nqn, addresses, nsid, dhchap_secret, .. } = info else {
+    let crate::mgmt::api::v1::AttachInfo::NvmeTcp { nqn, addresses, nsid, dhchap_secret, tls_psk, .. } = info else {
         release(state, &peer, volume, &host_nqn, &holder).await;
         return Err(PeerError::new(502, format!("{peer} answered the attach with no NVMe/TCP namespace")));
     };
@@ -430,15 +434,14 @@ pub async fn connect_to(
         host_nqn: Some(host_nqn.clone()),
         ..Default::default()
     };
-    if let Some(s) = dhchap_secret.as_deref() {
-        match crate::target::nvmeof::auth::DhchapKey::parse(s) {
-            Ok(k) => spec.dhchap = Some(k),
-            Err(e) => {
-                release(state, &peer, volume, &host_nqn, &holder).await;
-                return Err(PeerError::new(502, format!("{peer}'s DH-HMAC-CHAP secret: {e}")));
-            }
-        }
+    let keys = crate::mgmt::nvme_creds::Keys { dhchap_secret, tls_psk };
+    if let Err(e) = keys.apply(&mut spec) {
+        release(state, &peer, volume, &host_nqn, &holder).await;
+        return Err(PeerError::new(502, format!("{peer}'s answer: {e}")));
     }
+    // A mirror or a copy to another volume of that peer goes to the same
+    // subsystem, and is asked for the same proof.
+    state.nvme_creds.remember_target(&spec.nqn, &keys);
     let uri = spec.uri();
     let dev = match crate::drive::nvmeof_dev::NvmeofDevice::connect(&spec).await {
         Ok(d) => Arc::new(d) as Arc<dyn BlockDevice>,

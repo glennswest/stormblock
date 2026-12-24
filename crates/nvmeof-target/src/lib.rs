@@ -3,8 +3,8 @@
 //! Two halves:
 //!
 //! - **The wire half**, shared: PDUs ([`pdu`]), fabric commands ([`fabric`]),
-//!   the discovery log page ([`discovery`]), DH-HMAC-CHAP ([`auth`]) and the
-//!   Identify data ([`identify`]). The engine's target (`src/target/nvmeof`)
+//!   the discovery log page ([`discovery`]), DH-HMAC-CHAP ([`auth`]), the TLS
+//!   PSK's keys and identities ([`psk`]) and the Identify data ([`identify`]). The engine's target (`src/target/nvmeof`)
 //!   re-exports these, so the engine and the laptop speak one copy and the two
 //!   cannot drift.
 //! - **A portable boot target**: [`server::BootTarget`] serves one image file
@@ -29,6 +29,7 @@ pub mod identify;
 pub mod image;
 pub mod overlay;
 pub mod pdu;
+pub mod psk;
 pub mod server;
 
 /// The most a target may be told to take in one command: NLB is 16 bits, so

@@ -15,6 +15,7 @@
 //! moved into the engine in stormblock v8.1.0 and are served on this same
 //! port at `/api/v1/fstemplates`, behind this same gate.
 
+use crate::mgmt::nvme_creds::Want;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -387,6 +388,10 @@ fn is_destructive_274(method: &Method, path: &str) -> bool {
     // REST PATCH is. (A spec changed on the cluster's apiserver reaches the
     // engine through `kube_publish`, behind the apiserver's own RBAC.)
     if *method == Method::PATCH && seg.len() >= 6 && seg[1] == "apis" && seg[2] == "storage.storm.io" && seg[4] == "volumes" {
+        return true;
+    }
+    // A host's NVMe/TCP keys, made (and answered) or taken away (#822).
+    if *method != Method::GET && *method != Method::HEAD && (p == "/api/v1/nvme-hosts" || p.starts_with("/api/v1/nvme-hosts/")) {
         return true;
     }
     // Minting a backup credential (#693): a bearer that writes this store.
@@ -962,6 +967,13 @@ struct CreateExportRequest {
     /// NVMe only.
     #[serde(default)]
     host_nqn: Option<String>,
+    /// Give that host a DH-HMAC-CHAP secret, answered as `dhchap_secret`
+    /// (#822).
+    #[serde(default)]
+    dhchap: bool,
+    /// Give it a TLS PSK, answered as `tls_psk`, and refuse it in the clear.
+    #[serde(default)]
+    tls: bool,
 }
 
 async fn create_export(
@@ -970,7 +982,8 @@ async fn create_export(
 ) -> MkResult {
     let proto = parse_protocol(req.protocol.as_deref(), ctx.cfg.iscsi_enabled)?;
     let host = check_host(&ctx, proto, req.host_nqn.as_deref())?;
-    let attach = export_volume(&ctx, req.volume_id, proto, req.ephemeral, host).await?;
+    let want = check_keys(&ctx, host.as_deref(), Want { dhchap: req.dhchap, tls: req.tls }, proto)?;
+    let attach = export_volume(&ctx, req.volume_id, proto, req.ephemeral, host, want).await?;
     Ok((StatusCode::CREATED, Json(attach)).into_response())
 }
 
@@ -994,10 +1007,60 @@ fn check_host(ctx: &ServeContext, proto: WireProto, host: Option<&str>) -> Resul
     }
 }
 
+/// The keys an export's host is to have (#822): what the request and the
+/// node ask for, checked before anything is made.
+fn check_keys(ctx: &ServeContext, host: Option<&str>, want: Want, proto: WireProto) -> Result<Want, MkError> {
+    if want != Want::default() && host.is_none() {
+        return Err(MkError::bad("dhchap and tls are for the host an nvme-tcp export names: give host_nqn"));
+    }
+    if proto != WireProto::Nvmeof {
+        return Ok(Want::default());
+    }
+    if let Some(h) = host {
+        crate::mgmt::nvme_creds::check_host_nqn(h).map_err(MkError::bad)?;
+    }
+    crate::mgmt::nvme_creds::wanted(&ctx.state, want).map_err(MkError::conflict)
+}
+
 /// Declare an export and pin its wiring in one step, so the LUN id and portal
 /// exist before the caller is told about them.
 async fn export_volume(
     ctx: &Arc<ServeContext>,
+    volume_id: Uuid,
+    proto: WireProto,
+    ephemeral: bool,
+    host_nqn: Option<String>,
+    want: Want,
+) -> Result<Value, MkError> {
+    let export_id = Uuid::new_v4();
+    // The host's keys are in force before its subsystem is there (#822).
+    let mut keys = Default::default();
+    if let Some(h) = &host_nqn {
+        let holds = (want != Want::default()).then_some(export_id);
+        keys = ctx.state.nvme_creds.issue(h, want, holds).map_err(MkError::conflict)?;
+    }
+    let made = declare_export(ctx, export_id, volume_id, proto, ephemeral, host_nqn.clone()).await;
+    match made {
+        Ok(mut v) => {
+            if let Some(o) = v.as_object_mut() {
+                for (name, key) in [("dhchap_secret", keys.dhchap_secret), ("tls_psk", keys.tls_psk)] {
+                    o.extend(key.map(|k| (name.to_string(), json!(k))));
+                }
+            }
+            Ok(v)
+        }
+        Err(e) => {
+            if let Some(h) = &host_nqn {
+                crate::mgmt::nvme_hosts::release_export(&ctx.state, h, export_id).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn declare_export(
+    ctx: &Arc<ServeContext>,
+    export_id: Uuid,
     volume_id: Uuid,
     proto: WireProto,
     ephemeral: bool,
@@ -1019,7 +1082,6 @@ async fn export_volume(
     // orphan and start draining it. Holding the wiring lock across both is
     // what makes that impossible — the reconciler reads the export table
     // under the same lock.
-    let export_id = Uuid::new_v4();
     let row = {
         let mut w = ctx.wiring.lock().await;
         let row = w
@@ -1204,6 +1266,13 @@ struct CreateVolumeRequest {
     /// The host the export is for (#212). With `export: true` only.
     #[serde(default)]
     host_nqn: Option<String>,
+    /// Give that host a DH-HMAC-CHAP secret, answered as `dhchap_secret`
+    /// (#822).
+    #[serde(default)]
+    dhchap: bool,
+    /// Give it a TLS PSK, answered as `tls_psk`, and refuse it in the clear.
+    #[serde(default)]
+    tls: bool,
 }
 
 async fn create_volume(
@@ -1214,6 +1283,11 @@ async fn create_volume(
     // without leaving an orphan volume behind.
     let proto = parse_protocol(req.protocol.as_deref(), ctx.cfg.iscsi_enabled)?;
     let host = if req.export { check_host(&ctx, proto, req.host_nqn.as_deref())? } else { None };
+    let want = if req.export {
+        check_keys(&ctx, host.as_deref(), Want { dhchap: req.dhchap, tls: req.tls }, proto)?
+    } else {
+        Want::default()
+    };
     let volume_id = match &req.from_template {
         // The engine owns cloning as of stormblock v8.1.0. Going through it
         // rather than snapshotting the sealed volume here is what gets every
@@ -1297,7 +1371,7 @@ async fn create_volume(
         "from_template": req.from_template,
     });
     if req.export {
-        let attach = match export_volume(&ctx, volume_id, proto, req.ephemeral, host).await {
+        let attach = match export_volume(&ctx, volume_id, proto, req.ephemeral, host, want).await {
             Ok(a) => a,
             Err(e) => {
                 // The volume was made for this export, and the caller is told

@@ -41,6 +41,7 @@ pub async fn engine(dir: &TempDir, peer: bool) -> Arc<AppState> {
             allow_any_host: false,
             allowed_hosts: Vec::new(),
             require_dhchap: false,
+            require_tls: false,
             boothost_host_nqn: None,
         });
     } else {

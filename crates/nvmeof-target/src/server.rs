@@ -386,6 +386,7 @@ impl BootTarget {
                             portid: 1,
                             cntlid: 0xFFFF,
                             subsys_type: SubsysType::NvmeSubsystem,
+                            tls: false,
                         })
                         .collect();
                     let page = discovery::build_discovery_log_page(&entries);
