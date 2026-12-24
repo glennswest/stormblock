@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-24 (#822)
+- **test:** #822 passed on a fresh VM at `4aed6a2b`: `sh check.sh` (release compile, all-target Clippy, initramfs checks, 1,943 Rust tests with the handshake against the `openssl` command line, runtime tests) and `ci-nvme-hosts-verify.sh`, 24 checks with Linux 7.3.6 as the initiator: discovery with a secret, `nvme discover --tls` and `nvme connect --tls` through tlshd, and a round trip.
 - **feat:** #822 NVMe/TCP TLS 1.3 by pre-shared key, as target and as initiator, on the same port as the clear. `tls: true` on an attach, export, claim or `/serve/v1` export gives its host a key (`tls_psk`, `NVMeTLSkey-1:…`); from then on it is refused in the clear. The handshake is written on `ring` (rustls takes no external PSK): `psk_dhe_ke` with X25519, P-256 or P-384, AES-GCM, no certificates or resumption. Linux connects with `nvme connect --tls`.
 - **feat:** #822 a host's keys are asked for everywhere: every subsystem on both listeners, and discovery, which told anyone a host's exports for its name. Only a machine's firmware, on its own boot subsystem, goes by its NQN. `/serve/v1` exports take `dhchap` and `tls` too. Keys are kept in `nvme_credentials.json` (0600); one that does not parse closes every door but firmware's.
 - **feat:** #822 `/api/v1/nvme-hosts`: a host enrolled (admin) gets its keys once and keeps them; the list names every host that connected without proof or in the clear.

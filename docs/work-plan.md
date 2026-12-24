@@ -741,6 +741,8 @@ Moved out of CLAUDE.md on 2026-11-12: at 486 KB it filled the session's context 
 
 **Rollout, as #212 did.** The switches land first; `require_dhchap` becomes the default when every caller asks for and uses its key. Until then `GET /api/v1/forge` names the hosts that connected without proof. #822 stays open for that flip.
 
+**Status (2026-12-24).** Steps 1–6 are built and on main, passed by `check.sh` and `ci-nvme-hosts-verify.sh` at 4aed6a2b (24 checks with Linux as the initiator, TLS through tlshd among them). Gap issues: #873 (`fips`), #874 (`china-sm`). Left: the node test round, the callers' issues, then the two defaults. nvme-cli gives a discovery controller no DH-HMAC-CHAP secret, so discovery takes a TLS key as proof alone.
+
 ## #819 — deterministic journaled golden tar images (2026-12-18)
 
 **Plan.** Add tar-only `golden --uuid` and `--time` options. Feed the UUID and Unix timestamp into mkfs before metadata is written, and fix the tar writer's mutation clock for every archive. Keep random UUID and wall-clock defaults when omitted. Verify two independent writable, journaled builds from one tar have equal SHA-256 and pass filesystem checks; run the batch build and one test round after all source and documentation changes are pushed.
