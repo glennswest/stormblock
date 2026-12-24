@@ -177,6 +177,13 @@ impl Credentials {
                 if cred.tls.is_some() { "it has a key for" } else { "this node requires" }
             ));
         }
+        // The PSK named this host and was proved, and discovery has nothing
+        // but names to give. nvme-cli never sends a discovery controller its
+        // secret (libnvme's build_options), so asking for it too would leave
+        // a Linux host with no way in.
+        if sub.is_none() && over_tls {
+            return Ok(None);
+        }
         let key = cred.dhchap.or(given);
         // Discovery with nothing proved goes on, and is shown firmware's
         // subsystems alone (`shows`).

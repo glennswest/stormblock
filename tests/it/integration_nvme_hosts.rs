@@ -696,8 +696,11 @@ async fn a_drive_whose_host_has_a_secret_is_opened_with_it() {
     for e in std::fs::read_dir(dir.path()).unwrap().flatten() {
         if e.path().is_file() && e.path().extension().is_some_and(|x| x == "json") {
             let text = std::fs::read_to_string(e.path()).unwrap_or_default();
-            if e.file_name() == "nvme_hosts.json" {
-                continue; // the target's own record of the host's secret (#210)
+            if e.file_name() == "nvme_credentials.json" {
+                // The target's own record of the host's secret (#210, #822),
+                // once: the drive opened with it adds none.
+                assert_eq!(text.matches(secret.as_str()).count(), 1);
+                continue;
             }
             assert!(!leaks(&text), "{} holds the secret", e.path().display());
         }
@@ -906,12 +909,12 @@ async fn another_hosts_nqn_is_refused() {
     let (r, w) = stream.into_split();
     let psk = theirs.tls.as_ref().unwrap().psk(H2, &theirs.nqn).unwrap();
     let (r, w) = tls::connect(r, w, &psk).await.expect("H2's own TLS opens");
-    let status = raw_connect(r, w, &mine.nqn, H1).await;
+    let (_, status) = raw_connect(r, w, &mine.nqn, H1).await;
     assert_eq!(status & !DNR, INVALID_HOST, "{status:#x}");
 }
 
-/// ICReq and a Connect as `host`, over halves of any kind: its status.
-async fn raw_connect<R, W>(mut r: R, mut w: W, subnqn: &str, host: &str) -> u16
+/// ICReq and a Connect as `host`, over halves of any kind: its (dw0, status).
+async fn raw_connect<R, W>(mut r: R, mut w: W, subnqn: &str, host: &str) -> (u32, u16)
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -934,7 +937,7 @@ where
     w.flush().await.unwrap();
     let mut answer = [0u8; 128 + 24];
     r.read_exact(&mut answer).await.unwrap();
-    u16::from_le_bytes([answer[150], answer[151]]) >> 1
+    (u32::from_le_bytes(answer[136..140].try_into().unwrap()), u16::from_le_bytes([answer[150], answer[151]]) >> 1)
 }
 
 /// The issue's second test, against a liar: discovery as a host that holds a
@@ -955,9 +958,16 @@ async fn discovery_tells_a_host_of_nobody_elses_exports() {
     let page = i.get_log_page(0x70, 4096).await;
     assert!(page.map(|p| p.iter().all(|b| *b == 0)).unwrap_or(true), "no log page before authentication");
     // With a TLS key, not even that in the clear.
-    attach(&n, n.clone_b, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H2, "tls": true})).await;
+    let (_, b) = attach(&n, n.clone_b, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H2, "tls": true})).await;
     let (_, status, _) = connect_as(n.nvme, DISCOVERY, H2).await;
     assert_eq!(status & !DNR, INVALID_HOST);
+    // Its TLS key is proof enough there: nvme-cli gives a discovery
+    // controller no secret.
+    let (r, w) = tokio::net::TcpStream::connect(n.nvme).await.unwrap().into_split();
+    let psk = spec_of(n.nvme, &b).tls.unwrap().psk(H2, DISCOVERY).unwrap();
+    let (r, w) = tls::connect(r, w, &psk).await.unwrap();
+    let (dw0, status) = raw_connect(r, w, DISCOVERY, H2).await;
+    assert_eq!((status, dw0 & stormblock::target::nvmeof::CONNECT_AUTHREQ_ATR), (0, 0));
 }
 
 fn change_settings(n: &Node, f: impl FnOnce(&mut NvmeofExportConfig)) {

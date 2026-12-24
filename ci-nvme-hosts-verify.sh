@@ -20,10 +20,12 @@
 #   nvme connect   as H1 with -g -G (header and data digests, #392) → a 1 MiB
 #                  write by R2T/H2CData and a 4 KiB in-capsule one read back,
 #                  no digest error or C2HTermReq on either side
-#   nvme discover  as H2 without its secret, then with it (#822) → nothing,
-#                  then H2's subsystem alone
+#   discovery      as H2 without its secret, then with it (#822) → nothing,
+#                  then H2's subsystem alone. The controller is made through
+#                  /dev/nvme-fabrics: nvme-cli gives discovery no secret
 #   nvme connect   as H5, which has a TLS key (#822): in the clear → refused;
-#                  --tls through tlshd → connected, a round trip
+#                  --tls through tlshd → discovery lists H5's subsystem alone;
+#                  connected, a round trip
 #
 # The TLS part needs ktls-utils' tlshd (installed, or `dnf download`ed here).
 # Without it the script says NOT RUN; REQUIRE_TLS=1 makes that a failure.
@@ -157,9 +159,9 @@ if [ -z "$TLSHD" ]; then
     (cd "$W/rpm" && dnf download -q ktls-utils && rpm2cpio ktls-utils-*.rpm | cpio -idm) >"$W/rpm.log" 2>&1
     TLSHD=$(find "$W/rpm" -type f -name tlshd | head -1)
 fi
-WANT=19
+WANT=20
 if [ -n "$TLSHD" ]; then
-    WANT=22; echo "tlshd: $TLSHD"
+    WANT=24; echo "tlshd: $TLSHD"
 else
     echo "NOT RUN: the kernel's TLS, no tlshd ($(tail -1 "$W/rpm.log" 2>/dev/null))"
     [ "${REQUIRE_TLS:-0}" = 1 ] && fail "no tlshd"
@@ -285,9 +287,16 @@ fi
 # 6b. Discovery as H2 is H2's to do (#822).
 n=$(nvme discover $T --hostnqn "$H2" 2>&1 | grep -c '^subnqn:')
 [ "$n" = 0 ] && r h2-discovery-unproved-tells-nothing PASS || r h2-discovery-unproved-tells-nothing "FAIL ($n)"
-nvme discover $T --hostnqn "$H2" --dhchap-secret "$S2" > /tmp/d 2>&1
+disc=nqn.2014-08.org.nvmexpress.discovery
+exec 3<>/dev/nvme-fabrics
+printf 'nqn=%s,transport=tcp,traddr=10.0.2.2,trsvcid=%s,hostnqn=%s,hostid=%s,dhchap_secret=%s' \
+    "$disc" "$PORT" "$H2" "${H2##*uuid:}" "$S2" >&3 2>/tmp/e && read -r made <&3
+exec 3>&-
+ctl=nvme$(echo "$made" | sed -n 's/.*instance=\([0-9]*\).*/\1/p')
+nvme discover --device="$ctl" $T --hostnqn "$H2" > /tmp/d 2>&1
 subs=$(grep '^subnqn:' /tmp/d | sed 's/^subnqn: *//')
-[ "$subs" = "$SUB2" ] && r h2-discovers-its-own PASS || r h2-discovers-its-own "FAIL ($(head -2 /tmp/d))"
+[ "$subs" = "$SUB2" ] && r h2-discovers-its-own PASS || r h2-discovers-its-own "FAIL ($made $(cat /tmp/e) $(head -2 /tmp/d))"
+nvme disconnect -d "$ctl" >/dev/null 2>&1
 # 6c. A host with a TLS key (#822).
 if [ -x /bin/tlshd ]; then
     tlshd -s -c /etc/tlshd.conf >/tmp/tlshd 2>&1 &
@@ -295,8 +304,12 @@ if [ -x /bin/tlshd ]; then
     nvme connect $T -n "$SUB5" --hostnqn "$H5" --dhchap-secret "$S5" >/tmp/o 2>&1 \
         && { r h5-in-the-clear-refused FAIL; nvme disconnect -n "$SUB5" >/dev/null 2>&1; } \
         || r h5-in-the-clear-refused PASS
-    nvme check-tls-key --keyring .nvme --hostnqn "$H5" --subsysnqn "$SUB5" --keydata "$K5" --identity 1 --insert >/tmp/k 2>&1 \
-        || nvme check-tls-key --keyring .nvme --hostnqn "$H5" --subsysnqn "$SUB5" --keydata "$K5" --insert >/tmp/k 2>&1
+    for s in "$SUB5" "$disc"; do
+        nvme check-tls-key --keyring .nvme --hostnqn "$H5" --subsysnqn "$s" --keydata "$K5" --identity 1 --insert >>/tmp/k 2>&1
+    done
+    nvme discover $T --hostnqn "$H5" --tls > /tmp/d 2>&1
+    subs=$(grep '^subnqn:' /tmp/d | sed 's/^subnqn: *//')
+    [ "$subs" = "$SUB5" ] && r h5-tls-discovers-its-own PASS || r h5-tls-discovers-its-own "FAIL ($(head -2 /tmp/d); tlshd: $(tail -3 /tmp/tlshd | tr '\n' ' '))"
     if nvme connect $T -n "$SUB5" --hostnqn "$H5" --dhchap-secret "$S5" --tls >/tmp/o 2>&1; then
         sleep 2
         r h5-tls-connects PASS

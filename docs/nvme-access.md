@@ -234,6 +234,11 @@ A Linux host needs `CONFIG_NVME_TCP_TLS` and a running `tlshd` (ktls-utils).
 - **Rekeying.** A sender changes its key every 2^24 records (256 GiB of large
   I/O), as RFC 8446 §5.5 asks. A Linux initiator whose kernel does not follow
   a TLS KeyUpdate drops the connection then and reconnects.
+- **Discovery takes the TLS key alone** as proof, with the key inserted for
+  `--subsysnqn nqn.2014-08.org.nvmexpress.discovery` too. A host with only a
+  DH-HMAC-CHAP secret cannot use `nvme discover`: nvme-cli (2.16) gives a
+  discovery controller no secret, though the kernel takes one. It connects by
+  the NQN its attach answered, which needs no discovery.
 - **What stays readable:** the PSK identity, which is the two NQNs, and the
   size and timing of records.
 - **The engine as the host** opens with the key its spec carries, or
@@ -299,8 +304,9 @@ connect -g -G`) for an R2T write, an in-capsule write and reads, with no
 digest error or C2HTermReq on either side.
 
 Since #822 also: discovery as H2 without its secret (nothing) and with it (its
-own subsystem), and a host with a TLS key, refused in the clear and connected
-with `--tls` through tlshd. That last part needs ktls-utils; without it the
+own subsystem; the controller made through `/dev/nvme-fabrics`), and a host
+with a TLS key, refused in the clear, then discovering and connecting with
+`--tls` through tlshd. That last part needs ktls-utils; without it the
 script says `NOT RUN`.
 
 ## PDUs as the transport specification has them (#392)
