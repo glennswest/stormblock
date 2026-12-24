@@ -225,14 +225,16 @@ impl Scrubber {
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.extents.fetch_add(report.extents + report.stripes, Ordering::Relaxed);
-        self.mismatches.fetch_add(report.mirror_mismatches + report.parity_mismatches, Ordering::Relaxed);
-        self.repaired.fetch_add(report.mirror_repaired + report.parity_rewritten, Ordering::Relaxed);
+        self.mismatches.fetch_add(report.mirror_mismatches + report.parity_mismatches + report.blocks_bad, Ordering::Relaxed);
+        self.repaired.fetch_add(report.mirror_repaired + report.parity_rewritten + report.blocks_healed, Ordering::Relaxed);
         metrics::counter!("stormblock_scrub_units_total").increment(report.extents + report.stripes);
         metrics::counter!("stormblock_scrub_bytes_total").increment(report.bytes);
         metrics::counter!("stormblock_scrub_mismatches_total", "kind" => "mirror").increment(report.mirror_mismatches);
         metrics::counter!("stormblock_scrub_mismatches_total", "kind" => "parity").increment(report.parity_mismatches);
         metrics::counter!("stormblock_scrub_repaired_total", "kind" => "mirror").increment(report.mirror_repaired);
         metrics::counter!("stormblock_scrub_repaired_total", "kind" => "parity").increment(report.parity_rewritten);
+        metrics::counter!("stormblock_scrub_mismatches_total", "kind" => "block").increment(report.blocks_bad);
+        metrics::counter!("stormblock_scrub_repaired_total", "kind" => "block").increment(report.blocks_healed);
         metrics::counter!("stormblock_scrub_unreadable_total").increment(report.unreadable);
         if report.clean() {
             tracing::info!(volume = %id.0, name, extents = report.extents, stripes = report.stripes, seconds = report.seconds, "scrub: clean");
@@ -242,6 +244,7 @@ impl Scrubber {
                 mirror_mismatches = report.mirror_mismatches, mirror_repaired = report.mirror_repaired,
                 mirror_reported = report.mirror_reported, parity_mismatches = report.parity_mismatches,
                 parity_rewritten = report.parity_rewritten, unreadable = report.unreadable,
+                blocks_bad = report.blocks_bad, blocks_healed = report.blocks_healed, blocks_lost = report.blocks_lost,
                 "scrub: found mismatches (GET /api/v1/volumes/{}/scrub)", id.0
             );
         }
@@ -283,6 +286,58 @@ impl Scrubber {
                 }
             }
         });
+    }
+}
+
+type Registry = crate::lockwatch::TrackedRwLock<crate::drive::slab_registry::SlabRegistry>;
+
+async fn slab_sums(registry: &Registry) -> Vec<Arc<crate::drive::sums::Summed>> {
+    registry.read().await.iter().filter_map(|(_, s)| s.sums().cloned()).collect()
+}
+
+/// The upkeep of the slabs' checksums (#869): every five seconds, those of
+/// the regions no write has touched for as long are written and the regions
+/// marked clean; and what a stop left marked is worked out again, a region
+/// at a time at a quarter of the drives' time.
+pub fn spawn_sums_upkeep(registry: &Arc<Registry>) {
+    const EVERY: Duration = Duration::from_secs(5);
+    let registry = Arc::downgrade(registry);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(EVERY).await;
+            let Some(reg) = registry.upgrade() else { return };
+            let all = slab_sums(&reg).await;
+            drop(reg);
+            for s in &all {
+                if let Err(e) = s.tidy(EVERY).await {
+                    tracing::warn!("checksums not written, tried again: {e}");
+                }
+            }
+            let began = std::time::Instant::now();
+            while began.elapsed() < EVERY {
+                let mut any = false;
+                for s in &all {
+                    let t = std::time::Instant::now();
+                    match s.settle().await {
+                        Ok(more) => any |= more,
+                        Err(e) => tracing::warn!("checksums not worked out again: {e}"),
+                    }
+                    tokio::time::sleep(t.elapsed() * 3).await;
+                }
+                if !any {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// A stop: every checksum written, so the next start has nothing to work out.
+pub async fn settle_sums_for_stop(registry: &Registry) {
+    for s in slab_sums(registry).await {
+        if let Err(e) = s.tidy(Duration::ZERO).await {
+            tracing::warn!("checksums not written at the stop; the next start works them out: {e}");
+        }
     }
 }
 

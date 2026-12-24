@@ -51,6 +51,9 @@ async fn status(State(state): State<Arc<AppState>>) -> Response {
                 "parity_mismatches": v.report.parity_mismatches,
                 "parity_rewritten": v.report.parity_rewritten,
                 "unreadable": v.report.unreadable,
+                "blocks_bad": v.report.blocks_bad,
+                "blocks_healed": v.report.blocks_healed,
+                "blocks_lost": v.report.blocks_lost,
             })
         })
         .collect();

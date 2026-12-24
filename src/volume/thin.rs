@@ -160,6 +160,7 @@ impl Default for PlacementPolicy {
     }
 }
 
+pub mod heal;
 pub mod scrub;
 
 /// Reads and writes of volumes, as their consumers issue them (#269). A
@@ -563,6 +564,8 @@ pub struct ThinVolumeHandle {
     redundancy: std::sync::RwLock<RedundancyPolicy>,
     /// Slabs a write (or read) has failed on. Persisted with the volume.
     failed: std::sync::RwLock<HashSet<SlabId>>,
+    /// Blocks written again after a read error, by slab (#869).
+    read_errors: std::sync::Mutex<HashMap<SlabId, u32>>,
     /// Per-extent (mirror) or per-stripe (parity) locks, sharded. Only a
     /// redundant volume takes these on the write path.
     shards: Vec<tokio::sync::Mutex<()>>,
@@ -739,6 +742,7 @@ impl ThinVolumeHandle {
             placement,
             redundancy: std::sync::RwLock::new(redundancy),
             failed: std::sync::RwLock::new(HashSet::new()),
+            read_errors: Default::default(),
             shards: (0..SHARDS).map(|_| tokio::sync::Mutex::new(())).collect(),
             stripe_log: std::sync::RwLock::new(super::stripelog::StripeLog::none()),
             sealed: std::sync::atomic::AtomicBool::new(false),
@@ -1274,6 +1278,12 @@ impl ThinVolumeHandle {
             );
             return;
         }
+        if let DriveError::Checksum { .. } = why {
+            // A block, not the drive (#869): healed where there is another
+            // copy, and an error to its reader where there is not.
+            tracing::warn!(volume = %self.id, slab = %slab, "bad data under a leg: {why}");
+            return;
+        }
         // A transport error (the network, after the device's own retries) is
         // never sticky on the only copy (#359): marking it would leave a
         // single-copy volume unreadable after one blip, its reads skipping
@@ -1383,7 +1393,10 @@ impl ThinVolumeHandle {
                     Ok(()) => return Ok(()),
                     Err(e) => {
                         tracing::warn!(vext, slab = %leg.slab_id, slot = leg.slot_idx, error = %e, "leg read failed");
-                        self.mark_failed(leg.slab_id, &e);
+                        // One to heal is healed below, by the assembly.
+                        if !self.is_healable(&e) {
+                            self.mark_failed(leg.slab_id, &e);
+                        }
                     }
                 }
             }
@@ -2111,7 +2124,9 @@ impl ThinVolumeHandle {
         legs
     }
 
-    /// Read a range of an extent from whichever leg answers.
+    /// Read a range of an extent from whichever leg answers. `true`: a leg
+    /// before it had a bad block, for the caller to heal once it has let the
+    /// extent's fence go (#869).
     async fn read_extent(
         &self,
         vext: u64,
@@ -2119,8 +2134,9 @@ impl ThinVolumeHandle {
         off: u64,
         buf: &mut [u8],
         use_cache: bool,
-    ) -> DriveResult<()> {
+    ) -> DriveResult<bool> {
         let mut last: Option<DriveError> = None;
+        let mut heal = false;
         // Ordinary reads of sealed or shared extents use the slot cache;
         // integrity reads take the underlying leg (#828).
         let cache = use_cache && (self.is_sealed() || loc.ref_count > 1);
@@ -2131,14 +2147,18 @@ impl ThinVolumeHandle {
                 self.read_leg_with_cache(leg, off, buf, use_cache).await
             };
             match r {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(heal),
                 Err(e) => {
                     tracing::warn!(
                         vext, off, len = buf.len(), slab = %leg.slab_id,
                         slot = leg.slot_idx, error = %e,
                         "leg read failed"
                     );
-                    self.mark_failed(leg.slab_id, &e);
+                    if self.is_healable(&e) {
+                        heal = true;
+                    } else {
+                        self.mark_failed(leg.slab_id, &e);
+                    }
                     last = Some(e);
                 }
             }
@@ -2153,7 +2173,7 @@ impl ThinVolumeHandle {
             let i = (vext % data as u64) as usize;
             let src = &members[i][off as usize..off as usize + buf.len()];
             buf.copy_from_slice(src);
-            return Ok(());
+            return Ok(false);
         }
         Err(last.unwrap_or_else(|| {
             DriveError::Other(anyhow::anyhow!(
@@ -2704,14 +2724,40 @@ impl ThinVolumeHandle {
             (locs, gem.lookup_parity(self.id, stripe).cloned())
         };
         let mut members: Vec<Option<Vec<u8>>> = Vec::with_capacity(width);
+        let mut healed = false;
         for (i, loc) in locs.iter().enumerate() {
-            match loc {
-                None => members.push(Some(vec![0u8; self.slot_size as usize])),
-                Some(l) => members.push(
-                    self.read_full_with_cache(stripe * width as u64 + i as u64, l, use_cache)
-                        .await,
-                ),
+            let Some(loc) = loc else {
+                members.push(Some(vec![0u8; self.slot_size as usize]));
+                continue;
+            };
+            let mut got = None;
+            for leg in self.usable_legs(loc, stripe * width as u64 + i as u64) {
+                let mut data = vec![0u8; self.slot_size as usize];
+                let mut r = self.read_leg_with_cache(leg, 0, &mut data, use_cache).await;
+                if r.as_ref().is_err_and(|e| self.is_healable(e)) {
+                    // A bad block, put right from the rest of the stripe
+                    // (#869): every caller holds its lock and its fence.
+                    if !healed {
+                        self.heal_stripe_locked(stripe, width).await;
+                        healed = true;
+                    }
+                    if self.is_failed(leg.slab_id) {
+                        continue;
+                    }
+                    r = self.read_leg_with_cache(leg, 0, &mut data, false).await;
+                }
+                match r {
+                    Ok(()) => {
+                        got = Some(data);
+                        break;
+                    }
+                    // Still bad: the parity does not give back what its
+                    // checksum says, so it is not to be believed here either.
+                    Err(e @ DriveError::Checksum { .. }) => return Err(e),
+                    Err(e) => self.mark_failed(leg.slab_id, &e),
+                }
             }
+            members.push(got);
         }
         if members.iter().all(|m| m.is_some()) {
             return Ok(members.into_iter().map(|m| m.unwrap()).collect());
@@ -2844,8 +2890,9 @@ impl ThinVolumeHandle {
         member_idx: usize,
         off: u64,
         delta: &[u8],
-    ) -> DriveResult<()> {
+    ) -> DriveResult<bool> {
         let mut wrote = 0usize;
+        let mut skipped = false;
         let parity = group.legs.len() as u8;
         for (i, leg) in group.legs.iter().enumerate() {
             if self.is_failed(leg.slab_id) {
@@ -2861,11 +2908,54 @@ impl ThinVolumeHandle {
             .await;
             match r {
                 Ok(()) => wrote += 1,
+                // Some of its blocks are bad (#869). The rest must follow the
+                // data, or they would be wrong with a good checksum; the bad
+                // ones stay bad, and are computed again.
+                Err(DriveError::Checksum { .. }) => {
+                    match self.update_parity_by_block(*leg, parity, i, member_idx, off, delta).await {
+                        Ok(()) => {
+                            wrote += 1;
+                            skipped = true;
+                        }
+                        Err(e) => self.mark_failed(leg.slab_id, &e),
+                    }
+                }
                 Err(e) => self.mark_failed(leg.slab_id, &e),
             }
         }
         if wrote == 0 && !group.legs.is_empty() {
             tracing::warn!(volume = %self.id, "stripe parity could not be updated on any leg — stripe is unprotected until resync");
+        }
+        Ok(skipped)
+    }
+
+    /// [`update_parity`](Self::update_parity) of one leg, a block at a time,
+    /// passing over the blocks whose checksum does not match.
+    async fn update_parity_by_block(
+        &self,
+        leg: Leg,
+        parity: u8,
+        leg_idx: usize,
+        member_idx: usize,
+        off: u64,
+        delta: &[u8],
+    ) -> DriveResult<()> {
+        const BLOCK: u64 = crate::drive::sums::BLOCK;
+        let end = off + delta.len() as u64;
+        let mut at = off;
+        while at < end {
+            let next = ((at / BLOCK + 1) * BLOCK).min(end);
+            let part = &delta[(at - off) as usize..(next - off) as usize];
+            let mut cur = vec![0u8; part.len()];
+            match self.read_leg_with_cache(leg, at, &mut cur, false).await {
+                Ok(()) => {
+                    stripe::apply_delta_leg(&mut cur, parity, leg_idx, member_idx, part);
+                    self.write_leg(leg, at, &cur).await?;
+                }
+                Err(DriveError::Checksum { .. }) => {}
+                Err(e) => return Err(e),
+            }
+            at = next;
         }
         Ok(())
     }
@@ -2922,13 +3012,22 @@ impl ThinVolumeHandle {
                 let mut old = vec![0u8; buf.len()];
                 let leg = self.usable_legs(l, vext).into_iter().next();
                 let read_ok = match leg {
-                    Some(leg) => match self.read_leg(leg, off, &mut old).await {
-                        Ok(()) => true,
-                        Err(e) => {
-                            self.mark_failed(leg.slab_id, &e);
-                            false
+                    Some(leg) => {
+                        let mut r = self.read_leg(leg, off, &mut old).await;
+                        if r.as_ref().is_err_and(|e| self.is_healable(e)) {
+                            self.heal_stripe_locked(stripe, width).await;
+                            if !self.is_failed(leg.slab_id) {
+                                r = self.read_leg_with_cache(leg, off, &mut old, false).await;
+                            }
                         }
-                    },
+                        match r {
+                            Ok(()) => true,
+                            Err(e) => {
+                                self.mark_failed(leg.slab_id, &e);
+                                false
+                            }
+                        }
+                    }
                     None => false,
                 };
                 if read_ok {
@@ -3018,7 +3117,12 @@ impl ThinVolumeHandle {
         let mut delta = old_range;
         stripe::xor_into(&mut delta, buf);
         match group {
-            Some(g) if g.ref_count == 1 => self.update_parity(&g, member_idx, off, &delta).await,
+            Some(g) if g.ref_count == 1 => {
+                if self.update_parity(&g, member_idx, off, &delta).await? {
+                    self.heal_stripe_locked(stripe, width).await;
+                }
+                Ok(())
+            }
             other => {
                 let members = self.assemble_stripe(stripe, width).await?;
                 self.cow_parity_group(stripe, width, parity, policy, other.as_ref(), &members)
@@ -3130,7 +3234,9 @@ impl ThinVolumeHandle {
                 self.finish_frees(fins).await;
                 Ok(())
             }
-            Some(g) if g.ref_count == 1 => self.update_parity(&g, member_idx, 0, &old).await,
+            // A bad parity block passed over stays bad by its checksum, and is
+            // computed again when it is next read (#869).
+            Some(g) if g.ref_count == 1 => self.update_parity(&g, member_idx, 0, &old).await.map(|_| ()),
             Some(g) => {
                 let mut members = members;
                 members[member_idx] = vec![0u8; self.slot_size as usize];
@@ -4393,20 +4499,37 @@ impl ThinVolumeHandle {
             }
 
             // Look up extent in GEM, its slots fenced against a move (#239)
-            let (location, _held) = self.fenced_lookup(vext_idx).await;
+            let (location, held) = self.fenced_lookup(vext_idx).await;
 
             match location {
                 Some(loc) => {
                     // Still read from the appliance: moved first (#411).
                     crate::flowhot::note(&loc);
-                    self.read_extent(
-                        vext_idx,
-                        &loc,
-                        off_in_slot,
-                        &mut buf[buf_start..buf_end],
-                        use_cache,
-                    )
-                    .await?;
+                    let part = &mut buf[buf_start..buf_end];
+                    let r = self.read_extent(vext_idx, &loc, off_in_slot, part, use_cache).await;
+                    drop(held);
+                    let heal = match &r {
+                        Ok(heal) => *heal,
+                        Err(e) => self.is_healable(e),
+                    };
+                    if heal {
+                        // The extent's lock is taken before its fence, so
+                        // the fence is let go first (#869).
+                        self.heal_extent(vext_idx).await;
+                    }
+                    if let Err(e) = r {
+                        if !heal {
+                            return Err(e);
+                        }
+                        // Every leg had a bad block, not the same one.
+                        let (location, _held) = self.fenced_lookup(vext_idx).await;
+                        match location {
+                            Some(loc) => {
+                                self.read_extent(vext_idx, &loc, off_in_slot, part, use_cache).await?;
+                            }
+                            None => part.fill(0),
+                        }
+                    }
                 }
                 None => {
                     // Unallocated — return zeros

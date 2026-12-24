@@ -54,6 +54,9 @@ pub struct StormBlockConfig {
     /// The metadata format new slabs are written in (#158).
     #[serde(default)]
     pub metadata: MetadataSection,
+    /// Per-block checksums (#869).
+    #[serde(default)]
+    pub checksums: ChecksumsSection,
     /// Pool admission (#152).
     #[serde(default)]
     pub capacity: CapacitySection,
@@ -362,6 +365,19 @@ pub struct MetadataSection {
     pub cache_mb: Option<u64>,
 }
 
+/// `[checksums]` (#869): a crc32c of every 4 KiB block of a slab's slots,
+/// kept in the slab, checked on every read. Checksums a slab has are always
+/// checked and kept.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChecksumsSection {
+    /// Make them, in free slots (~0.1 %), on the local format 2 slabs this
+    /// engine takes that have none. Off until no node can go back to an
+    /// engine from before #869: one frees those slots and writes without
+    /// them, which this one notices only once a slot is freed.
+    pub create: bool,
+}
+
 /// `[erase]` (#286): a freed slot is overwritten before it is reused.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -618,6 +634,7 @@ impl Default for StormBlockConfig {
             serve: ServeSection::default(),
             erase: EraseConfig::default(),
             metadata: MetadataSection::default(),
+            checksums: ChecksumsSection::default(),
             capacity: CapacitySection::default(),
             storage: StorageSection::default(),
             kernel: KernelSection::default(),
@@ -1333,6 +1350,7 @@ impl StormBlockConfig {
             crate::drive::slab::set_default_format(f);
             tracing::info!("new slabs are written in metadata format {f}");
         }
+        crate::drive::sums::set_create(config.checksums.create);
         if let Some([lo, hi]) = config.management.nvme_cntlid_range {
             anyhow::ensure!(
                 (1..=0xFFEF).contains(&lo) && (lo..=0xFFEF).contains(&hi),

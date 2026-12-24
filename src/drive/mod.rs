@@ -37,6 +37,7 @@ pub mod nvmeof_dev;
 pub mod slab;
 pub mod slab_registry;
 pub mod slottable;
+pub mod sums;
 pub mod uevent;
 #[cfg(target_os = "linux")]
 pub mod ublk;
@@ -127,6 +128,11 @@ pub enum DriveError {
     /// one whose access is read-only. Targets answer "write protected", so an
     /// initiator can tell a setting from a fault.
     ReadOnly(String),
+    /// The drive answered, and `blocks` of the 4 KiB blocks it returned do
+    /// not match their checksums (#869), the first at `offset` on the slab's
+    /// device. The block is bad, not the drive: another copy or the parity
+    /// says what it should be.
+    Checksum { offset: u64, blocks: u64 },
     DeviceNotReady,
     Other(anyhow::Error),
 }
@@ -208,7 +214,8 @@ impl DriveError {
             | DriveError::OutOfRange { .. }
             | DriveError::BufferTooSmall { .. }
             | DriveError::NoSpace(_)
-            | DriveError::ReadOnly(_) => false,
+            | DriveError::ReadOnly(_)
+            | DriveError::Checksum { .. } => false,
             _ => true,
         }
     }
@@ -230,6 +237,9 @@ impl fmt::Display for DriveError {
             }
             DriveError::NoSpace(what) => write!(f, "no space: {what}"),
             DriveError::ReadOnly(why) => write!(f, "read-only: {why}"),
+            DriveError::Checksum { offset, blocks } => {
+                write!(f, "checksum mismatch: {blocks} block(s) read wrong, the first at {offset}")
+            }
             DriveError::DeviceNotReady => write!(f, "device not ready"),
             DriveError::Other(e) => write!(f, "{e}"),
         }

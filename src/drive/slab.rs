@@ -353,6 +353,11 @@ struct SlabHeader {
     /// 168..184 (nil = not moved); covered by the v2 checksum, ignored by an
     /// older engine.
     moved_to: Uuid,
+    /// The slot the slab's checksums begin in, plus one, and their id (#869,
+    /// `drive::sums`). Format 2 only, at bytes 184..200 (0 = none). An older
+    /// engine ignores them and drops them when it writes the header.
+    sums_slot: u64,
+    sums_id: u64,
     #[allow(dead_code)]
     checksum: u32,
     /// [`SLAB_VERSION`] or [`SLAB_VERSION_2`].
@@ -392,6 +397,8 @@ impl SlabHeader {
             buf[144..152].copy_from_slice(&span.to_le_bytes());
             buf[152..168].copy_from_slice(self.partner.as_bytes());
             buf[168..184].copy_from_slice(self.moved_to.as_bytes());
+            buf[184..192].copy_from_slice(&self.sums_slot.to_le_bytes());
+            buf[192..200].copy_from_slice(&self.sums_id.to_le_bytes());
             let crc = Self::crc_v2(&buf);
             buf[124..128].copy_from_slice(&crc.to_le_bytes());
             return buf;
@@ -479,6 +486,15 @@ impl SlabHeader {
             Uuid::nil()
         };
 
+        let (sums_slot, sums_id) = if version == SLAB_VERSION_2 {
+            (
+                u64::from_le_bytes(data[184..192].try_into().unwrap()),
+                u64::from_le_bytes(data[192..200].try_into().unwrap()),
+            )
+        } else {
+            (0, 0)
+        };
+
         Ok(SlabHeader {
             slab_uuid,
             device_uuid,
@@ -499,6 +515,8 @@ impl SlabHeader {
             span,
             partner,
             moved_to,
+            sums_slot,
+            sums_id,
             checksum: stored_crc,
             version,
         })
@@ -738,7 +756,12 @@ async fn commit_step(c: &Commit, device: &Arc<dyn BlockDevice>, mut header: Slab
 pub struct Slab {
     pub id: SlabId,
     header: SlabHeader,
+    /// The drive, or [`Summed`](super::sums::Summed) over it.
     device: Arc<dyn BlockDevice>,
+    /// The slab's checksums (#869), when it has them: `device` itself.
+    sums: Option<Arc<super::sums::Summed>>,
+    /// The header on disk names checksums that are not to be used.
+    sums_stale: bool,
     tier: StorageTier,
     /// Free slots, with a per-chunk summary so first-fit does not scan
     /// every bit (#145).
@@ -1190,11 +1213,14 @@ pub struct ViewSource {
     total: u64,
     pending: Arc<std::sync::Mutex<Pending>>,
     opened_view: Arc<std::sync::Mutex<Option<(u64, Vec<(u64, Slot)>)>>>,
+    sums: Option<Arc<super::sums::Summed>>,
 }
 
 impl ViewSource {
     /// Every slot not free, as the engine has it now: the device's table
-    /// with the entries changed in memory applied.
+    /// with the entries changed in memory applied. Not the slots that hold
+    /// the slab's checksums (#869): they are no volume's, and nothing that
+    /// reads the table may move or free them.
     pub async fn read(&self) -> DriveResult<Vec<(u64, Slot)>> {
         let opened = self.opened_view.lock().unwrap_or_else(|e| e.into_inner()).take();
         let entries = match opened {
@@ -1210,6 +1236,9 @@ impl ViewSource {
             } else {
                 map.remove(idx);
             }
+        }
+        if let Some(s) = &self.sums {
+            map.retain(|idx, slot| slot.volume_id.0 != super::sums::OWNER || !s.layout().holds(*idx));
         }
         Ok(map.into_iter().collect())
     }
@@ -1417,7 +1446,7 @@ impl Slab {
             table_capacity: table_capacity.max(total_slots),
             table_room: table_capacity.max(total_slots),
             span: total_slots,
-            partner: Uuid::nil(), moved_to: Uuid::nil(),
+            partner: Uuid::nil(), moved_to: Uuid::nil(), sums_slot: 0, sums_id: 0,
             checksum: 0,
             version: if opts.version == SLAB_VERSION_2 { SLAB_VERSION_2 } else { SLAB_VERSION },
         };
@@ -1475,6 +1504,8 @@ impl Slab {
             id,
             header,
             device,
+            sums: None,
+            sums_stale: false,
             tier,
             free_bitmap,
             table,
@@ -1494,7 +1525,7 @@ impl Slab {
         // Read header
         let mut header_buf = vec![0u8; HEADER_SIZE as usize];
         device.read(0, &mut header_buf).await?;
-        let header = SlabHeader::from_bytes(&header_buf)?;
+        let mut header = SlabHeader::from_bytes(&header_buf)?;
 
         // The committed part of the table only (#363): entries past it were
         // never written.
@@ -1515,6 +1546,7 @@ impl Slab {
         let mut used = 0u64;
         let mut opened = Vec::new();
         let mut cacheable = true;
+        let mut sums_slots: HashSet<u64> = HashSet::new();
         table.scan_with(total_slots as u64, |i, slot| {
             let i = i as usize;
             if i >= total_slots {
@@ -1522,6 +1554,9 @@ impl Slab {
             }
             free_bitmap.set(i, false);
             used += 1;
+            if slot.volume_id.0 == super::sums::OWNER && slot.state.is_owned() {
+                sums_slots.insert(i as u64);
+            }
             if slot.state == SlotState::Erasing {
                 // An erase a stop or a power cut interrupted: resumed (#286).
                 let level = super::erase::EraseLevel::from_code(slot.ref_count);
@@ -1540,6 +1575,35 @@ impl Slab {
         let free_count = total_slots as u64 - used;
         let opened_epoch = table.epoch();
 
+        // The slab's checksums (#869): only while every slot they are in is
+        // still theirs. An engine from before them frees those slots (nothing
+        // maps them) and writes data without them.
+        let mut sums = None;
+        let mut sums_stale = false;
+        if header.sums_slot != 0 {
+            let first = header.sums_slot - 1;
+            let layout = if sums_slots.contains(&first) {
+                super::sums::Layout::read(device.as_ref(), first, header.sums_id, header.slot_size, header.data_offset).await?
+            } else {
+                None
+            };
+            match layout {
+                Some(l) if l.runs.iter().all(|(at, n)| (*at..at + n).all(|s| sums_slots.contains(&s))) => {
+                    sums = Some(Arc::new(super::sums::Summed::open(device.clone(), l).await?));
+                }
+                _ => {
+                    tracing::warn!(slab = %header.slab_uuid, "the slab's checksums are not whole (an older engine ran, or their directory is lost): not used");
+                    header.sums_slot = 0;
+                    header.sums_id = 0;
+                    sums_stale = true;
+                }
+            }
+        }
+        let device: Arc<dyn BlockDevice> = match &sums {
+            Some(s) => s.clone(),
+            None => device,
+        };
+
         let id = SlabId(header.slab_uuid);
         let tier = header.tier;
 
@@ -1547,6 +1611,8 @@ impl Slab {
             id,
             header,
             device,
+            sums,
+            sums_stale,
             tier,
             free_bitmap,
             table,
@@ -1559,6 +1625,102 @@ impl Slab {
             erase_now: None,
             retired_for_erase: 0,
         })
+    }
+
+    /// The slab's checksums (#869), if it has them.
+    pub fn sums(&self) -> Option<&Arc<super::sums::Summed>> {
+        self.sums.as_ref()
+    }
+
+    /// Before the engine takes the slab, and only then (nothing may hold its
+    /// device yet): a header that names checksums not to be used is written
+    /// without them, and checksums are made where `[checksums] create` says
+    /// so. The slab serves either way.
+    pub async fn prepare_sums(&mut self) {
+        if self.sums_stale {
+            if let Err(e) = self.name_sums(0, 0).await {
+                tracing::warn!(slab = %self.id, "the header still names checksums that are not used: {e}");
+            } else {
+                self.sums_stale = false;
+            }
+        }
+        use super::DriveType::{Emulated, Iscsi, NvmeTcp};
+        let local = !matches!(self.device.device_type(), NvmeTcp | Iscsi | Emulated);
+        if self.sums.is_none() && !self.sums_stale && local && super::sums::create() {
+            match self.make_sums().await {
+                Ok(()) => tracing::info!(slab = %self.id, "checksums made: every block written from now on is checked when read"),
+                Err(e) => tracing::warn!(slab = %self.id, "no checksums on this slab: {e}"),
+            }
+        }
+    }
+
+    /// Give this slab checksums (#869), in slots of its own that are free.
+    /// What is on it already has none until it is written, or scrubbed with
+    /// its copies equal. Nothing may hold the slab's device yet.
+    pub async fn make_sums(&mut self) -> DriveResult<()> {
+        use super::sums::{Layout, Summed, BLOCK, OWNER};
+        let refuse = |why: String| Err(DriveError::Other(anyhow::anyhow!(why)));
+        if self.sums.is_some() {
+            return Ok(());
+        }
+        let slot_size = self.header.slot_size;
+        if self.header.version != SLAB_VERSION_2 {
+            return refuse("the slab is format 1, its header has no room to name them".into());
+        }
+        if slot_size % BLOCK != 0 || self.header.data_offset % BLOCK != 0 {
+            return refuse(format!("{slot_size}-byte slots are not whole 4 KiB blocks"));
+        }
+        let covered = self.total_slots();
+        let need = Layout::slots_needed(covered, slot_size);
+        if self.free_slots() < need * 4 {
+            return refuse(format!("they take {need} slots and {} are free", self.free_slots()));
+        }
+        let mut slots = Vec::with_capacity(need as usize);
+        let made = async {
+            for i in 0..need {
+                slots.push(self.allocate_deferred(VolumeId(OWNER), i, 1).await?);
+            }
+            let layout = Layout::new(rand::random::<u64>().max(1), slot_size, self.header.data_offset, covered, &slots);
+            layout.write_new(self.device.as_ref()).await?;
+            for s in &slots {
+                self.confirm(*s);
+            }
+            // The store, then its slots' entries, then the header that names
+            // it: a cut before the last leaves slots nothing maps, which the
+            // collector frees.
+            self.sync().await?;
+            let summed = Summed::open(self.device.clone(), layout.clone()).await?;
+            self.name_sums(layout.runs[0].0 + 1, layout.id).await?;
+            Ok(summed)
+        }
+        .await;
+        match made {
+            Ok(summed) => {
+                let summed = Arc::new(summed);
+                self.device = summed.clone();
+                self.sums = Some(summed);
+                Ok(())
+            }
+            Err(e) => {
+                for s in slots {
+                    let _ = self.free(s).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn name_sums(&mut self, slot: u64, id: u64) -> DriveResult<()> {
+        // With the step lock: a step writes the header too (#363).
+        let commit = self.commit.clone();
+        let _g = commit.lock.lock().await;
+        let mut h = self.header_now();
+        h.sums_slot = slot;
+        h.sums_id = id;
+        super::write_exact(self.device.as_ref(), 0, &h.to_bytes()).await?;
+        self.device.flush().await?;
+        self.header = h;
+        Ok(())
     }
 
     /// Allocate a slot for a volume's virtual extent.
@@ -2515,6 +2677,7 @@ impl Slab {
             total: self.commit.committed(),
             pending: self.pending.clone(),
             opened_view: self.opened_view.clone(),
+            sums: self.sums.clone(),
         }
     }
 
@@ -2900,9 +3063,11 @@ impl Slab {
         self.free_count + (p.freeing.len() + p.released.len()) as u64 + beyond
     }
 
-    /// Number of allocated slots.
+    /// Number of allocated slots, without those that hold the slab's
+    /// checksums.
     pub fn allocated_slots(&self) -> u64 {
-        self.total_slots().saturating_sub(self.free_slots())
+        let own = self.sums.as_ref().map(|s| s.layout().slots()).unwrap_or(0);
+        self.total_slots().saturating_sub(self.free_slots()).saturating_sub(own)
     }
 
     /// Get a reference to the underlying device.
@@ -3366,7 +3531,7 @@ mod tests {
             slab_uuid: Uuid::new_v4(), device_uuid: Uuid::new_v4(), slot_size: 1 << 20,
             total_slots: 100, free_slots: 100, data_offset: 1 << 20, table_offset: 4096,
             create_time: 1, update_time: 1, tier: StorageTier::Hot, flags: 0,
-            role: SlabRole::Data, meta_offset: 0, meta_size: 0, table_capacity: 100, table_room: 100, span: 100, partner: Uuid::nil(), moved_to: Uuid::nil(), checksum: 0, version: 1,
+            role: SlabRole::Data, meta_offset: 0, meta_size: 0, table_capacity: 100, table_room: 100, span: 100, partner: Uuid::nil(), moved_to: Uuid::nil(), sums_slot: 0, sums_id: 0, checksum: 0, version: 1,
         };
         let b = h.to_bytes();
         assert_eq!(&b[120..124], &[0, 0, 0, 0], "no room beyond total_slots writes zero");
@@ -4458,7 +4623,7 @@ mod tests {
             table_capacity: 0,
             table_room: 0,
             span: 0,
-            partner: Uuid::nil(), moved_to: Uuid::nil(),
+            partner: Uuid::nil(), moved_to: Uuid::nil(), sums_slot: 0, sums_id: 0,
             checksum: 0,
             version: 1,
         };
@@ -4497,7 +4662,7 @@ mod tests {
             table_capacity: 0,
             table_room: 0,
             span: 0,
-            partner: Uuid::nil(), moved_to: Uuid::nil(),
+            partner: Uuid::nil(), moved_to: Uuid::nil(), sums_slot: 0, sums_id: 0,
             checksum: 0,
             version: 1,
         };

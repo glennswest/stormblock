@@ -389,6 +389,11 @@ async fn refresh_capacity_gauges(state: &crate::mgmt::AppState) {
             .set(allocated_bytes as f64);
         metrics::gauge!("stormblock_slab_free_bytes", "slab" => slab_id.clone(), "tier" => tier)
             .set(free_bytes as f64);
+        if let Some(s) = slab.sums().map(|s| s.stats()) {
+            metrics::gauge!("stormblock_checksum_covered_bytes", "slab" => slab_id.clone()).set(s.covered_bytes as f64);
+            metrics::gauge!("stormblock_checksum_suspect_regions", "slab" => slab_id.clone()).set(s.suspect_regions as f64);
+            metrics::gauge!("stormblock_checksum_bad_pages", "slab" => slab_id.clone()).set(s.bad_pages as f64);
+        }
         // A remote slab's NVMe/TCP paths (#450): what each has carried.
         for p in slab.device().fabric_paths() {
             let iface = p.interface.clone().unwrap_or_else(|| "route".into());

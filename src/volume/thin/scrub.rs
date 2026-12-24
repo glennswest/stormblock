@@ -1,8 +1,14 @@
 //! Scrub one volume (#160): read every leg of every extent and every
 //! stripe's parity, and say what disagrees.
 //!
-//! There are no per-block checksums, so when copies disagree nothing can say
-//! which is right. What repairs it, as decided on #160 (option (c) with (a)):
+//! On a slab with checksums (#869) every block read is checked first: a bad
+//! one is written again from another copy or the parity, whatever the layout,
+//! and a block with a checksum is believed over one without. Copies that
+//! agree give the blocks that have none theirs.
+//!
+//! Where nothing has a checksum, or all have one and still disagree, nothing
+//! can say which is right. What repairs it then, as decided on #160 (option
+//! (c) with (a)):
 //! - **`mirror:3` and up:** the copy a strict majority of the legs agree on
 //!   is written over the odd ones.
 //! - **`mirror:2`** (or a wider mirror with no majority, or with legs failed
@@ -10,8 +16,8 @@
 //!   leg of their choosing ([`ThinVolumeHandle::repair_extent_from`]).
 //! - **Parity:** reported, and rewritten from the data only when asked.
 //!
-//! A sealed volume is inspected but never repaired: its recorded content
-//! cannot be replaced by a vote or an operator-selected leg (#828).
+//! A sealed volume is never repaired by a vote or an operator-selected leg
+//! (#828), only by the bytes its checksums say were there.
 //!
 //! Each extent (or stripe) is checked under its lock and its slots' fence,
 //! as a write takes them, so a write in flight never reads as a mismatch.
@@ -43,7 +49,7 @@ impl Default for ScrubOptions {
 /// One thing a scrub found.
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct ScrubFinding {
-    /// `mirror`, `parity` or `unreadable`.
+    /// `mirror`, `parity`, `block` or `unreadable`.
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub extent: Option<u64>,
@@ -71,6 +77,19 @@ pub struct ScrubReport {
     /// Legs that would not read (marked failed for the volume, as a read
     /// marks them, so the rebuild queue takes them).
     pub unreadable: u64,
+    /// Blocks that did not read or did not match their checksum (#869), on
+    /// any copy, data or parity.
+    #[serde(default)]
+    pub blocks_bad: u64,
+    /// Of those, written again from another copy or the parity.
+    #[serde(default)]
+    pub blocks_healed: u64,
+    /// Of those, the ones nothing gives back: reads of them fail.
+    #[serde(default)]
+    pub blocks_lost: u64,
+    /// Blocks that had no checksum and were given one, their copies equal.
+    #[serde(default)]
+    pub blocks_learned: u64,
     pub findings: Vec<ScrubFinding>,
     pub cancelled: bool,
     pub seconds: f64,
@@ -82,8 +101,28 @@ impl ScrubReport {
             self.findings.push(f);
         }
     }
+    /// What healing one leg did.
+    fn block(&mut self, extent: Option<u64>, stripe: Option<u64>, leg: &Leg, h: heal::Healed) {
+        if h == heal::Healed::default() {
+            return;
+        }
+        self.blocks_bad += h.bad;
+        self.blocks_healed += h.healed;
+        self.blocks_lost += h.lost;
+        let from = if stripe.is_some() { "the rest of the stripe" } else { "another copy" };
+        self.find(ScrubFinding {
+            kind: "block".into(),
+            extent,
+            stripe,
+            legs: vec![leg_name(leg)],
+            action: match h.bad - h.healed {
+                0 => format!("repaired: {} bad block(s) written again from {from}", h.healed),
+                left => format!("reported: {} bad block(s), {} written again from {from}, {left} not", h.bad, h.healed),
+            },
+        });
+    }
     pub fn clean(&self) -> bool {
-        self.mirror_mismatches == 0 && self.parity_mismatches == 0 && self.unreadable == 0
+        self.mirror_mismatches == 0 && self.parity_mismatches == 0 && self.unreadable == 0 && self.blocks_bad == 0
     }
 }
 
@@ -154,7 +193,7 @@ impl ThinVolumeHandle {
     }
 
     /// Make the bytes just written to `leg` durable.
-    async fn flush_leg(&self, leg: Leg) -> DriveResult<()> {
+    pub(super) async fn flush_leg(&self, leg: Leg) -> DriveResult<()> {
         let (dev, _) = self.leg_io(leg, 0).await?;
         dev.flush().await
     }
@@ -174,11 +213,20 @@ impl ThinVolumeHandle {
         let mut copies: Vec<(Leg, Vec<u8>)> = Vec::with_capacity(legs.len());
         for leg in legs {
             let mut buf = vec![0u8; self.slot_size as usize];
-            match self.read_leg_with_cache(leg, 0, &mut buf, false).await {
+            let mut r = self.read_leg_with_cache(leg, 0, &mut buf, false).await;
+            if r.as_ref().is_err_and(|e| self.is_healable(e)) {
+                let others = loc.legs().filter(|l| *l != leg).collect();
+                let h = self.heal_leg(leg, &heal::Source::Mirror(others)).await;
+                report.block(Some(vext), None, &leg, h);
+                r = self.read_leg_with_cache(leg, 0, &mut buf, false).await;
+            }
+            match r {
                 Ok(()) => {
                     report.bytes += self.slot_size;
                     copies.push((leg, buf));
                 }
+                // Counted and said above.
+                Err(DriveError::Checksum { .. }) => {}
                 Err(e) => {
                     report.unreadable += 1;
                     self.mark_failed(leg.slab_id, &e);
@@ -195,6 +243,9 @@ impl ThinVolumeHandle {
         if copies.len() < 2 {
             return;
         }
+        if !self.is_sealed() && copies.iter().any(|c| c.1 != copies[0].1) {
+            self.believe_checksums(vext, &mut copies, report).await;
+        }
         // Group the legs by their bytes.
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for i in 0..copies.len() {
@@ -204,6 +255,9 @@ impl ThinVolumeHandle {
             }
         }
         if groups.len() == 1 {
+            for (leg, data) in &copies {
+                report.blocks_learned += self.learn_leg(*leg, data).await;
+            }
             return;
         }
         report.mirror_mismatches += 1;
@@ -273,7 +327,38 @@ impl ThinVolumeHandle {
         let group = { self.gem.read().await.lookup_parity(self.id, stripe).cloned() };
         let Some(g) = group else { return };
         report.stripes += 1;
-        let members = match self.assemble_stripe_with_cache(stripe, width, false).await {
+        // Every leg read, its bad blocks put right on the way.
+        let mut held: HashMap<Leg, Vec<u8>> = HashMap::new();
+        let legs = self.stripe_legs(stripe, width).await;
+        let targets = legs.members.iter().enumerate().filter_map(|(i, l)| l.map(|l| (l, heal::Target::Member(i))))
+            .chain(legs.parity.iter().enumerate().map(|(i, l)| (*l, heal::Target::Parity(i))));
+        for (leg, target) in targets {
+            if self.is_failed(leg.slab_id) {
+                continue;
+            }
+            let mut buf = vec![0u8; self.slot_size as usize];
+            let mut r = self.read_leg_with_cache(leg, 0, &mut buf, false).await;
+            if r.as_ref().is_err_and(|e| self.is_healable(e)) {
+                let h = self.heal_leg(leg, &heal::Source::Stripe(legs.clone(), target)).await;
+                report.block(None, Some(stripe), &leg, h);
+                r = self.read_leg_with_cache(leg, 0, &mut buf, false).await;
+            }
+            if r.is_ok() {
+                held.insert(leg, buf);
+            }
+        }
+        // What did not read is rebuilt, or said, by the assembly.
+        let read: Option<Vec<Vec<u8>>> = legs.members.iter()
+            .map(|l| match l {
+                None => Some(vec![0u8; self.slot_size as usize]),
+                Some(l) => held.remove(l),
+            })
+            .collect();
+        let members = match read {
+            Some(m) => Ok(m),
+            None => self.assemble_stripe_with_cache(stripe, width, false).await,
+        };
+        let members = match members {
             Ok(m) => m,
             Err(e) => {
                 report.unreadable += 1;
@@ -284,12 +369,22 @@ impl ThinVolumeHandle {
         report.bytes += self.slot_size * width as u64;
         let refs: Vec<Option<&[u8]>> = members.iter().map(|m| Some(m.as_slice())).collect();
         let want = stripe::compute_parity(&refs, self.slot_size as usize, parity);
+        let mut whole = true;
         for (i, leg) in g.legs.iter().enumerate() {
             if self.is_failed(leg.slab_id) || i >= want.len() {
+                whole = false;
                 continue;
             }
-            let mut have = vec![0u8; self.slot_size as usize];
-            if let Err(e) = self.read_leg_with_cache(*leg, 0, &mut have, false).await {
+            let (have, r) = match held.remove(leg) {
+                Some(b) => (b, Ok(())),
+                None => {
+                    let mut b = vec![0u8; self.slot_size as usize];
+                    let r = self.read_leg_with_cache(*leg, 0, &mut b, false).await;
+                    (b, r)
+                }
+            };
+            if let Err(e) = r {
+                whole = false;
                 report.unreadable += 1;
                 self.mark_failed(leg.slab_id, &e);
                 report.find(ScrubFinding { kind: "unreadable".into(), extent: None, stripe: Some(stripe), legs: vec![leg_name(leg)], action: format!("reported: {e}") });
@@ -299,6 +394,7 @@ impl ThinVolumeHandle {
             if have == want[i] {
                 continue;
             }
+            whole = false;
             report.parity_mismatches += 1;
             let which = if i == 0 { "P" } else { "Q" };
             let action = if repair && self.is_sealed() {
@@ -319,6 +415,66 @@ impl ThinVolumeHandle {
             };
             tracing::warn!(volume = %self.id, stripe, which, "scrub: parity does not match its data; {action}");
             report.find(ScrubFinding { kind: "parity".into(), extent: None, stripe: Some(stripe), legs: vec![leg_name(leg)], action });
+        }
+        if whole {
+            for (leg, data) in legs.members.iter().zip(&members) {
+                if let Some(leg) = leg.filter(|l| !self.is_failed(l.slab_id)) {
+                    report.blocks_learned += self.learn_leg(leg, data).await;
+                }
+            }
+            for (leg, data) in g.legs.iter().zip(&want) {
+                report.blocks_learned += self.learn_leg(*leg, data).await;
+            }
+        }
+    }
+
+    /// Copies that disagree, where one has a checksum it matches and another
+    /// has none: the one with it is right, and written over the other (#869).
+    async fn believe_checksums(&self, vext: u64, copies: &mut [(Leg, Vec<u8>)], report: &mut ScrubReport) {
+        const BLOCK: usize = crate::drive::sums::BLOCK as usize;
+        let mut sums = Vec::with_capacity(copies.len());
+        for (leg, _) in copies.iter() {
+            sums.push(self.leg_sums(*leg).await);
+        }
+        let mut done: HashMap<Leg, heal::Healed> = HashMap::new();
+        for at in (0..self.slot_size as usize).step_by(BLOCK) {
+            let r = at..(at + BLOCK).min(self.slot_size as usize);
+            if copies.iter().all(|c| c.1[r.clone()] == copies[0].1[r.clone()]) {
+                continue;
+            }
+            let mut known = Vec::with_capacity(copies.len());
+            for s in &sums {
+                known.push(match s {
+                    Some((s, base)) => s.expected(base + at as u64).await.is_some(),
+                    None => false,
+                });
+            }
+            let Some(right) = known.iter().position(|k| *k) else { continue };
+            let good = copies[right].1[r.clone()].to_vec();
+            if copies.iter().zip(&known).any(|(c, k)| *k && c.1[r.clone()] != good[..]) {
+                continue; // two checksums, two contents
+            }
+            for (i, k) in known.iter().enumerate() {
+                if *k || copies[i].1[r.clone()] == good[..] {
+                    continue;
+                }
+                let leg = copies[i].0;
+                let h = done.entry(leg).or_default();
+                h.bad += 1;
+                match self.write_leg(leg, at as u64, &good).await {
+                    Ok(()) => {
+                        copies[i].1[r.clone()].copy_from_slice(&good);
+                        h.healed += 1;
+                    }
+                    Err(e) => self.mark_failed(leg.slab_id, &e),
+                }
+            }
+        }
+        for (leg, h) in done {
+            if let Err(e) = self.flush_leg(leg).await {
+                self.mark_failed(leg.slab_id, &e);
+            }
+            report.block(Some(vext), None, &leg, h);
         }
     }
 

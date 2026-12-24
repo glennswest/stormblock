@@ -587,6 +587,7 @@ impl AppState {
     pub fn start_scrub(self: &Arc<Self>) {
         let s = self.scrubber.clone();
         s.spawn(self);
+        crate::scrub::spawn_sums_upkeep(&self.slab_registry);
         if self.config.scrub.enabled {
             tracing::info!(
                 "scrub: every redundant volume read once in {} day(s), at {} % of the drives' time",

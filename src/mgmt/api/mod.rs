@@ -207,6 +207,11 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         /// why. Open like `drive_links`; left out with no card.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         drive_errors: Vec<serde_json::Value>,
+        /// Each slab's checksums (#869): what they cover, regions not yet
+        /// settled after a stop, blocks read that did not match. Left out
+        /// when no slab has any.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        checksums: Vec<serde_json::Value>,
         /// The content read cache (#673): budget, bytes held, slots, hits,
         /// misses, hit ratio, bytes served, evicted, cuts for memory. Left
         /// out while it is off.
@@ -367,6 +372,13 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
     let storage_layout = super::storage_layout::report(slabs.as_ref());
     let drive_links = super::link::summary();
     let drive_errors = super::drive_errors::summary();
+    let checksums = state.slab_registry.read().await.iter()
+        .filter_map(|(id, s)| s.sums().map(|c| serde_json::json!({
+            "slab": id.0,
+            "data_bytes": s.total_slots() * s.slot_size(),
+            "sums": c.stats(),
+        })))
+        .collect();
     let fstemplates = {
         let ts = state.fstemplates.lock().await.templates.clone();
         templates_health(&ts, &state.volume_presence)
@@ -407,6 +419,7 @@ async fn health(axum::extract::State(state): axum::extract::State<Arc<AppState>>
         storage_layout,
         drive_links,
         drive_errors,
+        checksums,
         read_cache: crate::volume::read_cache::health(),
         broken_goldens: crate::fs::template::broken_goldens()
             .into_iter()

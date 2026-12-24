@@ -1978,7 +1978,8 @@ impl VolumeManager {
     }
 
     /// Register a pre-formatted slab directly.
-    pub async fn add_slab(&mut self, slab: Slab) {
+    pub async fn add_slab(&mut self, mut slab: Slab) {
+        slab.prepare_sums().await;
         let id = slab.slab_id();
         let mut reg = self.registry.write().await;
         reg.add(slab);
@@ -2009,7 +2010,7 @@ impl VolumeManager {
     pub async fn attach_slab(
         &mut self,
         array_id: RaidArrayId,
-        slab: Slab,
+        mut slab: Slab,
     ) -> Result<(), VolumeError> {
         // Another size is another pool (#156), where the records can say
         // each volume's size (format 2).
@@ -2020,6 +2021,7 @@ impl VolumeManager {
                 self.slot_size,
             )));
         }
+        slab.prepare_sums().await;
         let slab_id = slab.slab_id();
         {
             let mut reg = self.registry.write().await;
@@ -2190,7 +2192,8 @@ impl VolumeManager {
     /// Register an already formatted slab. The API's deferred persist writes
     /// its records after releasing the manager; callers can publish a catalog
     /// before building the immediate create response.
-    pub async fn attach_array_slab(&mut self, array_id: RaidArrayId, slab: Slab) -> Result<SlabId, VolumeError> {
+    pub async fn attach_array_slab(&mut self, array_id: RaidArrayId, mut slab: Slab) -> Result<SlabId, VolumeError> {
+        slab.prepare_sums().await;
         let slab_id = slab.slab_id();
         let dedicated = slab.is_dedicated();
         self.registry.write().await.add(slab);
@@ -2567,7 +2570,7 @@ impl VolumeManager {
     /// theirs; a WARN is kept for a volume that stays.
     pub async fn adopt_slabs_going(
         &mut self,
-        found: Vec<crate::drive::discover::FoundSlab>,
+        mut found: Vec<crate::drive::discover::FoundSlab>,
         going: &HashSet<VolumeId>,
     ) -> Result<AdoptReport, VolumeError> {
         let mut report = AdoptReport::default();
@@ -2579,6 +2582,14 @@ impl VolumeManager {
         // Slabs whose own metadata region should carry the record from now on.
         let mut adopted_meta: Vec<SlabId> = Vec::new();
         let any_size = self.records_any_size().await;
+        // Their checksums (#869), before anything holds their devices and
+        // with no lock held.
+        for f in &mut found {
+            let attached = self.registry.read().await.get(&f.slab.slab_id()).is_some();
+            if !attached && (f.slab.slot_size() == self.slot_size || any_size) {
+                f.slab.prepare_sums().await;
+            }
+        }
         {
             let mut reg = self.registry.write().await;
             for f in found {

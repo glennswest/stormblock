@@ -2418,6 +2418,8 @@ pub async fn run() -> anyhow::Result<()> {
         let flush = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let vm = state.volume_manager.lock().await;
             vm.persist().await;
+            drop(vm);
+            crate::scrub::settle_sums_for_stop(&state.slab_registry).await;
         });
         let ublk_count = ublk.len();
         let (flushed, stuck) = tokio::join!(flush, ublk.settle(std::time::Duration::from_secs(10)));
