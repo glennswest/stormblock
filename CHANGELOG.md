@@ -4,6 +4,12 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-24 (#869)
+- **feat:** #869 a crc32c of every 4 KiB block of a slab, kept in free slots of the slab (0.1 %, no reformat) and checked on every read. A bad block is known on any layout, `mirror:2` and `raid5` included: the read returns the right data from another leg or the stripe, and the bad block is written again. On a single copy the read fails instead of returning wrong bytes. Off by default: `[checksums] create = true` makes them, to be set only once no node can roll back to an engine from before this.
+- **feat:** #869 the scrub repairs a bad copy at `mirror:2` and a bad data or parity strip, and reports each (`kind: block`, `blocks_bad`, `blocks_healed`, `blocks_lost`). Copies that agree give data from before the checksums theirs.
+- **change:** #869 a block the drive cannot read (`EIO`, a PI check) on a redundant volume is written again from another copy instead of failing the whole slab, with or without checksums. The slab is still failed when the write does not take, or after 32 such blocks for one volume.
+- **feat:** #869 `/api/v1/health` `checksums`, and `/metrics` for mismatches, healed and lost blocks. `examples/checksum_cost.rs` measures the cost on a drive.
+
 ### 2026-12-24 (#822)
 - **test:** #822 passed on a fresh VM at `4aed6a2b`: `sh check.sh` (release compile, all-target Clippy, initramfs checks, 1,943 Rust tests with the handshake against the `openssl` command line, runtime tests) and `ci-nvme-hosts-verify.sh`, 24 checks with Linux 7.3.6 as the initiator: discovery with a secret, `nvme discover --tls` and `nvme connect --tls` through tlshd, and a round trip.
 - **feat:** #822 NVMe/TCP TLS 1.3 by pre-shared key, as target and as initiator, on the same port as the clear. `tls: true` on an attach, export, claim or `/serve/v1` export gives its host a key (`tls_psk`, `NVMeTLSkey-1:…`); from then on it is refused in the clear. The handshake is written on `ring` (rustls takes no external PSK): `psk_dhe_ke` with X25519, P-256 or P-384, AES-GCM, no certificates or resumption. Linux connects with `nvme connect --tls`.

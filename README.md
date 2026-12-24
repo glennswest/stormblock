@@ -568,6 +568,12 @@ is refused, firmware's boot excepted (#822); `boothost_host_nqn`
 (`10`): every redundant volume read in full once a period, at that share of
 the drives' time, paused while a flow-over runs (`docs/redundancy.md`).
 
+**`[checksums]`** (#869) — `create` (`false`): make a crc32c of every 4 KiB
+block, in free slots of each local format 2 slab that has none. A slab that
+has them is always checked on every read, and a bad block is written again
+from another copy or the parity. Leave it off while a node can roll back to a
+release from before #869 (`docs/durability.md`, "Checksums per block").
+
 **`[gc]`** — `enabled` (`true`), `interval_secs` (`600`), `confirm_passes`
 (`true`), `max_reclaim_per_pass` (`4096`), `dry_run` (`false`): the collector
 for slab slots no volume maps.
@@ -4052,11 +4058,13 @@ What earlier docs described and the code does not do, each with its issue:
 - **The StormFS shared-ring IPC server** (`drive/uring_server.rs`): built and
   tested, started by nothing; the counterpart of StormFS's client (#169).
   vhost-user-blk (#82) did not need it.
+- **Checksums per block** (#869): built, but not made on any slab by default
+  (`[checksums] create`) until every release a node could roll back to keeps
+  them. What they cost on a real drive is not measured yet.
 - **Erasure coding** (#159, v23.4.0): built (`ec:K+M`) but off by default
   (`[redundancy] erasure_coding`) until every release a node could roll back
   to refuses an unknown scheme; until then `ec:K+M` answers 409. Also not
-  built: a per-block checksum to tell which of two copies is right (#160's
-  option (b)), and the growth of a parity RAID set (#387). Grow of a RAID-1
+  built: the growth of a parity RAID set (#387). Grow of a RAID-1
   array (#318), live mirror (#295), array release (#296), multicast discovery
   (#104), a taken ublk device (#299), namespaces and quotas (#408) and
   release erase (#291) are on main since v23.1.0–v23.11.0.

@@ -397,6 +397,68 @@ tests run on.
     under writes and the refusals in `integration_in_place`; the real path,
     with a kill -9 and a restart, in `ci-ublk-qd-verify.sh`.
 
+22. **A checksum is never behind its data without the disk saying so**
+    (#869, `drive::sums`). A slab's checksums are written later than the data
+    they are of. So the region a write lands in (~64 MiB) is marked on disk,
+    and that flushed, before its first write, and is marked clean only after
+    its data and its checksums are flushed. After a cut a region still marked
+    is believed for what matches and worked out again for what does not; a
+    region not marked is checked as it stands. A FLUSH therefore writes no
+    checksums. Checked: 40 random runs with cuts in `drive::sums`
+    (`no_power_cut_makes_a_good_block_look_bad`).
+
+## Checksums per block (#869)
+
+A slab may carry a crc32c of every 4 KiB block of its slots. Every read
+through the engine is checked: a volume's I/O, a move, a rebuild, a copy, the
+scrub. They cover what T10 PI cannot, a write the drive acknowledged and
+never made, and drives without PI.
+
+**Where.** `Summed` (`src/drive/sums.rs`) is a device over the slab's drive.
+The checksums are in slots of the slab, taken from its free ones (4 bytes a
+block, 0.1 %), owned by a reserved id and named by the header (format 2,
+bytes 184..200). Nothing moves and nothing is reformatted. No reader of the
+slot table sees those slots, so nothing collects, moves or counts them. The
+coverage is the slab's size when they were made: a slab grown later is not
+checked past it (`covered_bytes` against `data_bytes` in health).
+
+**What has none.** A block written before the checksums were made reads
+unchecked until it is written, or until a scrub finds its copies equal and
+gives it one. An existing single-copy volume gets them only as it is
+written. A discarded block has none.
+
+**A bad block** is an error of that block (`DriveError::Checksum`), not of
+the drive: the slab is not marked failed. On a redundant volume it is written
+again (`src/volume/thin/heal.rs`) from another leg or from the stripe, and
+read back. The same is done for a block the drive cannot read (`EIO`, a PI
+check), on a slab with or without checksums; if the drive does not take the
+write, or 32 blocks of one slab have needed it for one volume since the
+engine started, the slab is marked failed as before. On a single copy the
+read fails, and so does a move of that slot, where the wrong bytes used to
+be returned.
+
+**Turning them on.** `[checksums] create = true` makes them on every local
+format 2 slab the engine takes that has none. It is **off**, because of going
+back: an engine from before #869 frees those slots, since no volume maps
+them, and writes data without them. When it has freed one, the next start
+sees that and uses none of the checksums. When it ran too briefly for that
+(its collector needs two passes, 10 minutes apart), nothing on disk says it
+wrote, and good blocks would read as bad. So: on only once no release a node
+can roll back to is older. Checksums a slab has are always kept and checked,
+whatever the setting.
+
+**Cost.** Memory: up to 64 MiB of checksums a slab
+(`STORMBLOCK_SUMS_CACHE_MB`), the checksums of about 64 GiB; a read past that
+reads a 4 KiB page first. The first write to a region takes a write and a
+flush. No ublk zero copy (#505) for volumes on such a slab: the engine must
+see the data. To measure on a drive that may be overwritten:
+`cargo run --release --example checksum_cost -- /dev/X 4096 --destroy`.
+
+**Seen in.** `/api/v1/health` (`checksums`), and on `/metrics`
+`stormblock_checksum_mismatches_total`, `stormblock_blocks_healed_total`,
+`stormblock_blocks_lost_total`, `stormblock_checksum_covered_bytes`,
+`_suspect_regions`, `_bad_pages`.
+
 ## T10 protection information (#389)
 
 A drive formatted with PI type 1 (stormdrive formats shelf drives 4096 + PI1
@@ -410,10 +472,10 @@ and volumes are 4096, so a 4Kn drive takes every request whole with no
 read-modify-write and a quarter of the commands of a 512 one. Checked in
 QEMU on scsi_debug PI drives at 4096 and at 512 (`ci-pi-verify.sh`).
 
-**How it fits with the engine's own checks.** The engine keeps **no
-per-block checksums**: a scrub compares mirror legs and parity (#160), a
-sealed volume has a whole-volume digest (#384), and a flow-over validates
-what it moved against its source (#412). PI is then the only per-block check
+**How it fits with the engine's own checks.** A scrub compares mirror
+legs and parity (#160), a sealed volume has a whole-volume digest (#384), and
+a flow-over validates what it moved against its source (#412). On a slab
+without checksums (#869, above; off by default) PI is the only per-block check
 on the path, and it covers what those cannot: a block corrupted between the
 kernel and the platter (the HBA, the cable, the drive's own memory), or a
 misdirected write landing on the wrong LBA. It does not cover the engine's

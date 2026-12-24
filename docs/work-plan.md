@@ -20,7 +20,7 @@
 
 **What reading the code changed (2026-12-24).**
 - `gc.rs` frees any slot no volume maps, whoever owns it, so an engine from before this frees checksum slots, and it writes data in place leaving no trace. So, as #580's extent runs: every engine from here keeps and checks checksums that are there, and *making* them (`[checksums] create`) is off until no node can roll back past it.
-- A node's data directory is RAM, so the dirty log is a bitmap in the slab's own checksum slots, a bit per 64 MiB (md's chunk), written and flushed before the first write to a clean region.
+- A node's data directory is RAM, so the dirty log is a bitmap in the slab's own checksum slots, a byte per ~64 MiB region, written and flushed before the first write to a clean region.
 - The checksums sit under the slab's device (`src/drive/sums.rs`, a `BlockDevice` over the drive), so moves, rebuilds, erases and copies are covered without a change to each.
 
 **Plan.**

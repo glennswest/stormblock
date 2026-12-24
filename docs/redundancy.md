@@ -414,8 +414,16 @@ stripe's data and parity of a parity volume, and says what disagrees. Each
 extent (or stripe) is read under its lock and its slots' fence, as a write
 takes them, so a write in flight never reads as a mismatch.
 
-There are no per-block checksums, so when copies disagree nothing can say
-which is right. What repairs it (owner's decision on #160, (c) with (a)):
+On a slab with checksums (#869, `docs/durability.md`; off by default) every
+block is checked as it is read. A bad one is written again from another leg or
+from the rest of its stripe and reported (`kind: block`; `blocks_bad`,
+`blocks_healed`, `blocks_lost`), at every layout, `mirror:2` and `raid5`
+included. Where legs disagree and only one has a checksum, that one is
+believed. Copies that agree give the blocks that have no checksum theirs
+(`blocks_learned`).
+
+Where no checksum settles it, nothing can say which copy is right. What
+repairs it then (owner's decision on #160, (c) with (a)):
 
 | volume | a mismatch is |
 |---|---|
@@ -423,13 +431,15 @@ which is right. What repairs it (owner's decision on #160, (c) with (a)):
 | `mirror:2`, or no majority (three versions), or legs failed down to two | reported, never guessed; an operator writes a chosen leg over the others: `POST /api/v1/volumes/{id}/scrub/repair {extent, from: <slab>}` (destructive) |
 | parity (`raid5`, `raid6`) | reported; rewritten from the data only when asked: `POST …/scrub/repair-parity` (destructive) |
 
-A sealed volume's scrub reports mismatches without rewriting any leg. Its
+A sealed volume's scrub reports mismatches without rewriting any leg, except
+a bad block whose right bytes its checksum confirms. Its
 mirror repair and parity repair endpoints refuse a sealed volume, and
 dirty-stripe verification leaves sealed parity unchanged. Unseal before a
 repair that would replace existing bytes. Rebuild can still add a missing leg.
 
-A leg that will not read is marked failed for the volume, as a read marks it,
-and reported; the rebuild queue takes it from there.
+A block a leg cannot read is written again the same way, with or without
+checksums. A leg that does not take it is marked failed for the volume, as a
+read marks it, and reported; the rebuild queue takes it from there.
 
 **When.** Every redundant volume once a week (`[scrub] period_days`, 7), one
 volume at a time, oldest pass first, throttled to a share of the drives' time
@@ -456,9 +466,8 @@ unless asked.
 - Erasure coding turned on by default (#159): built and off until every
   release a node could roll back to carries step 1 (the release side,
   decision C).
-- A checksum per slot or block (#160's option (b)): what would say which of
-  two copies is right. Worth building if a scrub reports real mismatches on
-  `mirror:2` volumes.
+- Checksums per block turned on by default (#869): built, and off until every
+  release a node could roll back to keeps them.
 - A restripe of a volume with live writers (it is offline).
 
 ## Whole-disk goldens: VM images, cloud images, ISOs
