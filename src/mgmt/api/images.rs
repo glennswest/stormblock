@@ -203,8 +203,8 @@ async fn allowed_out(state: &AppState, out: &Path, format: ImageFormat) -> Resul
                  ({format} converts from a raw image written beside its output)"
             ));
         }
-        if let Some(at) = crate::mgmt::ublk_export::mounted_at(&out.to_string_lossy()) {
-            return Err(format!("out {shown} is volume {volume}'s ublk device and is mounted on {at}"));
+        if let Some(why) = crate::mgmt::ublk_export::in_use(&out.to_string_lossy()) {
+            return Err(format!("out {shown} is volume {volume}'s ublk device and {why}"));
         }
         return Ok((out.to_path_buf(), true));
     }

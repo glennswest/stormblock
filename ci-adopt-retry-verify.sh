@@ -49,6 +49,8 @@
 #              incumbent has exited, is refused, naming the first's pid
 #   adopted-detach / handed-on  (#866) the successor detaches one of them,
 #              and hands the other on to its own successor
+#   detach-now  (#866) a detach the moment after a mount is refused, naming
+#              it, and the moment after the umount is taken
 #   volume-gone  (#866) an attached device whose volume is gone is left out,
 #              said; the node's root is served all the same
 #
@@ -475,6 +477,19 @@ case "$um|$a1|$g1|$h1|$a2" in
 *) r adopted-detach FAIL; log adopt-i /run/adopt-i.log 10
    for m in /proc/[0-9]*/mountinfo; do grep -q "$d1" $m 2>/dev/null && echo "LOG still mounted in ${m%/mountinfo}"; done ;;
 esac
+# 11b. A detach asks the kernel, not a mount table up to 2 s old: refused the
+#      moment after a mount, taken the moment after the umount.
+v4=$(mkvol 9099 '{"name":"ctr4","from_template":"ctrblank"}'); d4=$(attach 9099 $v4)
+bad=
+for i in 1 2 3; do
+    mount -t ext4 $d4 /mnt/c1; m1=$(del $v4/attach)
+    case "$m1" in *"is mounted at /mnt/c1"*"HTTP 409") ;; *) bad="$bad mounted: $m1;" ;; esac
+    umount /mnt/c1
+done
+m2=$(del $v4/attach)
+case "$m2" in *"HTTP 200") ;; *) bad="$bad unmounted: $m2;" ;; esac
+[ -z "$bad" ] && gone $d4 && r detach-now PASS || r detach-now "FAIL ($bad)"
+
 stormblock $tok adopt-ublk --api 127.0.0.1:9100 --data-dir /run/eng6 > /run/adopt-l.log 2>&1 &
 l1=$!
 wait $i1
@@ -524,7 +539,7 @@ timeout 780 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 4
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG|PS|WATCHDOG)|panick'
 
 for m in incumbent-serves retry standdown version timing give-up rerun refused version-refused sigterm-handover version-warn sigterm-capture memfd \
-         attached-recorded second-refused restart-refused attached-mounted attached-window adopted-detach handed-on volume-gone; do
+         attached-recorded second-refused restart-refused attached-mounted attached-window adopted-detach detach-now handed-on volume-gone; do
     tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi

@@ -3018,18 +3018,14 @@ async fn detach_volume(
     // unmounts first; this says where.
     let ublk_dev = state.ublk_exports.lock().await.device_path(&key);
     if let Some(dev) = ublk_dev {
-        if let Some(at) = crate::mgmt::ublk_export::mounted_at(&dev) {
-            return ApiError::conflict(format!(
-                "cannot detach volume {uuid}: {dev} is mounted at {at} — unmount it first"
-            ));
-        }
-        // A mount still being made is in no mount table yet (#502).
+        // Asked of the kernel (#502, #866), not of the kept mount table.
         let probe = dev.clone();
-        if tokio::task::spawn_blocking(move || crate::mgmt::ublk_export::claimed(&probe)).await.unwrap_or(false) {
-            return ApiError::conflict(format!(
-                "cannot detach volume {uuid}: {dev} is held open exclusively (a mount being made?) — \
-                 let it finish and unmount it first"
-            ));
+        match tokio::task::spawn_blocking(move || crate::mgmt::ublk_export::in_use(&probe)).await {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                return ApiError::conflict(format!("cannot detach volume {uuid}: {dev} {why} — unmount it first"));
+            }
+            Err(e) => return ApiError::internal(format!("cannot tell whether {dev} is mounted: {e}")),
         }
     }
     // A peer's volume attached here (#328): the device goes, the peer's

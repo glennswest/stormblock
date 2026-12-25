@@ -81,6 +81,10 @@
     failing the hand-over.
   - `release_all` keeps the volumes held: a delete while the engine stops took
     the volume from under a mounted device.
+  - found by the guest test: a detach within 2 s of the `umount` answered 409
+    from the kept mount table (#658). It asks the kernel now (`in_use`), as an
+    image build onto a device does. It may be why forge1's snapshot-controller
+    devices stayed attached, if their caller asks once; not shown.
 - [ ] `ci-adopt-retry-verify.sh` stages 10-12: the hand-over in a QEMU guest
   with its own ublk_drv (mounted ext4 written throughout, second adopters).
 

@@ -151,6 +151,9 @@ impl ShutdownWait {
 /// mounted on it does not fail the filesystem's I/O — the kernel queues it for
 /// a server that never comes back, and every `sync` on the node then sits in
 /// `submit_bio_wait` for ever. A detach under a mount wedged the R230 that way.
+///
+/// From a table up to two seconds old: for showing, never for deciding
+/// whether a device may be taken down or written over ([`in_use`]).
 pub fn mounted_at(device_path: &str) -> Option<String> {
     mounts_of(device_path).into_iter().next()
 }
@@ -348,26 +351,50 @@ fn read_mount_tables() -> MountTable {
 /// not, whose volume then stays held (a delete answers 409) until it does.
 pub const DETACH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Whether something holds `device_path` open exclusively: a mount, also
-/// while it is still being made (#502). The mount table names a mount only
-/// once it is made, and on server1's SMR disk the mount of a container root
-/// took 30 s; the detach in between stopped the device under it. An
-/// exclusive open (`O_EXCL` on a block device) fails `EBUSY` while one is
-/// held. Our own probe holds the claim for no longer than the open.
-pub fn claimed(device_path: &str) -> bool {
+/// Why `device_path` may not be taken down or written over now: where it is
+/// mounted, or that something holds it. `None`: nothing does.
+///
+/// The kernel is asked, not the kept mount table (#866): that is up to two
+/// seconds old, so a detach right after its `umount` was refused for a mount
+/// already gone (and a caller that does not ask again leaves the device
+/// attached), and a device mounted a moment ago read as free. The tables are
+/// read, afresh, only to say where. Blocking.
+///
+/// An exclusive open (`O_EXCL` on a block device) fails `EBUSY` while a mount
+/// holds the device, also one still being made (#502): the mount table names
+/// it only once it is made, and on server1's SMR disk the mount of a
+/// container root took 30 s; the detach in between stopped the device under
+/// it. Our own open holds the claim for no longer than itself.
+pub fn in_use(device_path: &str) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(device_path) {
-            Ok(_) => false,
-            Err(e) => e.raw_os_error() == Some(libc::EBUSY),
+        let at = || {
+            use std::os::unix::fs::MetadataExt;
+            let rdev = std::fs::metadata(device_path).ok()?.rdev();
+            let want = format!("{}:{}", libc::major(rdev), libc::minor(rdev));
+            Some(format!("is mounted at {}", read_mount_tables().get(&want)?.first()?))
+        };
+        match exclusive_open(device_path) {
+            Ok(()) => None,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                Some(at().unwrap_or_else(|| "is held open exclusively (a mount being made?)".into()))
+            }
+            // Not an answer about holders: the tables' word.
+            Err(_) => at(),
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = device_path;
-        false
+        None
     }
+}
+
+/// Open `device_path` with `O_EXCL`, and let go of it again.
+#[cfg(target_os = "linux")]
+fn exclusive_open(device_path: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(device_path).map(drop)
 }
 
 pub struct UblkExportManager {

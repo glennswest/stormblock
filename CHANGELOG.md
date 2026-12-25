@@ -8,6 +8,7 @@
 - **fix:** #866 a hand-over takes the devices as they are when the incumbent has exited, not as they were before the slab devices were connected. A device attached in between was adopted by nobody; one detached and deleted in between failed the whole restore, with every device of the node held.
 - **fix:** #866 an attached device whose volume is gone is left out and said, instead of failing the hand-over.
 - **fix:** #866 an engine letting its devices go keeps their volumes held, so a delete while it stops is refused (409) instead of taking the volume from under a mounted device.
+- **fix:** #866 a detach asks the kernel whether the device is mounted, not a mount table kept for 2 s (since #658): right after its `umount` it was refused (409) for a mount already gone. An image build onto an attached device asks the same way; it could take a device mounted a moment before for a free one.
 - **test:** #866 `ci-adopt-retry-verify.sh` hands over attached devices in a QEMU guest: a mounted ext4 written throughout, a second adopter before and after the stand-down.
 
 ### 2026-12-24 (#869)
