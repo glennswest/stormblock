@@ -31,7 +31,9 @@
 5. One `check.sh`; the cost on hardware when a machine is free.
 
 **State (2026-12-24).** 1-4 written; `28e94a6d` passed all 1,961 tests, the bit flips at `mirror:2` and parity 1 and the power cuts among them. The tests found one bug: pages of newly written regions were not held to the cache's bound. The check then failed in a runtime test that took the `starting` answer for the engine's health (not from this change; it waits now).
-- [ ] The cost on hardware (`examples/checksum_cost.rs`, a drive that may be overwritten).
+- `daf090c1` passed the whole check; on main.
+- First figures, one run on a build VM, a file in its page cache: 1 MiB writes 2112 to 1475 MiB/s, 1 MiB reads 3769 to 2155, 4 KiB at depth 32 -32 % writes and -15 % reads, at depth 1 -36 % and -53 %. **Not a drive's cost**: no drive latency in them, and the runs with checksums all came second, so what the first left behind is in them too.
+- [ ] The cost on hardware (`examples/checksum_cost.rs`, a drive that may be overwritten). First make it alternate the two sides, several times.
 - [ ] `[checksums] create` on by default, once no release a node can roll back to is from before this.
 
 ## #866 forge1 hand-over: attached devices, record, lock, legs mend — 2026-12-22

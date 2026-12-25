@@ -5,6 +5,7 @@
 <!-- New unreleased changes go here -->
 
 ### 2026-12-24 (#869)
+- **test:** #869 passed on a fresh VM at `daf090c1`: `sh check.sh` (release compile, all-target Clippy, initramfs checks, 1,961 Rust tests, runtime tests). Among them: a flipped bit in either leg of `mirror:2`, in a data strip and in the parity at `raid5:2+1`, read right and repaired; 40 random runs with power cuts; an older engine freeing the checksums' slots. Not measured on hardware.
 - **feat:** #869 a crc32c of every 4 KiB block of a slab, kept in free slots of the slab (0.1 %, no reformat) and checked on every read. A bad block is known on any layout, `mirror:2` and `raid5` included: the read returns the right data from another leg or the stripe, and the bad block is written again. On a single copy the read fails instead of returning wrong bytes. Off by default: `[checksums] create = true` makes them, to be set only once no node can roll back to an engine from before this.
 - **feat:** #869 the scrub repairs a bad copy at `mirror:2` and a bad data or parity strip, and reports each (`kind: block`, `blocks_bad`, `blocks_healed`, `blocks_lost`). Copies that agree give data from before the checksums theirs.
 - **change:** #869 a block the drive cannot read (`EIO`, a PI check) on a redundant volume is written again from another copy instead of failing the whole slab, with or without checksums. The slab is still failed when the write does not take, or after 32 such blocks for one volume.
