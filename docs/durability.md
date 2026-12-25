@@ -454,7 +454,10 @@ whatever the setting.
 reads a 4 KiB page first. The first write to a region takes a write and a
 flush. No ublk zero copy (#505) for volumes on such a slab: the engine must
 see the data. To measure on a drive that may be overwritten:
-`cargo run --release --example checksum_cost -- /dev/X 4096 --destroy`.
+`cargo run --release --example checksum_cost -- /dev/X 4096 --destroy`; the
+two sides take turns on the same drive. `ci-checksum-cost.sh` does it on the
+drive under a build VM, through a guest's disk opened `O_DIRECT`, and
+overwrites nothing but its own file.
 
 **Seen in.** `/api/v1/health` (`checksums`), and on `/metrics`
 `stormblock_checksum_mismatches_total`, `stormblock_blocks_healed_total`,
