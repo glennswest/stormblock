@@ -90,9 +90,19 @@
     copy and batch I/O (#505), and a lost one counted as a boot device (health
     `failed`). `UblkServer::attached()` / `is_boot()`; recoverable only with a
     hand-over record. On a node attached devices still go without zero copy and
-    batch I/O: what that costs there is not measured.
-- [ ] `ci-adopt-retry-verify.sh` stages 10-12: the hand-over in a QEMU guest
-  with its own ublk_drv (mounted ext4 written throughout, second adopters).
+    batch I/O. Not measured on a node; in the QEMU guest (two runs, one
+    build VM each, no hardware figure) large reads took 370 and 320 ms with
+    both, 1270 ms copied with batch I/O, 2379 and 1480 ms copied without;
+    large writes 429 and 710, 810, 1560 and 1250 ms. The last of each is
+    without tuned rings too, which a node has.
+- [x] `ci-adopt-retry-verify.sh` stages 10-12: the hand-over in a QEMU guest
+  with its own ublk_drv (mounted ext4 written throughout, second adopters):
+  22/22 at `11ca3faa`; `ci-ublk-qd-verify.sh` 50/50 there. Not covered: the legs
+  mend at forge1's scale (a unit test with 600 extents only).
+- [x] `sh check.sh` at `7f52bf5b`: 1,961/1,961 and the runtime tests.
+- [ ] On forge1 or a test node: the mend with no `STUCK` lock line, a hand-over
+  adopting post-boot devices, a second adopter refused; and what attached
+  devices lose there without zero copy and batch I/O.
 
 ## #867 golden slot snapshot under contention — 2026-12-22
 

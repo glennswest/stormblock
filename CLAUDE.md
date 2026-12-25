@@ -82,7 +82,10 @@ workspace crate, #725), the
 runtime tests. Run
 it on a commit before calling it done: 87d2d99 reached main with neither its
 tests nor the test image compiling (#357). A narrower `sc-build '…'` is for
-iterating, never the last word on a commit.
+iterating, never the last word on a commit. It runs no guest test: a change to
+`src/drive/ublk.rs`, `src/mgmt/ublk_export.rs` or `adopt-ublk` also needs
+`ci-ublk-qd-verify.sh` and `ci-adopt-retry-verify.sh` (#866), in a job of
+their own: a build VM's job ends at 3600 s.
 
 **Build settings.**
 - `dev`/`test`: `debug = "line-tables-only"`, no debug info for dependencies.
