@@ -4,6 +4,9 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-25 (#869)
+- **test:** #869 `examples/checksum_cost.rs` compares like with like: with and without checksums take turns on the same drive, and writing the checksums back counts. `ci-checksum-cost.sh` runs it on the drive under a build VM with no page cache in between.
+
 ### 2026-12-24 (#866)
 - **test:** #866 passed on fresh VMs: `sh check.sh` at `7f52bf5b` (release compile, all-target Clippy, initramfs checks, 1,961 Rust tests, runtime tests); at `11ca3faa`, the same engine code, `ci-adopt-retry-verify.sh` (22 stages) and `ci-ublk-qd-verify.sh` (50) in a QEMU guest, Linux 7.3.6. No node test yet.
 - **fix:** #866 a hand-over takes the devices as they are when the incumbent has exited, not as they were before the slab devices were connected. A device attached in between was adopted by nobody; one detached and deleted in between failed the whole restore, with every device of the node held.
