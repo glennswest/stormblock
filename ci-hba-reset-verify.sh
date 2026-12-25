@@ -220,7 +220,7 @@ tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG|STACK|WATCHDOG)|ERROR|
 
 for m in ride-named ride-progress ride-no-eio ride-data ride-cleared \
          giveup-named giveup-logged giveup-write-failed giveup-recovered giveup-cleared engine-alive; do
-    tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

@@ -225,7 +225,7 @@ tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG|WATCHDOG)|panick'
 for m in nvme-bound iscsi-bound not-elsewhere control-bound advertised advertised-not-lan \
          health-up health-mtu health-control data-down data-back \
          mtu-mismatch mtu-logged noaddr-loopback noaddr-not-wildcard noaddr-health noaddr-logged engine-alive; do
-    tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

@@ -183,7 +183,7 @@ wait $QA
 for g in a b; do tr -d '\r' < "$W/$g.log" | grep -E '^(RESULT|GUEST|LOG|WATCHDOG|A-COUNTERS|B-COUNTERS)|panick' | sed "s/^/[$g] /"; done
 
 for m in advertised format import both-nics bound-to-device failover; do
-    tr -d '\r' < "$W/b.log" | grep -q "^RESULT $m PASS" || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/b.log") || fail "$m"
 done
 A=$(tr -d '\r' < "$W/a.log" | sed -n 's/^A-COUNTERS eth0_rx=\([0-9]*\) eth1_rx=\([0-9]*\).*/\1 \2/p')
 set -- $A

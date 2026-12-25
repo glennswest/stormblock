@@ -540,7 +540,7 @@ tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG|PS|WATCHDOG)|panick'
 
 for m in incumbent-serves retry standdown version timing give-up rerun refused version-refused sigterm-handover version-warn sigterm-capture memfd \
          attached-recorded second-refused restart-refused attached-mounted attached-window adopted-detach detach-now handed-on volume-gone; do
-    tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

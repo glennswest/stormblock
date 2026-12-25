@@ -179,7 +179,7 @@ wait $QA
 for g in a b; do tr -d '\r' < "$W/$g.log" | grep -E '^(RESULT|GUEST|LOG|WATCHDOG|B-COUNTERS)|panick|qemu' | sed "s/^/[$g] /"; done
 
 for m in one-address format import two-paths both-nics bound-to-device skip failover; do
-    tr -d '\r' < "$W/b.log" | grep -q "^RESULT $m PASS" || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/b.log") || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

@@ -210,7 +210,7 @@ timeout 2400 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 4096 -smp 
     -drive file="$W/a.img",if=virtio,format=raw,cache=none,aio=threads,throttling.bps-total=$BPS,throttling.iops-total=$IOPS \
     > "$W/guest.log" 2>&1
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|CALL|IOS|ENGINE|LOG)|panick'
-tr -d '\r' < "$W/guest.log" | grep -q "^RESULT done PASS" || { tail -30 "$W/guest.log"; fail "the guest did not finish"; }
+grep -q "^RESULT done PASS" <(tr -d '\r' < "$W/guest.log") || { tail -30 "$W/guest.log"; fail "the guest did not finish"; }
 for phase in warm cold load; do
     for what in list slabs clone eight attach delete fsck; do
         med=$(tr -d '\r' < "$W/guest.log" | awk -v p=$phase -v w=$what '$1=="CALL" && $2==p && $3==w {print $4}' | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')

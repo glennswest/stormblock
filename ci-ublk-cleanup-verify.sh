@@ -117,7 +117,7 @@ timeout 600 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 2
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG)'
 for m in clean-passes clean-leaves-nothing panic-fails-the-test panic-leaves-nothing abort-leaves-an-orphan \
          sweep-removes-the-orphan sweep-then-passes sweep-leaves-nothing; do
-    tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

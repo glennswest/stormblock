@@ -229,7 +229,7 @@ tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG)|BENCH|ERROR|panick'
 
 for t in before-fast after-fast before-slow q4-flush-slow q1-fua-slow after-slow after-slow2 before-slow2; do
     for c in queues fua records ext4; do
-        tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $t-$c PASS" || fail "$t-$c"
+        grep -q "^RESULT $t-$c PASS" <(tr -d '\r' < "$W/guest.log") || fail "$t-$c"
     done
 done
 per() { tr -d '\r' < "$W/guest.log" | awk -v t="$1" -v k="$2" '$1==t && $4==k {sub("per_s=","",$7); print $7}'; }

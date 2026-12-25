@@ -10,6 +10,7 @@
 - **fix:** #866 an engine letting its devices go keeps their volumes held, so a delete while it stops is refused (409) instead of taking the volume from under a mounted device.
 - **fix:** #866 a detach asks the kernel whether the device is mounted, not a mount table kept for 2 s (since #658): right after its `umount` it was refused (409) for a mount already gone. An image build onto an attached device asks the same way; it could take a device mounted a moment before for a free one.
 - **test:** #866 `ci-adopt-retry-verify.sh` hands over attached devices in a QEMU guest: a mounted ext4 written throughout, a second adopter before and after the stand-down.
+- **test:** #866 17 guest scripts read a stage's result with `tr … | grep -q` under `pipefail`, which reports a passed stage as failed once the log outgrows the pipe; they no longer do. Two runtime tests took a `starting` health answer for an engine that serves.
 
 ### 2026-12-24 (#869)
 - **test:** #869 passed on a fresh VM at `daf090c1`: `sh check.sh` (release compile, all-target Clippy, initramfs checks, 1,961 Rust tests, runtime tests). Among them: a flipped bit in either leg of `mirror:2`, in a data strip and in the parity at `raid5:2+1`, read right and repaired; 40 random runs with power cuts; an older engine freeing the checksums' slots. Not measured on hardware.

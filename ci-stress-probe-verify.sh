@@ -166,7 +166,7 @@ tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|PROBE|ENGINE|LOG|STALLS)|p
 med() { tr -d '\r' < "$W/guest.log" | awk -v l="$1" '$1=="PROBE" && $2==l {print $5}' | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}'; }
 C=$(med clean); L=$(med load)
 echo "median probe: clean ${C:-?} ms, under load ${L:-?} ms"
-tr -d '\r' < "$W/guest.log" | grep -q "^RESULT done PASS" || fail "the guest did not finish"
+grep -q "^RESULT done PASS" <(tr -d '\r' < "$W/guest.log") || fail "the guest did not finish"
 [ "$(tr -d '\r' < "$W/guest.log" | grep -c '^PROBE ')" = 6 ] || fail "not every probe completed"
 if [ -n "${MAX_RATIO:-}" ] && [ -n "$C" ] && [ -n "$L" ]; then
     [ "$L" -le $((C * MAX_RATIO)) ] || fail "under load ${L} ms is more than ${MAX_RATIO}× clean ${C} ms"

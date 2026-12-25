@@ -148,7 +148,7 @@ tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG|WATCHDOG)|panick'
 
 for m in golden format clone dedup name-refused mounted released out check-new-file check-base-file \
          reclone golden-untouched own-uuid; do
-    tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

@@ -180,8 +180,8 @@ timeout 2400 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 4096 -smp 
     -drive file="$W/a.img",if=virtio,format=raw,cache=none,aio=threads,throttling.bps-total=$BPS,throttling.iops-total=$IOPS \
     > "$W/guest.log" 2>&1
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|EXEC|DIRECT|PRE|LOG)|panick'
-tr -d '\r' < "$W/guest.log" | grep -q '^GUEST read_ahead_kb as attached: 1024' || fail "a device is not attached with 1 MiB of read-ahead"
+grep -q '^GUEST read_ahead_kb as attached: 1024' <(tr -d '\r' < "$W/guest.log") || fail "a device is not attached with 1 MiB of read-ahead"
 [ "$(tr -d '\r' < "$W/guest.log" | grep -c '^PRE then .*major_faults 0 ')" = 3 ] || fail "a read-ahead binary still took major faults"
-tr -d '\r' < "$W/guest.log" | grep -q "^RESULT done PASS" || { tail -30 "$W/guest.log"; fail "the guest did not finish"; }
+grep -q "^RESULT done PASS" <(tr -d '\r' < "$W/guest.log") || { tail -30 "$W/guest.log"; fail "the guest did not finish"; }
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

@@ -214,7 +214,7 @@ tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG)|ERROR|panick'
 
 for m in clone-on-peer clone-lives-on-a attach-device reads-golden write-read-back get-names-peer \
          attach-idempotent mounted-kept device-gone a-released written-on-a unknown-404; do
-    tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

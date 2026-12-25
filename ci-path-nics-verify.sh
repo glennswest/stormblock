@@ -144,7 +144,7 @@ timeout 300 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 512 -smp 2 
     -append "console=ttyS0 panic=-1 loglevel=4" > "$W/guest.log" 2>&1
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG)|panick'
 for c in leased route-metric no-default uplink-default resolv-untouched arp handover said skip; do
-    tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $c PASS" || fail "$c"
+    grep -q "^RESULT $c PASS" <(tr -d '\r' < "$W/guest.log") || fail "$c"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

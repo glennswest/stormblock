@@ -184,7 +184,7 @@ timeout 600 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 4
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG)|ERROR|panick'
 for t in pi4096 pi512; do
     for m in format slab round-trip ext4 health no-errors; do
-        tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $t-$m PASS" || fail "$t-$m"
+        grep -q "^RESULT $t-$m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$t-$m"
     done
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi

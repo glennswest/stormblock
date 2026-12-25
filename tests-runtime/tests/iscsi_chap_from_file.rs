@@ -49,7 +49,8 @@ async fn wait_up(base: &str) -> bool {
     let client = reqwest::Client::new();
     for _ in 0..100 {
         if let Ok(r) = client.get(format!("{base}/api/v1/health")).send().await {
-            if r.status().is_success() {
+            // Up before it serves, it answers `starting`.
+            if r.status().is_success() && r.json::<serde_json::Value>().await.is_ok_and(|v| v["status"] != "starting") {
                 return true;
             }
         }

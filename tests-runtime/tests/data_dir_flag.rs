@@ -44,9 +44,12 @@ async fn the_data_dir_flag_is_the_whole_node_s_data_dir() {
     let open = reqwest::Client::new();
     let mut up = false;
     for _ in 0..100 {
-        if open.get(format!("{base}/api/v1/health")).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
-            up = true;
-            break;
+        // Up before it serves, it answers `starting` here and 503 elsewhere.
+        if let Ok(r) = open.get(format!("{base}/api/v1/health")).send().await {
+            if r.status().is_success() && r.json::<serde_json::Value>().await.is_ok_and(|v| v["status"] != "starting") {
+                up = true;
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
