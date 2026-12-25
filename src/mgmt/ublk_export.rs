@@ -465,7 +465,7 @@ pub struct AdoptedExport {
 impl AdoptedExport {
     /// Adopt `/dev/ublkb{dev_id}` for `device`, on a thread of its own.
     pub fn spawn(device: Arc<dyn BlockDevice>, dev_id: u32, name: String) -> std::io::Result<AdoptedExport> {
-        let server = Arc::new(crate::drive::ublk::UblkServer::new(device).adopting(dev_id));
+        let server = Arc::new(crate::drive::ublk::UblkServer::new(device).adopting(dev_id).attached());
         let (shutdown, rx) = tokio::sync::watch::channel(false);
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let exit: Exit = Default::default();
@@ -1145,11 +1145,13 @@ impl UblkExportManager {
         let seq = self.next_id;
         self.next_id += 1;
         let (shutdown, rx) = tokio::sync::watch::channel(false);
-        // Recoverable (#866): a device made after boot is handed to the next
-        // engine like a boot device. forge1's container roots and control
-        // plane were not, and a hand-over left their mounts on EIO. A detach
-        // still stops and deletes it (`stop_for_good`).
-        let server = Arc::new(UblkServer::new(device).recoverable(true));
+        // Recoverable on a node (#866): a device made after boot is handed to
+        // the next engine like a boot device. forge1's container roots and
+        // control plane were not, and a hand-over left their mounts on EIO. A
+        // detach still stops and deletes it (`stop_for_good`). A daemon hands
+        // nothing over, and a recoverable device gives up zero copy and batch
+        // I/O (#505): its devices are not.
+        let server = Arc::new(UblkServer::new(device).recoverable(self.record.is_some()).attached());
         let runner = server.clone();
         let id = seq;
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));

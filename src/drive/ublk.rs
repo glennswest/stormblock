@@ -525,6 +525,9 @@ pub struct UblkServer {
     /// though it is recoverable (#866): a detach is the end of the device;
     /// only a hand-over lets it go for the next engine.
     for_good: AtomicBool,
+    /// Made by an attach, by this engine or its predecessor (#866): losing
+    /// it is one volume's loss, not the node's. See [`Self::is_boot`].
+    attached: bool,
 }
 
 impl UblkServer {
@@ -545,7 +548,21 @@ impl UblkServer {
             recoverable: false,
             adopt: None,
             for_good: AtomicBool::new(false),
+            attached: false,
         }
+    }
+
+    /// The device is an attached one, not one the node booted from (#866).
+    pub fn attached(mut self) -> Self {
+        self.attached = true;
+        self
+    }
+
+    /// Whether the node itself stands on this device (#299): one made to be
+    /// handed over, or taken over, that no attach made. Its loss fails the
+    /// node; an attached device's is reported and can be attached again.
+    fn is_boot(&self) -> bool {
+        !self.attached && (self.recoverable || self.adopt.is_some())
     }
 
     /// When told to stop, stop and delete the device rather than let it go
@@ -1193,8 +1210,8 @@ impl UblkServer {
             std::process::id() as u64,
         )?;
         tracing::debug!("ublk: /dev/ublkb{assigned_id} {what}");
-        // Served from here; a boot device (recoverable) is the node's (#299).
-        note_serving(assigned_id, self.recoverable || self.adopt.is_some());
+        // Served from here; a boot device is the node's (#299).
+        note_serving(assigned_id, self.is_boot());
         // mknod /dev/ublkbN block device if not present (container workaround)
         let blk_path = format!("/dev/ublkb{}", assigned_id);
         if !std::path::Path::new(&blk_path).exists() {
@@ -3110,9 +3127,17 @@ mod tests {
         assert!(made.recoverable);
         assert!(made.adopt.is_none(), "creating, not adopting");
 
-        let taken = UblkServer::new(dev).adopting(7);
+        let taken = UblkServer::new(dev.clone()).adopting(7);
         assert_eq!(taken.adopt, Some(7));
         assert!(!taken.recoverable, "adoption does not create anything");
+
+        // Only a device the node booted from fails the node when it is lost
+        // (#299); an attached one does not, recoverable or taken over (#866).
+        assert!(!plain.is_boot());
+        assert!(made.is_boot());
+        assert!(taken.is_boot());
+        assert!(!UblkServer::new(dev.clone()).recoverable(true).attached().is_boot());
+        assert!(!UblkServer::new(dev).adopting(7).attached().is_boot());
 
         let _ = std::fs::remove_file(&p);
     }

@@ -174,12 +174,13 @@ writes taken as FUA: durable on their own, with no device-wide flush when
 their slot is already on the drive (#409, `docs/durability.md` rule 15). Each
 queue's io_uring ring, and each O_DIRECT drive's, is set up with
 `SINGLE_ISSUER` + `DEFER_TASKRUN` when the kernel takes them (Linux 6.1+;
-`STORMBLOCK_URING_PLAIN=1` builds them as before), and a device this engine
+`STORMBLOCK_URING_PLAIN=1` builds them as before), and a device a daemon
 attaches uses ublk **batch I/O** when the kernel offers it (Linux 7.0+: one
 PREP, a multishot FETCH into a buffer ring, one COMMIT for every request
 finished since the last; `STORMBLOCK_UBLK_BATCH=0` off, `=always` also on
-the recoverable boot devices, which a successor of another build would have
-to serve the same way, #189); without batch I/O,
+recoverable devices, which a successor of another build would have
+to serve the same way: a node's boot devices, #189, and since #866 every
+device a node's engine attaches); without batch I/O,
 `STORMBLOCK_UBLK_QUEUE_THREADS` (1–8, default 1) serves each queue's tags
 from that many threads (PER_IO_DAEMON, which 7.2 grants on every device and
 batch I/O excludes). Those devices also use **zero copy** when the kernel
@@ -190,7 +191,7 @@ kernel's pages and the drive on the queue's ring; anything else (copy-on-write,
 a first write, FUA, parity, mirrors, NVMe/TCP, a slab being emptied, a drive
 being ridden through, any error) is copied by `pread`/`pwrite` of `/dev/ublkcN`
 and served the ordinary way, with the same rules (`docs/durability.md` rule 21).
-`STORMBLOCK_UBLK_ZERO_COPY=0` off, `=always` also on the recoverable boot devices;
+`STORMBLOCK_UBLK_ZERO_COPY=0` off, `=always` also on recoverable devices;
 #505. Health `ublk_features` says what the
 kernel offers, what the devices use, how the rings were built and how many
 requests went in place. A shared NVMe-oF/TCP subsystem

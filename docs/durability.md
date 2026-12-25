@@ -390,7 +390,8 @@ tests run on.
     or short count sends the same request down the ordinary path, which rides
     through, fails the leg or answers the error, and finds the extent wherever
     it is by now. Everything else copies by `pread`/`pwrite` of `/dev/ublkcN`,
-    never through a memfd. Not on a recoverable boot device unless
+    never through a memfd. Not on a recoverable device (a node's: its boot
+    devices and, since #866, those its engine attaches) unless
     `STORMBLOCK_UBLK_ZERO_COPY=always`: the mode is fixed at creation and a
     successor of another build (#189) would have to serve it.
     `STORMBLOCK_UBLK_ZERO_COPY=0` turns it off for devices made after. Checked:

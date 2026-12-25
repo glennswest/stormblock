@@ -9,6 +9,8 @@
 - **fix:** #866 an attached device whose volume is gone is left out and said, instead of failing the hand-over.
 - **fix:** #866 an engine letting its devices go keeps their volumes held, so a delete while it stops is refused (409) instead of taking the volume from under a mounted device.
 - **fix:** #866 a detach asks the kernel whether the device is mounted, not a mount table kept for 2 s (since #658): right after its `umount` it was refused (409) for a mount already gone. An image build onto an attached device asks the same way; it could take a device mounted a moment before for a free one.
+- **fix:** #866 an attached device another process stopped or deleted is `degraded` in health again, one volume's loss. Since `d2372a00` it was taken for a boot device: health `failed`, and "the node has failed and must be reinstalled or rebooted".
+- **fix:** #866 a daemon's attached devices use zero copy and batch I/O again (#505): they are recoverable only on a node, whose engine hands them over. On a node they still go without both unless `STORMBLOCK_UBLK_ZERO_COPY=always` / `STORMBLOCK_UBLK_BATCH=always`.
 - **test:** #866 `ci-adopt-retry-verify.sh` hands over attached devices in a QEMU guest: a mounted ext4 written throughout, a second adopter before and after the stand-down.
 - **test:** #866 17 guest scripts read a stage's result with `tr … | grep -q` under `pipefail`, which reports a passed stage as failed once the log outgrows the pipe; they no longer do. Two runtime tests took a `starting` health answer for an engine that serves.
 

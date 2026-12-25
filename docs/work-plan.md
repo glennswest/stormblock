@@ -85,6 +85,12 @@
     from the kept mount table (#658). It asks the kernel now (`in_use`), as an
     image build onto a device does. It may be why forge1's snapshot-controller
     devices stayed attached, if their caller asks once; not shown.
+  - found by `ci-ublk-qd-verify.sh`, not run since `d2372a00` (`check.sh` does
+    not run it): every attached device was recoverable, so a daemon's lost zero
+    copy and batch I/O (#505), and a lost one counted as a boot device (health
+    `failed`). `UblkServer::attached()` / `is_boot()`; recoverable only with a
+    hand-over record. On a node attached devices still go without zero copy and
+    batch I/O: what that costs there is not measured.
 - [ ] `ci-adopt-retry-verify.sh` stages 10-12: the hand-over in a QEMU guest
   with its own ublk_drv (mounted ext4 written throughout, second adopters).
 
