@@ -6352,6 +6352,8 @@ mod redundancy_tests {
         let rv = v.clone();
         let resync = tokio::spawn(async move { rv.resync_with(&opts).await });
         let mut round = 0u8;
+        // Counted by the write: on a slow drive a whole round outlasts it.
+        let mut during = 0u32;
         while !resync.is_finished() {
             round = round.wrapping_add(1);
             for i in 0..n {
@@ -6361,11 +6363,12 @@ mod redundancy_tests {
                 )
                 .await
                 .unwrap();
+                during += u32::from(!resync.is_finished());
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let report = resync.await.unwrap();
-        assert!(round > 1, "writes ran while the resync did");
+        assert!(during > 0, "writes ran while the resync did");
         assert_eq!(report.unrecoverable, 0, "{report:?}");
         v.release_slots(&report.owed).await;
         assert_eq!(v.health().await.state, HealthState::Healthy);
