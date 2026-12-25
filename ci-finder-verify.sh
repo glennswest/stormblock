@@ -86,7 +86,7 @@ discovery_disabled = true
 EOT
 RUST_LOG=stormblock=info stormblock --config /run/sb.toml --data-dir /run/sb --no-iscsi > /run/engine.log 2>&1 &
 pid=$!
-for i in $(seq 1 100); do curl -sf -m 2 http://127.0.0.1:9098/api/v1/health >/dev/null 2>&1 && break; sleep 0.2; done
+for i in $(seq 1 100); do curl -sf -m 2 http://127.0.0.1:9098/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.2; done
 out=$(stormblock discover --wait-ms 1500); rc=$?
 echo "LOG forge off: rc $rc, '$out'"
 [ $rc -eq 1 ] && [ -z "$out" ] && r off PASS || r off "FAIL (rc $rc, '$out')"

@@ -104,7 +104,7 @@ EOT
 start() {
     RUST_LOG=stormblock=info stormblock --config /run/sb.toml --data-dir /run/sb --no-iscsi >> /run/engine.log 2>&1 &
     pid=$!
-    for i in $(seq 1 100); do curl -sf -m 2 http://127.0.0.1:9097/api/v1/health >/dev/null 2>&1 && break; sleep 0.2; done
+    for i in $(seq 1 100); do curl -sf -m 2 http://127.0.0.1:9097/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.2; done
 }
 api() { curl -s -m 30 -H 'Authorization: Bearer t' -H 'Content-Type: application/json' "$@"; }
 H="--api http://127.0.0.1:9097 --token t --state /run/state.json"

@@ -103,7 +103,7 @@ interfaces = ["eth0", "eth1"]
 wait_secs = 10
 EOT
     RUST_LOG=stormblock=info stormblock --config /run/sb.toml --data-dir /run/sb --no-iscsi > /run/e.log 2>&1 &
-    for i in $(seq 1 100); do curl -s -m 2 http://127.0.0.1:9090/api/v1/health >/dev/null && break; sleep 0.2; done
+    for i in $(seq 1 100); do curl -s -m 2 http://127.0.0.1:9090/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.2; done
     truncate -s 1G /run/d.img
     api -X POST http://127.0.0.1:9090/api/v1/slabs -d '{"device_path":"/run/d.img","role":"data"}' >/dev/null || echo "LOG slab failed"
     api -X PUT http://127.0.0.1:9090/api/v1/forge -d '{"listen_addr":"0.0.0.0:4420","nqn":"nqn.2026-10.ci:a"}' >/dev/null || echo "LOG forge failed"
@@ -124,7 +124,7 @@ EOT
 fi
 
 # --- B ---
-for i in $(seq 1 150); do curl -s -m 2 http://10.20.0.1:9090/api/v1/health >/dev/null && break; sleep 1; done
+for i in $(seq 1 150); do curl -s -m 2 http://10.20.0.1:9090/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 1; done
 id=$(api -X POST http://10.20.0.1:9090/api/v1/volumes -d '{"name":"mp","size":"768M"}' | sed -n 's/.*"id":"\([0-9a-f-]*\)".*/\1/p' | head -1)
 att=$(api -X POST http://10.20.0.1:9090/api/v1/volumes/$id/attach -d '{"transport":"nvme_tcp","host_nqn":"nqn.2026-10.ci:b"}')
 echo "LOG attach: $att"

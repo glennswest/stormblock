@@ -143,7 +143,7 @@ EOT
 # The node token may format a slab here (#274's gate, audit mode).
 STORMBLOCK_ADMIN_GATE=audit stormblock --config /run/sb.toml --data-dir /run/sb --no-iscsi > /run/daemon.log 2>&1 &
 d=$!
-for i in $(seq 1 100); do api http://127.0.0.1:9091/api/v1/health >/dev/null 2>&1 && break; sleep 0.2; done
+for i in $(seq 1 100); do api http://127.0.0.1:9091/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.2; done
 api -X POST http://127.0.0.1:9091/api/v1/slabs -d '{"device_path":"/dev/vda","role":"system"}' >/dev/null \
     || { r setup "FAIL (slab)"; log daemon /run/daemon.log; poweroff -f; }
 id=$(api -X POST http://127.0.0.1:9091/api/v1/volumes -d '{"name":"root","size":"64M"}' \
@@ -305,7 +305,7 @@ stormblock adopt-ublk --api 127.0.0.1:9095 --data-dir /run/eng1 > /run/adopt-e.l
 e=$!
 wait $c; crc=$?
 for i in $(seq 1 200); do grep -q "Adopted" /run/adopt-e.log && break; alive $e || break; sleep 0.1; done
-for i in $(seq 1 100); do curl -s -m 2 http://127.0.0.1:9095/api/v1/health >/dev/null && break; sleep 0.2; done
+for i in $(seq 1 100); do curl -s -m 2 http://127.0.0.1:9095/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.2; done
 dd if=/dev/ublkb0 of=/tmp/re bs=1M count=4 iflag=direct 2>/dev/null
 if [ "$crc" = 0 ] && grep -q "adopt: SIGTERM" /run/adopt-c.log && grep -q "adopt: stopped" /run/adopt-c.log \
    && alive $e && cmp -s /tmp/pat /tmp/re; then
@@ -353,7 +353,7 @@ g=$!
 wait $f
 for i in $(seq 1 200); do grep -q "Adopted" /run/adopt-g.log && break; alive $g || break; sleep 0.1; done
 h=""
-for i in $(seq 1 100); do h=$(curl -s -m 2 http://127.0.0.1:9097/api/v1/health) && [ -n "$h" ] && break; sleep 0.2; done
+for i in $(seq 1 100); do h=$(curl -s -m 2 http://127.0.0.1:9097/api/v1/health) && case "$h" in ''|*'"status":"starting"'*) false ;; esac && break; sleep 0.2; done
 gexe=$(readlink /proc/$g/exe)
 dd if=/dev/ublkb0 of=/tmp/rg bs=1M count=4 iflag=direct 2>/dev/null
 # The INFO line is in the engine's record; the console (stderr) has WARN.
@@ -377,7 +377,7 @@ mkvol() { api -X POST http://127.0.0.1:$1/api/v1/volumes -d "$2" | sed -n 's/.*"
 attach() { api -X POST http://127.0.0.1:$1/api/v1/volumes/$2/attach -d '{"transport":"ublk"}' | sed -n 's/.*"device_hint":"\([^"]*\)".*/\1/p'; }
 adopted() { # log pid port
     for i in $(seq 1 300); do grep -q "^Adopted" $1 && break; alive $2 || break; sleep 0.1; done
-    for i in $(seq 1 100); do api http://127.0.0.1:$3/api/v1/health >/dev/null 2>&1 && break; alive $2 || break; sleep 0.2; done
+    for i in $(seq 1 100); do api http://127.0.0.1:$3/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; alive $2 || break; sleep 0.2; done
 }
 gone() { for i in $(seq 1 100); do [ -b $1 ] || return 0; sleep 0.1; done; return 1; }
 rec() { tr -d ' \n' < /run/stormblock/handover.json; }

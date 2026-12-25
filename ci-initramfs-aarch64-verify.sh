@@ -205,7 +205,7 @@ PORT=$((20000 + RANDOM % 20000)); HTTP=$((PORT + 1))
 RUST_LOG=info "$SERVE" --image "$W/disk.img" --host o6n --listen 127.0.0.1 --nvme-port "$PORT" \
     --http-port "$HTTP" --advertise 10.0.2.2 --scratch "$W/overlays" > "$W/serve.log" 2>&1 &
 SRV_PID=$!
-for _ in $(seq 1 100); do curl -sf "http://127.0.0.1:$HTTP/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -sf "http://127.0.0.1:$HTTP/api/v1/health" 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.1; done
 curl -sf "http://127.0.0.1:$HTTP/api/v1/health" >/dev/null || { echo "FAIL: stormboot-serve did not start"; cat "$W/serve.log"; exit 1; }
 boot B "ip=dhcp rd.stormblock.boothost=http://10.0.2.2:$HTTP rd.stormblock.tag=o6n rd.stormblock.diskless=1" \
     -nic "user,model=virtio-net-pci"

@@ -157,7 +157,7 @@ EOT
     RUST_LOG=stormblock=info stormblock --config /run/sb$disk.toml --data-dir /run/sb$disk \
         --no-iscsi > /run/engine-$mode.log 2>&1 &
     pid=$!
-    for i in $(seq 1 100); do api http://127.0.0.1:$port/api/v1/health >/dev/null 2>&1 && break; sleep 0.2; done
+    for i in $(seq 1 100); do api http://127.0.0.1:$port/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.2; done
     out=$(curl -s -m 120 -w ' HTTP%{http_code}' -H 'Authorization: Bearer t' -H 'Content-Type: application/json' \
         -X POST http://127.0.0.1:$port/api/v1/slabs \
         -d "{\"device_path\":\"$slow\",\"role\":\"data\"}")
@@ -585,7 +585,7 @@ in_place_kill() {
     RUST_LOG=stormblock=info stormblock --config /run/sb$disk.toml --data-dir /run/sb$disk \
         --no-iscsi > /run/engine-$mode-2.log 2>&1 &
     pid=$!
-    for i in $(seq 1 100); do api http://127.0.0.1:$port/api/v1/health >/dev/null 2>&1 && break; sleep 0.2; done
+    for i in $(seq 1 100); do api http://127.0.0.1:$port/api/v1/health 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.2; done
     # The slab was made through the API: opened again the same way, adopted.
     curl -s -m 60 -o /dev/null -H 'Authorization: Bearer t' -H 'Content-Type: application/json' \
         -X POST http://127.0.0.1:$port/api/v1/drives -d "{\"path\":\"$slow\"}"

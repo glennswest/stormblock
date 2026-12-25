@@ -12,7 +12,7 @@
 - **fix:** #866 an attached device another process stopped or deleted is `degraded` in health again, one volume's loss. Since `d2372a00` it was taken for a boot device: health `failed`, and "the node has failed and must be reinstalled or rebooted".
 - **fix:** #866 a daemon's attached devices use zero copy and batch I/O again (#505): they are recoverable only on a node, whose engine hands them over. On a node they still go without both unless `STORMBLOCK_UBLK_ZERO_COPY=always` / `STORMBLOCK_UBLK_BATCH=always`.
 - **test:** #866 `ci-adopt-retry-verify.sh` hands over attached devices in a QEMU guest: a mounted ext4 written throughout, a second adopter before and after the stand-down.
-- **test:** #866 17 guest scripts read a stage's result with `tr … | grep -q` under `pipefail`, which reports a passed stage as failed once the log outgrows the pipe; they no longer do. Two runtime tests took a `starting` health answer for an engine that serves.
+- **test:** #866 17 guest scripts read a stage's result with `tr … | grep -q` under `pipefail`, which reports a passed stage as failed once the log outgrows the pipe; they no longer do. Two runtime tests and eight guest scripts took a `starting` health answer for an engine that serves, and failed on its 503.
 
 ### 2026-12-24 (#869)
 - **test:** #869 passed on a fresh VM at `daf090c1`: `sh check.sh` (release compile, all-target Clippy, initramfs checks, 1,961 Rust tests, runtime tests). Among them: a flipped bit in either leg of `mirror:2`, in a data strip and in the parity at `raid5:2+1`, read right and repaired; 40 random runs with power cuts; an older engine freeing the checksums' slots. Not measured on hardware.

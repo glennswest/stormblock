@@ -68,7 +68,7 @@ RUST_LOG=info "$BIN" --image "$W/release.img" --host "$HOST" --listen 127.0.0.1 
     --nvme-port "$PORT" --http-port "$HTTP" --advertise 10.0.2.2 --scratch "$W/overlays" \
     > "$W/serve.log" 2>&1 &
 SRV_PID=$!
-for _ in $(seq 1 100); do curl -sf "http://127.0.0.1:$HTTP/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -sf "http://127.0.0.1:$HTTP/api/v1/health" 2>/dev/null | grep '"status":"' | grep -qv '"status":"starting"' && break; sleep 0.1; done
 curl -sf "http://127.0.0.1:$HTTP/api/v1/health" >/dev/null || { echo "FAIL: did not start"; cat "$W/serve.log"; exit 1; }
 head -12 "$W/serve.log"
 
