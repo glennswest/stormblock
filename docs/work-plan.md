@@ -69,6 +69,20 @@
   change. The test round was refused again (every machine's last install
   failed). Still open until an engine carrying `d2372a00` boots forge1 or a
   test node.
+- 2026-12-24: reading `adopt-ublk` again found three gaps the five parts left;
+  written on `wip/866`:
+  - what to adopt was listed before the slab devices were connected (seconds on
+    forge1), and the incumbent goes on attaching meanwhile. A device attached
+    then was let go and adopted by nobody; one detached, its volume deleted,
+    failed the whole restore with every device held. The record is read again
+    once the incumbent has exited; a kernel device the record does not have yet
+    is waited for (5 s) instead of refused over.
+  - an attached device whose volume is gone is left out, said, instead of
+    failing the hand-over.
+  - `release_all` keeps the volumes held: a delete while the engine stops took
+    the volume from under a mounted device.
+- [ ] `ci-adopt-retry-verify.sh` stages 10-12: the hand-over in a QEMU guest
+  with its own ublk_drv (mounted ext4 written throughout, second adopters).
 
 ## #867 golden slot snapshot under contention — 2026-12-22
 

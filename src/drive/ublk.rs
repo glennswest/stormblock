@@ -1481,6 +1481,25 @@ pub fn wait_live(dev_ids: &[u32], timeout: std::time::Duration) -> DriveResult<V
     }
 }
 
+/// Wait until every device of `dev_ids` that still exists is quiesced, its
+/// server gone and its I/O held: what an adopter can take. The ones that are
+/// not within `timeout`.
+pub fn wait_quiesced(dev_ids: &[u32], timeout: std::time::Duration) -> DriveResult<Vec<u32>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let mut pending = Vec::new();
+        for &id in dev_ids {
+            if !matches!(dev_state(id)?, Some(UBLK_S_DEV_QUIESCED) | None) {
+                pending.push(id);
+            }
+        }
+        if pending.is_empty() || std::time::Instant::now() >= deadline {
+            return Ok(pending);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// The device's state, or `None` if there is no such device.
 pub fn dev_state(dev_id: u32) -> DriveResult<Option<u16>> {
     let ctrl = OpenOptions::new()

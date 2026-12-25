@@ -9794,6 +9794,18 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
     /// stand-down, before anything is read. For `ci-adopt-retry-verify.sh`.
     const ADOPT_TEST_FAIL_RESTORES: &str = "STORMBLOCK_ADOPT_TEST_FAIL_RESTORES";
 
+    /// Test hook (#866): this long, in ms, between what `adopt-ublk` checks
+    /// and the stand-down, where a node with many slab devices spends
+    /// seconds connecting them. For `ci-adopt-retry-verify.sh`.
+    const ADOPT_TEST_PAUSE: &str = "STORMBLOCK_ADOPT_TEST_PAUSE_MS";
+
+    /// The devices to take over by the handover record as it is now (#866),
+    /// or `None` when it cannot be read.
+    fn adoptable_now() -> Option<Vec<crate::drive::handover::Device>> {
+        crate::drive::handover::Record::read(std::path::Path::new(crate::drive::handover::DEFAULT_PATH))
+            .map(|r| r.adoptable(|id| !matches!(crate::drive::ublk::dev_state(id), Ok(None))))
+    }
+
     /// Where `adopt-ublk` says it gave up with the devices held (#190).
     pub const ADOPT_FAILED_PATH: &str = "/run/stormblock/adopt-failed.json";
 
@@ -10172,6 +10184,15 @@ async fn handle_adopt_ublk(
         // own root is among them.
         // Where the handover's time goes (#303), on the console.
         let mut steps = Steps::new("adopt");
+        // One hand-over at a time (#866): held until this engine serves. A
+        // second adopter (a boot unit restarting the engine the moment the
+        // incumbent exits, beside one started by hand) refuses here, having
+        // stood nothing down: two split forge1's 90 devices 43/47.
+        let handover_lock = crate::drive::handover::HandoverLock::take(std::path::Path::new(
+            crate::drive::handover::LOCK_PATH,
+        ))
+        .map_err(|why| anyhow::anyhow!("refused: {why}. Nothing was stood down"))?;
+
         let record = crate::drive::handover::Record::read(std::path::Path::new(
             crate::drive::handover::DEFAULT_PATH,
         ));
@@ -10194,15 +10215,6 @@ async fn handle_adopt_ublk(
                 );
             }
         }
-
-        // One hand-over at a time (#866): held until this engine serves. A
-        // second adopter (a boot unit restarting the engine the moment the
-        // incumbent exits, beside one started by hand) refuses here, having
-        // stood nothing down: two split forge1's 90 devices 43/47.
-        let handover_lock = crate::drive::handover::HandoverLock::take(std::path::Path::new(
-            crate::drive::handover::LOCK_PATH,
-        ))
-        .map_err(|why| anyhow::anyhow!("refused: {why}. Nothing was stood down"))?;
 
         let from_record = record.as_ref().map(|r| r.volumes_in_device_order());
         let volumes: &[String] = if !volumes.is_empty() {
@@ -10281,26 +10293,33 @@ async fn handle_adopt_ublk(
         // From the record, each device by its own id (#866): the boot's are
         // 0..n, an attach's whatever the kernel gave it. Given by hand, the
         // nth volume is device n, as before the record.
-        let devices: Vec<crate::drive::handover::Device> = match record.as_ref() {
-            Some(r) if from_record.as_deref() == Some(volumes) => {
-                let mut d = r.devices_in_order();
-                // An attached device gone since it was recorded (a detach the
-                // record missed): nothing to adopt, said.
-                d.retain(|dev| {
-                    let gone = dev.attached.is_some() && matches!(crate::drive::ublk::dev_state(dev.dev_id), Ok(None));
-                    if gone {
-                        tracing::warn!("adopt: /dev/ublkb{} ({}) is in the handover record and no longer exists: skipped (#866)", dev.dev_id, dev.volume);
-                    }
-                    !gone
-                });
-                d
-            }
-            _ => volumes
+        let by_record = record.is_some() && from_record.as_deref() == Some(volumes);
+        let by_hand = || -> Vec<crate::drive::handover::Device> {
+            volumes
                 .iter()
                 .enumerate()
                 .map(|(i, v)| crate::drive::handover::Device { dev_id: i as u32, volume: v.clone(), attached: None })
-                .collect(),
+                .collect()
         };
+        let mut devices = match record.as_ref() {
+            Some(r) if by_record => adoptable_now().unwrap_or_else(|| r.devices_in_order()),
+            _ => by_hand(),
+        };
+        // The incumbent goes on attaching: a device the kernel has a moment
+        // before the record does is waited for, not refused over (#866).
+        if by_record {
+            for _ in 0..20 {
+                let ids: Vec<u32> = devices.iter().map(|d| d.dev_id).collect();
+                if crate::drive::ublk::also_served_by(&ids)?.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Some(d) = adoptable_now() {
+                    devices = d;
+                }
+            }
+        }
+        let devices = devices;
         let attached_n = devices.iter().filter(|d| d.attached.is_some()).count();
         if attached_n > 0 {
             println!("adopt: {attached_n} device(s) attached after boot are adopted too (#866)");
@@ -10351,6 +10370,11 @@ async fn handle_adopt_ublk(
             std::sync::Mutex::new(Some(attach_slab_devices(slab_paths).await?));
         steps.mark(format_args!("{} slab device(s) attached before the stand-down", slab_paths.len()));
 
+        if let Some(ms) = std::env::var(ADOPT_TEST_PAUSE).ok().and_then(|v| v.parse().ok()) {
+            println!("adopt: {ADOPT_TEST_PAUSE}: waiting {ms} ms before the stand-down");
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+
         // Stand the incumbent down and wait for it to be gone, THEN read the
         // slabs (#171). ublk recovery holds every device's I/O in the gap; a
         // restore that fails there is retried (#190).
@@ -10369,6 +10393,18 @@ async fn handle_adopt_ublk(
                     let pids = crate::drive::ublk::stand_down(&ids, std::time::Duration::from_secs(15))?;
                     stamp("adopt", t0, format_args!("{} device(s) quiesced (the incumbent let go)", ids.len()));
                     crate::drive::ublk::wait_exited(&pids, std::time::Duration::from_secs(30));
+                    // Attached since the list above was made (#866): the
+                    // incumbent let go of it too, and it is taken with the rest.
+                    if by_record {
+                        let now: Vec<u32> = adoptable_now().unwrap_or_default().iter().map(|d| d.dev_id).collect();
+                        // Never an error here: the incumbent is gone, and
+                        // the adopt of each device says what is wrong with it.
+                        match crate::drive::ublk::wait_quiesced(&now, std::time::Duration::from_secs(5)) {
+                            Ok(left) if left.is_empty() => {}
+                            Ok(left) => tracing::warn!("adopt: ublk device(s) {left:?} still not quiesced after the incumbent exited"),
+                            Err(e) => tracing::warn!("adopt: cannot tell whether every ublk device is quiesced: {e}"),
+                        }
+                    }
                     stamp("adopt", t0, "the incumbent has exited; reading the slabs");
                     Ok(())
                 })
@@ -10420,8 +10456,27 @@ async fn handle_adopt_ublk(
                 // Which volume each adopted boot device is, for the API's
                 // "in use" (#138); an attached one is an export (#866).
                 let mut adopted_ids: Vec<(u32, uuid::Uuid)> = Vec::new();
-                for d in devices {
-                    let id = resolve_boot_volume(&mgr, &d.volume).await?;
+                // The record as the incumbent left it (#866): it went on
+                // attaching and detaching until the stand-down, while this
+                // process connected the slab devices.
+                let last = if by_record { adoptable_now() } else { None };
+                for d in last.as_ref().unwrap_or(devices) {
+                    let id = match resolve_boot_volume(&mgr, &d.volume).await {
+                        Ok(id) => id,
+                        // One attached device whose volume is gone is not
+                        // worth the node's root and every other device.
+                        Err(e) if d.attached.is_some() => {
+                            let line = format!(
+                                "adopt: /dev/ublkb{} not adopted, its volume {} is gone: its I/O waits until \
+                                 `stormblock ublk-clear-orphans` removes it (#866)",
+                                d.dev_id, d.volume
+                            );
+                            eprintln!("WARNING: {line}");
+                            tracing::error!("{line}: {e:#}");
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if d.attached.is_none() {
                         adopted_ids.push((d.dev_id, id.0));
                     }
@@ -10462,6 +10517,8 @@ async fn handle_adopt_ublk(
         Err(crate::drive::handover::TakeOverError::StandDown(e)) => return Err(e),
         Err(e) => adopt_failed(&e.to_string(), &dev_ids),
     };
+    // What is served from here on: the record's last word, not the first (#866).
+    let dev_ids: Vec<u32> = serving.iter().map(|(id, _, _, _)| *id).collect();
     // From here on a SIGTERM (a supervisor's stop, or the next adopt-ublk
     // standing this one down) is an orderly stop, not the default action
     // (#144).

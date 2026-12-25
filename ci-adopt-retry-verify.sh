@@ -39,6 +39,19 @@
 #   version-warn      the next adopter (default warn) says WARNING with both
 #              versions, takes over, and records its own version
 #
+#   attached   (#866) devices attached after boot are in the handover record;
+#              one with an ext4 mounted and written with fsync all through the
+#              hand-over has no write fail; one attached, and one detached and
+#              deleted, between the adopter's checks and the stand-down are
+#              taken as they are then
+#   second-refused / restart-refused  (#866) another adopter while a
+#              hand-over runs, before the stand-down and the moment the
+#              incumbent has exited, is refused, naming the first's pid
+#   adopted-detach / handed-on  (#866) the successor detaches one of them,
+#              and hands the other on to its own successor
+#   volume-gone  (#866) an attached device whose volume is gone is left out,
+#              said; the node's root is served all the same
+#
 # Needs: cargo, qemu-system-x86_64, /boot/vmlinuz-$(uname -r) and its
 # ublk_drv module, a static busybox and curl. Run on dev through sc-build:
 #   sc-build 'sh ci-adopt-retry-verify.sh'
@@ -73,7 +86,7 @@ I="$W/initrd"
 mkdir -p "$I"/{bin,dev,proc,sys,run,tmp,etc,lib/mods}
 cp "$BUSYBOX" "$I/bin/busybox"
 for a in sh mount insmod ip sleep cat echo ls grep dd cmp poweroff dmesg head tail wc sed \
-         awk cut tr kill seq mkdir rm timeout pidof ps touch readlink; do
+         awk cut tr kill seq mkdir rm timeout pidof ps touch readlink umount sync cp rm; do
     ln -sf busybox "$I/bin/$a"
 done
 for b in "$BIN" "$CURL"; do
@@ -109,7 +122,7 @@ log() { sed "s/^/LOG $1: /" "$2" | tail -${3:-12}; }
 # Running, not a zombie: this shell is PID 1 and reaps only what it waits for.
 alive() { [ -r /proc/$1/stat ] && ! grep -q '^[0-9]* ([^)]*) Z' /proc/$1/stat; }
 
-( sleep ${WATCHDOG:-360}
+( sleep ${WATCHDOG:-540}
   echo "WATCHDOG fired"
   for l in /run/*.log; do log "${l##*/}" "$l" 15; done
   ps | sed 's/^/PS /'
@@ -351,7 +364,126 @@ else
     r memfd "FAIL (exe '$gexe')"; log adopt-g /run/adopt-g.log 15
 fi
 
-kill -TERM $g 2>/dev/null; wait $g
+# 10. attached (#866): devices attached after boot go through a hand-over
+#     with a filesystem mounted and written on; what is attached and detached
+#     between the adopter's checks and the stand-down is taken as it is then;
+#     a second adopter is refused, before the stand-down and after it.
+tok="--config /run/sb.toml"
+mkvol() { api -X POST http://127.0.0.1:$1/api/v1/volumes -d "$2" | sed -n 's/.*"id":"\([0-9a-f-]*\)".*/\1/p' | head -1; }
+attach() { api -X POST http://127.0.0.1:$1/api/v1/volumes/$2/attach -d '{"transport":"ublk"}' | sed -n 's/.*"device_hint":"\([^"]*\)".*/\1/p'; }
+adopted() { # log pid port
+    for i in $(seq 1 300); do grep -q "^Adopted" $1 && break; alive $2 || break; sleep 0.1; done
+    for i in $(seq 1 100); do api http://127.0.0.1:$3/api/v1/health >/dev/null 2>&1 && break; alive $2 || break; sleep 0.2; done
+}
+gone() { for i in $(seq 1 100); do [ -b $1 ] || return 0; sleep 0.1; done; return 1; }
+rec() { tr -d ' \n' < /run/stormblock/handover.json; }
+has() { rec | grep -q "\"dev_id\":${1#/dev/ublkb},\"volume\":\"$2\",\"attached\""; }
+STORMBLOCK_ADMIN_GATE=audit; export STORMBLOCK_ADMIN_GATE
+
+stormblock $tok adopt-ublk --api 127.0.0.1:9098 --data-dir /run/eng4 > /run/adopt-h.log 2>&1 &
+h=$!
+wait $g
+adopted /run/adopt-h.log $h 9098
+api -X POST http://127.0.0.1:9098/api/v1/fstemplates -d '{"name":"ctrblank","size":"32M"}' >/dev/null || echo "LOG no ctrblank"
+v1=$(mkvol 9098 '{"name":"ctr1","from_template":"ctrblank"}'); d1=$(attach 9098 $v1)
+v2=$(mkvol 9098 '{"name":"ctr2","size":"16M"}'); d2=$(attach 9098 $v2)
+echo "GUEST attached: ctr1 $d1, ctr2 $d2"
+mkdir -p /mnt/c1; mount -t ext4 $d1 /mnt/c1 2>&1 | sed 's/^/LOG mount ctr1: /'
+if [ -b "$d1" ] && [ -b "$d2" ] && grep -q " /mnt/c1 " /proc/mounts && has $d1 $v1 && has $d2 $v2; then
+    r attached-recorded PASS
+else
+    r attached-recorded "FAIL"; rec | sed 's/^/LOG record: /'; echo; log adopt-h /run/adopt-h.log 15
+fi
+cp /tmp/pat /mnt/c1/pat; sync
+( n=0; while [ ! -e /tmp/stopw ]; do
+      n=$((n+1)); dd if=/tmp/pat of=/mnt/c1/w bs=4k count=1 seek=$((n % 256)) conv=notrunc,fsync 2>/dev/null \
+          || { echo "write $n" >> /tmp/werr; sleep 1; }
+      echo $n > /tmp/wn
+  done ) & w=$!
+
+STORMBLOCK_ADOPT_TEST_PAUSE_MS=6000 STORMBLOCK_ADOPT_TEST_FAIL_RESTORES=2 \
+    stormblock $tok adopt-ublk --api 127.0.0.1:9099 --data-dir /run/eng5 > /run/adopt-i.log 2>&1 &
+i1=$!
+for i in $(seq 1 100); do grep -q "ms before the stand-down" /run/adopt-i.log && break; sleep 0.1; done
+# Before the stand-down: another adopter, by hand.
+stormblock $tok adopt-ublk > /run/adopt-j.log 2>&1; rc=$?
+if [ "$rc" != 0 ] && grep -q "another hand-over is in progress (pid $i1).*Nothing was stood down" /run/adopt-j.log && alive $h; then
+    r second-refused PASS
+else
+    r second-refused "FAIL (exit $rc)"; log adopt-j /run/adopt-j.log 8
+fi
+# And the incumbent goes on: one attached, one detached and deleted.
+v3=$(mkvol 9098 '{"name":"ctr3","size":"16M"}'); d3=$(attach 9098 $v3)
+dd if=/tmp/pat of=$d3 bs=1M count=4 oflag=direct 2>/dev/null
+api -X DELETE http://127.0.0.1:9098/api/v1/volumes/$v2/attach >/dev/null; gone $d2 || echo "LOG $d2 still there"
+api -X DELETE http://127.0.0.1:9098/api/v1/volumes/$v2 >/dev/null || echo "LOG ctr2 not deleted"
+alive $h && ! grep -q "asking the incumbent" /run/adopt-i.log && echo "GUEST changed before the stand-down: ctr3 $d3 attached, ctr2 deleted" \
+    || r window "FAIL (the stand-down came first)"
+# After it: the boot unit starting the engine again the moment it exits.
+wait $h
+stormblock $tok adopt-ublk > /run/adopt-k.log 2>&1; rc=$?
+if [ "$rc" != 0 ] && grep -q "another hand-over is in progress (pid $i1)" /run/adopt-k.log && alive $i1; then
+    r restart-refused PASS
+else
+    r restart-refused "FAIL (exit $rc)"; log adopt-k /run/adopt-k.log 8
+fi
+n0=$(cat /tmp/wn)
+adopted /run/adopt-i.log $i1 9099
+sleep 2
+n1=$(cat /tmp/wn)
+echo 3 > /proc/sys/vm/drop_caches
+dd if=$d3 of=/tmp/r3 bs=1M count=4 iflag=direct 2>/dev/null
+dd if=/dev/ublkb0 of=/tmp/ri bs=1M count=4 iflag=direct 2>/dev/null
+grep -hE "attached after boot|adopting /dev|not adopted|^Adopted" /run/adopt-i.log | sed 's/^/GUEST attached: /'
+echo "GUEST attached: writes $n0 before, $n1 after; failed: $(cat /tmp/werr 2>/dev/null | wc -l)"
+if alive $i1 && [ ! -e /tmp/werr ] && [ "$n1" -gt "$n0" ] && cmp -s /tmp/pat /mnt/c1/pat \
+   && cmp -s /tmp/pat /tmp/ri && ! grep -q " /mnt/c1 ext4 ro" /proc/mounts; then
+    r attached-mounted PASS
+else
+    r attached-mounted FAIL; log adopt-i /run/adopt-i.log 25; dmesg | tail -8 | sed 's/^/LOG dmesg: /'
+fi
+if cmp -s /tmp/pat /tmp/r3 && [ ! -b $d2 ] && has $d1 $v1 && has $d3 $v3 && ! rec | grep -q "$v2"; then
+    r attached-window PASS
+else
+    r attached-window FAIL; rec | sed 's/^/LOG record: /'; echo; log adopt-i /run/adopt-i.log 25
+fi
+
+# 11. The adopted devices are the new engine's exports: a detach takes one
+#     down, and the other goes through the next hand-over.
+touch /tmp/stopw; wait $w; umount /mnt/c1
+api -X DELETE http://127.0.0.1:9099/api/v1/volumes/$v1/attach >/dev/null
+if gone $d1 && ! has $d1 $v1 && api -X DELETE http://127.0.0.1:9099/api/v1/volumes/$v1 >/dev/null; then
+    r adopted-detach PASS
+else
+    r adopted-detach FAIL; log adopt-i /run/adopt-i.log 10
+fi
+stormblock $tok adopt-ublk --api 127.0.0.1:9100 --data-dir /run/eng6 > /run/adopt-l.log 2>&1 &
+l1=$!
+wait $i1
+adopted /run/adopt-l.log $l1 9100
+rm -f /tmp/r3; dd if=$d3 of=/tmp/r3 bs=1M count=4 iflag=direct 2>/dev/null
+if alive $l1 && cmp -s /tmp/pat /tmp/r3 && has $d3 $v3; then
+    r handed-on PASS
+else
+    r handed-on FAIL; log adopt-l /run/adopt-l.log 20
+fi
+
+# 12. An attached device whose volume is gone costs that device, not the node.
+sed -i "s/$v3/00000000-0000-4000-8000-000000000866/" /run/stormblock/handover.json
+stormblock $tok adopt-ublk --api 127.0.0.1:9101 --data-dir /run/eng7 > /run/adopt-m.log 2>&1 &
+m1=$!
+wait $l1
+adopted /run/adopt-m.log $m1 9101
+rm -f /tmp/rm; dd if=/dev/ublkb0 of=/tmp/rm bs=1M count=4 iflag=direct 2>/dev/null
+timeout 20 stormblock ublk-clear-orphans 2>&1 | sed 's/^/GUEST orphans: /'
+if alive $m1 && cmp -s /tmp/pat /tmp/rm && grep -q "WARNING: adopt: $d3 not adopted, its volume" /run/adopt-m.log && gone $d3; then
+    r volume-gone PASS
+else
+    r volume-gone FAIL; log adopt-m /run/adopt-m.log 20
+fi
+grep -h "asking the incumbent\|has exited; reading\|live again" /run/adopt-i.log | sed 's/^/GUEST timing attached: /'
+
+kill -TERM $m1 2>/dev/null; wait $m1
 echo "GUEST done"
 poweroff -f
 EOF
@@ -364,14 +496,15 @@ mkfs.ext4 -q -F -d "$W/bindisk" "$W/b.img" 512M || { echo "FAIL: mkfs.ext4 -d fo
 
 say "boot $KERNEL in QEMU"
 ACCEL=tcg; [ -w /dev/kvm ] && ACCEL=kvm
-timeout 600 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 4 \
+timeout 780 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 4 \
     -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.gz" \
     -append "console=ttyS0 panic=-1 loglevel=4" \
     -drive file="$W/a.img",if=virtio,format=raw \
     -drive file="$W/b.img",if=virtio,format=raw > "$W/guest.log" 2>&1
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG|PS|WATCHDOG)|panick'
 
-for m in incumbent-serves retry standdown version timing give-up rerun refused version-refused sigterm-handover version-warn sigterm-capture memfd; do
+for m in incumbent-serves retry standdown version timing give-up rerun refused version-refused sigterm-handover version-warn sigterm-capture memfd \
+         attached-recorded second-refused restart-refused attached-mounted attached-window adopted-detach handed-on volume-gone; do
     tr -d '\r' < "$W/guest.log" | grep -q "^RESULT $m PASS" || fail "$m"
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi

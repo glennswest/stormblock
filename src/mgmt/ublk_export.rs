@@ -756,6 +756,10 @@ impl UblkExportManager {
     /// (#866): their servers stop without stopping the devices, which the
     /// next engine adopts from the handover record; no new device is made
     /// from now on. Signals, and returns; the caller waits.
+    ///
+    /// The volumes stay held until this process ends: the API still answers
+    /// while the engine stops, and a delete taken then would leave the
+    /// successor a mounted device with no volume behind it.
     #[cfg(target_os = "linux")]
     pub fn release_all(&mut self) -> ShutdownWait {
         self.releasing = true;
@@ -764,7 +768,6 @@ impl UblkExportManager {
             .into_iter()
             .map(|export| {
                 let _ = export.shutdown.send(true);
-                self.release(&export);
                 (export.device_path, export.done)
             })
             .collect();
@@ -1632,6 +1635,10 @@ mod tests {
         assert_eq!(r.devices_in_order().iter().map(|d| d.dev_id).collect::<Vec<_>>(), vec![0, 91], "a detach leaves the record");
 
         let _ = mgr.release_all();
+        #[cfg(target_os = "linux")]
+        assert!(!mgr.holds.held_by(b).is_empty(), "a volume handed over is not deleted by the engine letting it go");
+        let r = crate::drive::handover::Record::read(&path).unwrap();
+        assert_eq!(r.devices.len(), 2, "letting go leaves the record for the successor");
         mgr.available = true;
         let spec = crate::drive::emulated::EmulatedSpec::parse("emulated://ublk-handing-over?size=16M").unwrap().unwrap();
         let dev: Arc<dyn BlockDevice> = Arc::new(crate::drive::emulated::open(&spec).unwrap());

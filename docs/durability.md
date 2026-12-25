@@ -89,7 +89,8 @@ tests run on.
    the record is rewritten, so after a cut it would be mapped again.
 8. **A handover reads the slabs after the incumbent is gone.** `adopt-ublk`
    stands the incumbent down, waits for its process to exit, then restores
-   (`handover::take_over`). Reading first left the incumbent's last
+   (`handover::take_over`), and what to adopt is read from the handover record
+   again then: the incumbent attaches and detaches until it stops (#866). Reading first left the incumbent's last
    allocations out of the successor's map, with their slots looking free.
    The cost is a gap in which nothing serves the devices, root included
    (#190). What reads nothing from a slab happens before the stand-down

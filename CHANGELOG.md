@@ -4,6 +4,12 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-24 (#866)
+- **fix:** #866 a hand-over takes the devices as they are when the incumbent has exited, not as they were before the slab devices were connected. A device attached in between was adopted by nobody; one detached and deleted in between failed the whole restore, with every device of the node held.
+- **fix:** #866 an attached device whose volume is gone is left out and said, instead of failing the hand-over.
+- **fix:** #866 an engine letting its devices go keeps their volumes held, so a delete while it stops is refused (409) instead of taking the volume from under a mounted device.
+- **test:** #866 `ci-adopt-retry-verify.sh` hands over attached devices in a QEMU guest: a mounted ext4 written throughout, a second adopter before and after the stand-down.
+
 ### 2026-12-24 (#869)
 - **test:** #869 passed on a fresh VM at `daf090c1`: `sh check.sh` (release compile, all-target Clippy, initramfs checks, 1,961 Rust tests, runtime tests). Among them: a flipped bit in either leg of `mirror:2`, in a data strip and in the parity at `raid5:2+1`, read right and repaired; 40 random runs with power cuts; an older engine freeing the checksums' slots. Not measured on hardware.
 - **feat:** #869 a crc32c of every 4 KiB block of a slab, kept in free slots of the slab (0.1 %, no reformat) and checked on every read. A bad block is known on any layout, `mirror:2` and `raid5` included: the read returns the right data from another leg or the stripe, and the bad block is written again. On a single copy the read fails instead of returning wrong bytes. Off by default: `[checksums] create = true` makes them, to be set only once no node can roll back to an engine from before this.

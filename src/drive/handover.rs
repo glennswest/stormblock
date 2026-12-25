@@ -437,6 +437,25 @@ impl Record {
         d
     }
 
+    /// What an adopter takes over (#866): the boot devices, and the attached
+    /// ones `exists` still finds. One detached since it was recorded is left
+    /// out, and said.
+    pub fn adoptable(&self, exists: impl Fn(u32) -> bool) -> Vec<Device> {
+        let mut d = self.devices_in_order();
+        d.retain(|dev| {
+            let keep = dev.attached.is_none() || exists(dev.dev_id);
+            if !keep {
+                tracing::warn!(
+                    "adopt: /dev/ublkb{} ({}) is in the handover record and no longer exists: skipped (#866)",
+                    dev.dev_id,
+                    dev.volume
+                );
+            }
+            keep
+        });
+        d
+    }
+
     /// The devices made after boot replaced by `attached` (#866); the boot
     /// devices kept. Whether anything changed.
     pub fn set_attached(&mut self, mut attached: Vec<Device>) -> bool {
@@ -761,6 +780,9 @@ mod tests {
         let ids: Vec<u32> = r.devices_in_order().iter().map(|d| d.dev_id).collect();
         assert_eq!(ids, vec![0, 1, 90, 97]);
         assert_eq!(r.volumes_in_device_order(), vec!["root", "data", "vol-90", "vol-97"]);
+        // One gone from the kernel is not adopted; a boot device always is.
+        let ids: Vec<u32> = r.adoptable(|id| id == 97).iter().map(|d| d.dev_id).collect();
+        assert_eq!(ids, vec![0, 1, 97]);
         // The same set again: nothing written.
         assert!(!update(&path, |r| r.set_attached(vec![ctr(90, "k90"), ctr(97, "k97")])).unwrap());
         // One detached.
