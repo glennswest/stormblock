@@ -332,6 +332,8 @@ stormblock adopt-ublk --api 127.0.0.1:9096 --data-dir /run/eng2 > /run/adopt-f.l
 f=$!
 for i in $(seq 1 200); do grep -q "Adopted" /run/adopt-f.log && break; alive $f || break; sleep 0.1; done
 dd if=/dev/ublkb0 of=/tmp/rf bs=1M count=4 iflag=direct 2>/dev/null
+# The state is restored after "Adopted" is said, before the API is up.
+for i in $(seq 1 100); do [ -e /run/eng2/marker-144 ] && break; alive $f || break; sleep 0.1; done
 grep -h "final state capture" /run/adopt-e.log | sed 's/^/GUEST sigterm: /'
 if [ "$erc" = 0 ] && cmp -s /run/eng1/marker-144 /run/eng2/marker-144 && [ -b /dev/ublkb0 ] \
    && alive $f && cmp -s /tmp/pat /tmp/rf; then
@@ -461,13 +463,18 @@ fi
 
 # 11. The adopted devices are the new engine's exports: a detach takes one
 #     down, and the other goes through the next hand-over.
-touch /tmp/stopw; wait $w; umount /mnt/c1
-api -X DELETE http://127.0.0.1:9099/api/v1/volumes/$v1/attach >/dev/null
-if gone $d1 && ! has $d1 $v1 && api -X DELETE http://127.0.0.1:9099/api/v1/volumes/$v1 >/dev/null; then
-    r adopted-detach PASS
-else
-    r adopted-detach FAIL; log adopt-i /run/adopt-i.log 10
-fi
+touch /tmp/stopw; wait $w
+del() { curl -s -m 60 -w ' HTTP %{http_code}' -H 'Authorization: Bearer t' -X DELETE http://127.0.0.1:9099/api/v1/volumes/$1 2>&1 | tr -d '\n'; }
+um=$(umount /mnt/c1 2>&1; echo "exit $?")
+a1=$(del $v1/attach); gone $d1; g1=$?
+has $d1 $v1; h1=$?
+a2=$(del $v1)
+echo "GUEST adopted-detach: umount: $um; detach: $a1; device gone: $g1; in the record: $h1; delete: $a2"
+case "$um|$a1|$g1|$h1|$a2" in
+"exit 0|"*"HTTP 200|0|1|"*"HTTP 2"??) r adopted-detach PASS ;;
+*) r adopted-detach FAIL; log adopt-i /run/adopt-i.log 10
+   for m in /proc/[0-9]*/mountinfo; do grep -q "$d1" $m 2>/dev/null && echo "LOG still mounted in ${m%/mountinfo}"; done ;;
+esac
 stormblock $tok adopt-ublk --api 127.0.0.1:9100 --data-dir /run/eng6 > /run/adopt-l.log 2>&1 &
 l1=$!
 wait $i1
