@@ -395,10 +395,18 @@ else
     r attached-recorded "FAIL"; rec | sed 's/^/LOG record: /'; echo; log adopt-h /run/adopt-h.log 15
 fi
 cp /tmp/pat /mnt/c1/pat; sync
+# How long 10 writes with fsync take: a disk of the guest's own (/dev/vdc, what
+# this machine's storage costs), and the mounted volume before and after.
+ten() { # file|device
+    t0=$(cut -d' ' -f1 /proc/uptime)
+    for k in 1 2 3 4 5 6 7 8 9 10; do dd if=/tmp/pat of=$1 bs=4k count=1 seek=$k conv=notrunc,fsync 2>/dev/null; done
+    awk -v a=$t0 -v b=$(cut -d' ' -f1 /proc/uptime) 'BEGIN { printf "%d", (b-a)*1000 }'
+}
+echo "GUEST ten fsyncs before: disk $(ten /dev/vdc) ms, mounted volume $(ten /mnt/c1/t) ms, raw volume $(ten $d2) ms"
 ( n=0; while [ ! -e /tmp/stopw ]; do
       n=$((n+1)); dd if=/tmp/pat of=/mnt/c1/w bs=4k count=1 seek=$((n % 256)) conv=notrunc,fsync 2>/dev/null \
           || { echo "write $n" >> /tmp/werr; sleep 1; }
-      echo $n > /tmp/wn
+      echo $n > /tmp/wn; echo "$n $(cut -d' ' -f1 /proc/uptime)" >> /tmp/wt
   done ) & w=$!
 
 STORMBLOCK_ADOPT_TEST_PAUSE_MS=6000 STORMBLOCK_ADOPT_TEST_FAIL_RESTORES=2 \
@@ -429,14 +437,17 @@ else
 fi
 n0=$(cat /tmp/wn)
 adopted /run/adopt-i.log $i1 9099
-sleep 2
-n1=$(cat /tmp/wn)
+# Writes go on, not one let through: five more within 60 s.
+up=$(cut -d' ' -f1 /proc/uptime)
+for i in $(seq 1 600); do n1=$(cat /tmp/wn); [ "$n1" -ge $((n0 + 5)) ] && break; sleep 0.1; done
+echo "GUEST serving again at $up; writes (number, uptime): $(tail -20 /tmp/wt | tr '\n' ';')"
+echo "GUEST ten fsyncs after: disk $(ten /dev/vdc) ms, mounted volume $(ten /mnt/c1/t) ms"
 echo 3 > /proc/sys/vm/drop_caches
 dd if=$d3 of=/tmp/r3 bs=1M count=4 iflag=direct 2>/dev/null
 dd if=/dev/ublkb0 of=/tmp/ri bs=1M count=4 iflag=direct 2>/dev/null
 grep -hE "attached after boot|adopting /dev|not adopted|^Adopted" /run/adopt-i.log | sed 's/^/GUEST attached: /'
 echo "GUEST attached: writes $n0 before, $n1 after; failed: $(cat /tmp/werr 2>/dev/null | wc -l)"
-if alive $i1 && [ ! -e /tmp/werr ] && [ "$n1" -gt "$n0" ] && cmp -s /tmp/pat /mnt/c1/pat \
+if alive $i1 && [ ! -e /tmp/werr ] && [ "$n1" -ge $((n0 + 5)) ] && cmp -s /tmp/pat /mnt/c1/pat \
    && cmp -s /tmp/pat /tmp/ri && ! grep -q " /mnt/c1 ext4 ro" /proc/mounts; then
     r attached-mounted PASS
 else
@@ -490,6 +501,7 @@ EOF
 chmod +x "$I/init"
 (cd "$I" && find . | cpio -o -H newc 2>/dev/null | gzip -1) > "$W/initrd.gz"
 truncate -s 1G "$W/a.img"
+truncate -s 64M "$W/c.img"
 # #805: the binary on a disk of its own, ext4, as a node's is on a volume.
 mkdir -p "$W/bindisk" && cp "$BIN" "$W/bindisk/stormblock"
 mkfs.ext4 -q -F -d "$W/bindisk" "$W/b.img" 512M || { echo "FAIL: mkfs.ext4 -d for the binary's disk"; exit 1; }
@@ -500,7 +512,8 @@ timeout 780 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 4
     -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.gz" \
     -append "console=ttyS0 panic=-1 loglevel=4" \
     -drive file="$W/a.img",if=virtio,format=raw \
-    -drive file="$W/b.img",if=virtio,format=raw > "$W/guest.log" 2>&1
+    -drive file="$W/b.img",if=virtio,format=raw \
+    -drive file="$W/c.img",if=virtio,format=raw > "$W/guest.log" 2>&1
 tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG|PS|WATCHDOG)|panick'
 
 for m in incumbent-serves retry standdown version timing give-up rerun refused version-refused sigterm-handover version-warn sigterm-capture memfd \
