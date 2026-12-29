@@ -460,6 +460,9 @@ async fn clone(
     // Its source was checked when it was sealed. Walking a filesystem's
     // metadata again for every container is most of what a clone would cost.
     spec.verify = false;
+    // Written once, with what is set on it from here: by `create` beside its
+    // record, by a pull when it is sealed.
+    spec.deferred = true;
     let c = match from {
         Some(l) => template::clone_volume(&state.volume_manager, VolumeId(l.volume), &spec).await?,
         None => {
@@ -627,6 +630,15 @@ pub async fn open_store(cfg: &crate::mgmt::config::ContainersSection) -> anyhow:
     let opts = crate::drive::slab::SlabFormat::new(slot, crate::placement::topology::StorageTier::Hot)
         .with_role(SlabRole::System)
         .with_auto_metadata(bytes);
+    // Sized for many small volumes, not for the slots alone: a root is some
+    // 12 KiB of records however little it holds.
+    let opts = match opts.version {
+        crate::drive::slab::SLAB_VERSION_2 => {
+            let room = opts.metadata_bytes.max((bytes / 64).min(256 * MIB) / MIB * MIB);
+            opts.with_metadata(room)
+        }
+        _ => opts,
+    };
     let slab = crate::drive::slab::Slab::format_with(dev, opts).await.map_err(|e| said(anyhow::anyhow!("{e}")))?;
     tracing::info!("container storage: {path} was blank; slab {} made on it, {} slots of {slot}", slab.slab_id(), slab.total_slots());
     Ok(Some(path))
@@ -1120,7 +1132,14 @@ pub async fn create(state: &Arc<AppState>, req: CreateRequest) -> Result<(Layer,
             // The blank is the image size; the volume, not the filesystem on
             // it, is the size asked.
             let (v, _) = clone(state, None, (kind, fs), least, &name).await?;
-            if let Err(e) = state.volume_manager.lock().await.resize_volume(v, bytes).await {
+            let grown = {
+                let mut vm = state.volume_manager.lock().await;
+                let later = vm.defer_persists();
+                let r = vm.resize_volume(v, bytes).await;
+                let _ = later.owed();
+                r
+            };
+            if let Err(e) = grown {
                 return Err(undo(state, v, Fail::internal(e.to_string())).await);
             }
             (v, bytes)
@@ -1134,7 +1153,14 @@ pub async fn create(state: &Arc<AppState>, req: CreateRequest) -> Result<(Layer,
         uid: None,
         container: None,
     });
-    if let Err(e) = state.volume_manager.lock().await.set_owner(vol, Some(owner)).await {
+    let owned = {
+        let mut vm = state.volume_manager.lock().await;
+        let later = vm.defer_persists();
+        let r = vm.set_owner(vol, Some(owner)).await;
+        let _ = later.owed();
+        r
+    };
+    if let Err(e) = owned {
         return Err(undo(state, vol, Fail::internal(e.to_string())).await);
     }
     let l = Layer {
@@ -1150,7 +1176,11 @@ pub async fn create(state: &Arc<AppState>, req: CreateRequest) -> Result<(Layer,
         failed: None,
     };
     store.change(|r| r.layers.insert(id.clone(), l.clone()));
-    if let Err(e) = store.save().await {
+    // Side by side: either one alone on disk after a crash is known for what
+    // it is (a volume taken on by the same request, a record `missing` its
+    // volume).
+    let (volume, record) = tokio::join!(VolumeManager::persist_detached_checked(&state.volume_manager), store.save());
+    if let Err(e) = volume.map_err(|e| Fail::internal(format!("volume metadata: {e}"))).and(record) {
         store.change(|r| r.layers.remove(&id));
         return Err(undo(state, vol, e).await);
     }
@@ -1390,10 +1420,12 @@ pub async fn commit(state: &Arc<AppState>, id: &str, req: CommitRequest) -> Resu
     let _below = from.parent.as_deref().map(|p| store.pin(p)).transpose()?;
 
     let (snap, consistency, held_ms) = snapshot(state, &from).await?;
+    let (t0, checked) = (std::time::Instant::now(), AtomicU64::new(0));
     let made = async {
         settle(state, snap, Kind::Layer).await?;
         let dev = state.volume_manager.lock().await.get_volume(&snap).ok_or_else(|| Fail::internal("the snapshot vanished"))?;
         settle_fs(&dev).await?;
+        checked.store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
         let size = dev.capacity_bytes();
         drop(dev);
         finish(state, snap, &volume_name(Kind::Layer, &new)).await?;
@@ -1403,6 +1435,11 @@ pub async fn commit(state: &Arc<AppState>, id: &str, req: CommitRequest) -> Resu
         Ok(s) => s,
         Err(e) => return Err(undo(state, snap, e).await),
     };
+    tracing::info!(
+        "container storage: {id} committed as {new}: held {held_ms} ms ({consistency}), checked in {} ms, sealed in {} ms",
+        checked.load(Ordering::Relaxed),
+        t0.elapsed().as_millis() as u64 - checked.load(Ordering::Relaxed)
+    );
     let layer = Layer {
         id: new.clone(),
         kind: Kind::Layer,

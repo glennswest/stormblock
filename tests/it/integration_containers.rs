@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use stormblock::drive::BlockDevice;
@@ -47,14 +47,14 @@ async fn token(State(r): State<Arc<Registry>>, h: HeaderMap, Query(q): Query<Has
     axum::Json(json!({ "token": r.token })).into_response()
 }
 
-async fn v2(State(r): State<Arc<Registry>>, uri: Uri, h: HeaderMap) -> Response {
+async fn v2(State(r): State<Arc<Registry>>, m: Method, uri: Uri, h: HeaderMap) -> Response {
     if h.get("authorization").and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {}", r.token)) {
         let c = format!("Bearer realm=\"http://{}/token\",service=\"test\",scope=\"repository:team/app:pull\"", r.addr);
         return (StatusCode::UNAUTHORIZED, [("www-authenticate", c)]).into_response();
     }
     let last = uri.path().rsplit('/').next().unwrap_or_default().to_string();
     let found = if uri.path().contains("/blobs/") {
-        r.blob_gets.fetch_add(1, Ordering::SeqCst);
+        r.blob_gets.fetch_add(usize::from(m == Method::GET), Ordering::SeqCst);
         r.blobs.lock().unwrap().get(&last).cloned()
     } else {
         r.manifests.lock().unwrap().get(&last).cloned()
