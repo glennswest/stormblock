@@ -15793,7 +15793,7 @@ file = "{state}"
             ("both-legs", 0x11u8, CreateOptions::redundant(RedundancyPolicy::mirror(2)).in_role(crate::drive::slab::SlabRole::System)),
             ("blob-on-the-leg", 0x22, CreateOptions::pinned_to(leg_id)),
             ("blob-in-pieces", 0x33, CreateOptions::pinned_to(sys_id)),
-            // The release's own name: the release's copy takes its place.
+            // A copy set aside: not carried, and said.
             ("svc@old", 0x44, CreateOptions::pinned_to(leg_id)),
         ] {
             let id = node.create_volume_with(name, 8 * MIB, options).await.unwrap();
@@ -15803,10 +15803,14 @@ file = "{state}"
             made.push((name, mark, id));
         }
         // One extent of it on the leg alone.
-        crate::placement::PlacementEngine::new()
-            .migrate_extent(node.gem(), node.registry(), made[2].2, 1, leg_id)
-            .await
-            .unwrap();
+        {
+            let mut g = node.gem().write().await;
+            let mut reg = node.registry().write().await;
+            crate::placement::PlacementEngine::new()
+                .migrate_extent(&mut g, &mut reg, made[2].2, 1, Some(leg_id))
+                .await
+                .unwrap();
+        }
         for (_, _, id) in &made {
             node.seal_volume(*id, None).await.unwrap();
         }
