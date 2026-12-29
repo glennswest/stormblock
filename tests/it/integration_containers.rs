@@ -186,14 +186,14 @@ fn config(dir: &TempDir) -> StormBlockConfig {
     c.management.node_name = Some("lite1".into());
     c.management.api_token = Some(TOKEN.into());
     c.management.admin_token = Some("admin-token".into()); // notsecret
-    c.management.data_dir = dir.path().join("data").display().to_string();
+    c.management.data_dir = Some(dir.path().join("data").display().to_string());
     c.containers.image_size = "256M".into();
     c
 }
 
 async fn state(dir: &TempDir) -> Arc<AppState> {
     let c = config(dir);
-    std::fs::create_dir_all(&c.management.data_dir).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
     let devices = common::create_file_devices(dir, 2, 768 * 1024 * 1024).await;
     let array = RaidArray::create(RaidLevel::Raid1, devices, None).await.unwrap();
     let id = array.array_id();
