@@ -70,6 +70,23 @@ says how it was held: `frozen`; `synced` where the filesystem cannot be frozen;
 **Limits.** `PUT /api/v1/namespaces/containers/quota {max_volumes, max_bytes}`
 bounds them together; `size` bounds one container.
 
+## What it costs
+
+`ci-containers-verify.sh`, 2026-12-29, a QEMU guest (Linux 7.3.6, 4 vCPU) on a
+busy shared disk, the store a file on ext4; 100 roots of one image:
+
+| | the disk as it is | its flushes nearly free |
+|---|---|---|
+| one durable 4 KiB write | 96 ms | 7 ms |
+| a root, median | 189 ms | 46 ms |
+| a commit: writes held | 543 ms | 298 ms |
+| a commit: the new layer checked | 5.8 s | 8.2 s |
+
+A root is answered when it is durable, so its time is mostly the disk's: about
+two durable writes. Each root took one 1 MiB slot, for its own filesystem UUID.
+The first empty filesystem of a size took 3.9 s, once. Not measured on NVMe or
+on StormKernel.
+
 ## What a containers/storage driver calls
 
 | graph driver | here |
@@ -89,5 +106,6 @@ bounds them together; `size` bounds one container.
   next engine adopts them; the service above does not do that, so containers
   are stopped before it is.
 - **The changes of a layer as a tar** (#879), for a push of a committed image.
+- **A quick check at a commit** (#882): the whole filesystem is walked.
 - **XFS for images**: their tars are unpacked into ext4. Data volumes may be
   XFS.

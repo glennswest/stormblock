@@ -7,6 +7,7 @@
 ### 2026-12-29 (#877)
 - **feat:** #877 container storage, `/api/v1/container-storage`: OCI images pulled by tag or digest into sealed volumes (layers shared by chain id, every digest and diff id checked), container roots as copy-on-write clones, data volumes (ext4, XFS), layers written from a tar and sealed, a running root committed to a new image, deletes that prune, sizes, usage. No overlayfs. `docs/container-storage.md`.
 - **feat:** #877 `[containers]`: `store`, a blank partition or a file that becomes the engine's slab at start, never one that holds something; `namespace`, `image_size`, `template`, `ca_files`.
+- **test:** #877 `ci-containers-verify.sh`: 100 roots of one image, a mounted root committed, a restart, over ublk in a QEMU guest; the times are in `docs/container-storage.md`.
 - **feat:** #877 the engine as a service of one machine (StormCOS Lite): `systemd/stormblock.service`, `deploy/lite/stormblock.toml`, `deploy/build-rpm.sh`.
 
 ### 2026-12-24 (#866)
