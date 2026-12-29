@@ -1163,6 +1163,7 @@ pub async fn create(state: &Arc<AppState>, req: CreateRequest) -> Result<(Layer,
     if let Err(e) = owned {
         return Err(undo(state, vol, Fail::internal(e.to_string())).await);
     }
+    crate::lockwatch::step("settle");
     let l = Layer {
         id: id.clone(),
         kind,
@@ -1180,6 +1181,7 @@ pub async fn create(state: &Arc<AppState>, req: CreateRequest) -> Result<(Layer,
     // it is (a volume taken on by the same request, a record `missing` its
     // volume).
     let (volume, record) = tokio::join!(VolumeManager::persist_detached_checked(&state.volume_manager), store.save());
+    crate::lockwatch::step("records");
     if let Err(e) = volume.map_err(|e| Fail::internal(format!("volume metadata: {e}"))).and(record) {
         store.change(|r| r.layers.remove(&id));
         return Err(undo(state, vol, e).await);

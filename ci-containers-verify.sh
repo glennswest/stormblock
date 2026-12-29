@@ -98,7 +98,8 @@ want() { # NAME CODE curl-args…
 num() { sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p" | head -1; }
 dev() { api -X POST $A/layers/$1/attach -d '{}' | sed -n 's/.*"device_hint":"\([^"]*\)".*/\1/p'; }
 # What one durable write costs on this disk: a clone is a handful of them.
-t0=$(cut -d' ' -f1 /proc/uptime); dd if=/dev/zero of=/var/lib/stormblock/t bs=4096 count=100 oflag=dsync 2>/dev/null; t1=$(cut -d' ' -f1 /proc/uptime)
+up() { cut -d' ' -f1 /proc/uptime; }
+t0=$(up); i=0; while [ $i -lt 100 ]; do dd if=/dev/zero of=/var/lib/stormblock/t bs=4096 count=1 conv=fsync 2>/dev/null; i=$((i+1)); done; t1=$(up)
 flush=$(awk "BEGIN{print ($t1-$t0)*10}"); rm /var/lib/stormblock/t
 echo "GUEST a durable 4 KiB write: $flush ms"
 start
@@ -117,6 +118,7 @@ while [ $i -lt 100 ]; do
 done
 [ "$(grep -c '^201 ' /tmp/times)" = 100 ] && r hundred-roots PASS || r hundred-roots "FAIL ($(head -c 300 /tmp/body))"
 cut -d' ' -f2 /tmp/times | awk '{print $1*1000}' | sort -n > /tmp/ms
+grep "api: POST /api/v1/container-storage/layers 201" /run/sb.log | tail -5 | sed 's/^/LOG /'
 echo "GUEST clone ms: median $(sed -n 50p /tmp/ms), 99th $(sed -n 99p /tmp/ms), first $(head -1 /tmp/times | awk '{print $2*1000}')"
 # Milliseconds of its own; the rest is the disk's, counted in its writes.
 awk -v f=$flush 'NR==50 { exit !($1 < 50 + 12 * f) }' /tmp/ms && r clone-in-ms PASS || r clone-in-ms FAIL
@@ -162,18 +164,21 @@ kill -TERM $E; wait $E; umount /var/lib/stormblock; poweroff -f
 EOF
 chmod +x "$I/init"
 (cd "$I" && find . | cpio -o -H newc 2>/dev/null | gzip -1) > "$W/initrd.gz"
-truncate -s 12G "$W/a.img"; mkfs.ext4 -q "$W/a.img"
-
-say "boot $KERNEL in QEMU"
+# Twice: on the disk as it is, then with its flushes free, which leaves what a
+# clone costs in the engine itself.
 ACCEL=tcg; [ -w /dev/kvm ] && ACCEL=kvm
-timeout 600 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 4 \
+for cache in none unsafe; do
+rm -f "$W/a.img"; truncate -s 12G "$W/a.img"; mkfs.ext4 -q "$W/a.img"
+say "boot $KERNEL in QEMU, the disk cache=$cache"
+timeout 900 qemu-system-x86_64 -machine q35,accel=$ACCEL -cpu max -m 2048 -smp 4 \
     -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.gz" \
     -append "console=ttyS0 panic=-1 loglevel=4" \
-    -drive file="$W/a.img",if=virtio,format=raw,cache=none > "$W/guest.log" 2>&1
-tr -d '\r' < "$W/guest.log" | grep -E '^(RESULT|GUEST|LOG)|panick'
+    -drive file="$W/a.img",if=virtio,format=raw,cache=$cache > "$W/guest.log" 2>&1
+tr -d '\r' < "$W/guest.log" | grep -aE '^(RESULT|GUEST|LOG)|panick'
 
 for m in store-made ublk layer diff seal hundred-roots clone-in-ms roots-share mounts chroot same apart in-use commit frozen from-commit commit-holds larger grow grown restart restart-data detach delete; do
-    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$m"
+    grep -q "^RESULT $m PASS" <(tr -d '\r' < "$W/guest.log") || fail "$m (cache=$cache)"
+done
 done
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "FAILURES: $FAILS"; exit 1

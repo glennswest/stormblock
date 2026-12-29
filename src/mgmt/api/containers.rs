@@ -57,7 +57,7 @@ impl IntoResponse for Fail {
 /// Work that goes on to its end when the caller hangs up: a volume half made
 /// is nobody's.
 async fn whole<T: Send + 'static>(work: impl std::future::Future<Output = Result<T, Fail>> + Send + 'static) -> Result<T, Fail> {
-    tokio::spawn(work)
+    crate::lockwatch::spawn_whole(work)
         .await
         .unwrap_or_else(|e| Err(Fail { status: 500, reason: "internal", message: e.to_string() }))
 }
