@@ -179,6 +179,25 @@ pub fn reach_of(device_path: &str) -> Option<(String, String)> {
     }
 }
 
+/// [`reach_of`], read from the kernel now and not from a table up to two
+/// seconds old (#877): a filesystem mounted a moment ago is one to freeze.
+pub fn reach_now(device_path: &str) -> Option<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let rdev = std::fs::metadata(device_path).ok()?.rdev();
+        let want = format!("{}:{}", libc::major(rdev), libc::minor(rdev));
+        let t = read_mount_tables();
+        let at = t.get(&want)?.first()?.clone();
+        Some((at, t.reach(&want)?.clone()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = device_path;
+        None
+    }
+}
+
 /// Every place `device_path` is mounted on the node, in every mount
 /// namespace (#658): a service's `/state`, a pod's `/var/log/pods`, not only
 /// what PID 1 and this engine see. The node's own namespace first.

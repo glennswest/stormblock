@@ -535,6 +535,8 @@ fn is_destructive_274(method: &Method, path: &str) -> bool {
     false
 }
 
+const CONTAINER_STORAGE: &str = "/api/v1/container-storage";
+
 /// Classify a request (#274). See [`Class`].
 pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Class {
     // A recovery can leave the apiserver down. Expose only this verdict,
@@ -544,6 +546,12 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Class {
     }
     if is_public(path) || is_boot_claim(method, path) || is_golden_content(method, path) {
         return Class::Public;
+    }
+    // Container storage (#877): a runtime seals, writes and deletes the roots,
+    // layers and images it made there with the node's token, as the registry
+    // deletes its blobs. It reaches no volume the surface did not make.
+    if path == CONTAINER_STORAGE || path.strip_prefix(CONTAINER_STORAGE).is_some_and(|r| r.starts_with('/')) {
+        return Class::Ordinary;
     }
     if *method == Method::DELETE {
         if let Some(id) = volume_delete(path) {

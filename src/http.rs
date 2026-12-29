@@ -255,6 +255,10 @@ impl Client {
         self.request(hyper::Method::GET, url.as_ref())
     }
 
+    pub fn head(&self, url: impl AsRef<str>) -> RequestBuilder {
+        self.request(hyper::Method::HEAD, url.as_ref())
+    }
+
     pub fn delete(&self, url: impl AsRef<str>) -> RequestBuilder {
         self.request(hyper::Method::DELETE, url.as_ref())
     }
@@ -277,6 +281,8 @@ impl Client {
             timeout: None,
             bearer: self.bearer.clone(),
             range: None,
+            headers: Vec::new(),
+            max_body: usize::MAX,
         }
     }
 }
@@ -292,7 +298,13 @@ pub struct RequestBuilder {
     bearer: Option<String>,
     /// `Range: bytes=from-to` (inclusive), when asked (#656).
     range: Option<(u64, u64)>,
+    headers: Headers,
+    /// The most the answer's body may be (#877).
+    max_body: usize,
 }
+
+/// Extra request headers (#877: a registry's `Accept`, its `Authorization`).
+pub type Headers = Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>;
 
 impl RequestBuilder {
     /// Ask for bytes `from..=to` only (#656: a peer volume's extents, by
@@ -300,6 +312,19 @@ impl RequestBuilder {
     /// caller checks the length.
     pub fn range(mut self, from: u64, to: u64) -> Self {
         self.range = Some((from, to));
+        self
+    }
+
+    /// Send these headers too. An `Authorization` among them goes only to the
+    /// host first asked, never to where it redirects.
+    pub fn headers(mut self, headers: Headers) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Refuse an answer whose body is longer than `n` bytes.
+    pub fn max_body(mut self, n: usize) -> Self {
+        self.max_body = n;
         self
     }
 
@@ -427,16 +452,17 @@ impl RequestBuilder {
                 bearer: self.bearer.as_deref(),
                 range_from: self.range.map(|r| r.0).unwrap_or(0),
                 range_to: self.range.map(|r| r.1),
+                headers: &self.headers,
             };
             let (_, resp) = self.client.exchange(ask, deadline).await?;
             let status = StatusCode(resp.status().as_u16());
-            let body = resp
-                .into_body()
+            let headers = resp.headers().clone();
+            let body = http_body_util::Limited::new(resp.into_body(), self.max_body)
                 .collect()
                 .await
                 .map_err(|e| Error::Body(e.to_string()))?
                 .to_bytes();
-            Ok(Response { status, body })
+            Ok(Response { status, headers, body })
         };
         match tokio::time::timeout(deadline, fut).await {
             Ok(r) => r,
@@ -455,7 +481,7 @@ impl Client {
         crate::retry::with_backoff(&what, crate::retry::Policy::NETWORK, Error::class, |_| async {
             // Bounded (#359): a HEAD that never answers held an import for
             // ever. Redirects followed (#113).
-            let ask = Ask { method: hyper::Method::HEAD, url, body: Bytes::new(), content_type: None, bearer: None, range_from: 0, range_to: None };
+            let ask = Ask { method: hyper::Method::HEAD, url, body: Bytes::new(), content_type: None, bearer: None, range_from: 0, range_to: None, headers: &[] };
             let (_, resp) = self.exchange(ask, self.timeout).await?;
             let status = resp.status().as_u16();
             if crate::retry::classify_status(status) == crate::retry::Class::Transient {
@@ -477,8 +503,8 @@ impl Client {
     /// A GET from byte `from` on (a `Range` request when `from > 0`), bounded
     /// to the headers by the client's timeout. Answers whether the server
     /// resumed (206) or started over (200), and the body.
-    async fn get_from(&self, url: &str, from: u64) -> Result<(String, bool, hyper::body::Incoming), Error> {
-        let ask = Ask { method: hyper::Method::GET, url, body: Bytes::new(), content_type: None, bearer: None, range_from: from, range_to: None };
+    async fn get_from(&self, url: &str, from: u64, headers: &Headers) -> Result<(String, bool, hyper::body::Incoming), Error> {
+        let ask = Ask { method: hyper::Method::GET, url, body: Bytes::new(), content_type: None, bearer: None, range_from: from, range_to: None, headers };
         let (landed, resp) = self.exchange(ask, self.timeout).await?;
         let status = resp.status().as_u16();
         // Which URL in the chain answered (#113): a mirror's 404 is not the
@@ -524,6 +550,11 @@ impl Client {
             // that host points.
             if let Some(t) = ask.bearer.filter(|_| origin_of(&url) == first_origin) {
                 req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            for (name, value) in ask.headers {
+                if name != hyper::header::AUTHORIZATION || origin_of(&url) == first_origin {
+                    req = req.header(name, value);
+                }
             }
             let req = req.body(Full::new(body.clone())).map_err(|e| Error::Request(e.to_string()))?;
             let resp = tokio::time::timeout(deadline, self.inner.request(req))
@@ -603,6 +634,20 @@ impl Client {
         url: &str,
         tx: tokio::sync::mpsc::Sender<Bytes>,
     ) -> Result<u64, Error> {
+        self.get_to_channel_with(url, Vec::new(), tx).await
+    }
+
+    /// [`get_to_channel`](Self::get_to_channel) with request headers (#877).
+    pub async fn get_to_channel_with(
+        &self,
+        url: &str,
+        headers: Headers,
+        tx: tokio::sync::mpsc::Sender<Bytes>,
+    ) -> Result<u64, Error> {
+        // A resume asks the place the first request was sent on to, which is
+        // not a host the credential was meant for unless it is the same one.
+        let elsewhere: Headers =
+            headers.iter().filter(|(n, _)| *n != hyper::header::AUTHORIZATION).cloned().collect();
         let seen = std::sync::atomic::AtomicU64::new(0);
         let what = format!("GET {url} (streamed)");
         let classify = |e: &Error| match e {
@@ -617,7 +662,8 @@ impl Client {
         crate::retry::with_backoff_progress(&what, crate::retry::Policy::TRANSFER, classify, progress, |_| async {
             let from = seen.load(std::sync::atomic::Ordering::SeqCst);
             let target = at.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let (landed, resumed, mut body) = self.get_from(&target, from).await?;
+            let send = if origin_of(&target) == origin_of(url) { &headers } else { &elsewhere };
+            let (landed, resumed, mut body) = self.get_from(&target, from, send).await?;
             *at.lock().unwrap_or_else(|e| e.into_inner()) = landed;
             if from > 0 && !resumed {
                 return Err(Error::Url(format!(
@@ -656,7 +702,7 @@ impl Client {
         let r = crate::retry::with_backoff_progress(&what, crate::retry::Policy::TRANSFER, Error::class, progress, |_| async {
             let have = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
             let target = at.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let (landed, resumed, mut body) = self.get_from(&target, have).await?;
+            let (landed, resumed, mut body) = self.get_from(&target, have, &Vec::new()).await?;
             *at.lock().unwrap_or_else(|e| e.into_inner()) = landed;
             let mut file = if resumed && have > 0 {
                 tokio::fs::OpenOptions::new().append(true).open(path).await
@@ -698,6 +744,7 @@ struct Ask<'a> {
     range_from: u64,
     /// The last byte of a bounded range (#656).
     range_to: Option<u64>,
+    headers: &'a [(hyper::header::HeaderName, hyper::header::HeaderValue)],
 }
 
 /// `scheme://authority` of a URL, for "is this the same host".
@@ -749,10 +796,16 @@ fn resolve(base: &str, location: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Response {
     status: StatusCode,
+    headers: hyper::HeaderMap,
     body: Bytes,
 }
 
 impl Response {
+    /// A header of the answer, when it is there and is text.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
     pub fn status(&self) -> StatusCode {
         self.status
     }

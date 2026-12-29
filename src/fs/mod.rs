@@ -29,6 +29,7 @@ pub mod ext4;
 pub mod ext4_free;
 pub mod files;
 pub mod readahead;
+pub mod freeze;
 pub mod grow;
 pub mod template;
 pub mod survey;

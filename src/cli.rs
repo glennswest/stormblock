@@ -1870,9 +1870,13 @@ pub async fn run() -> anyhow::Result<()> {
         }
     }
 
+    // The container store (#877): a slab made on it at first, a drive like
+    // the others from then on, and never served as one.
+    let container_store = mgmt::containers::open_store(&config.containers).await?;
+
     // Collect device paths from config
     // An emulated drive's entry is spelled as its `emulated://` URI (#208).
-    let device_paths: Vec<String> = config
+    let mut device_paths: Vec<String> = config
         .drives
         .iter()
         .enumerate()
@@ -1880,13 +1884,18 @@ pub async fn run() -> anyhow::Result<()> {
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     // Each drive's keys (#213, #822), by position: never in its path.
-    let device_secrets: Vec<crate::drive::nvmeof_dev::FabricKeys> = config
+    let mut device_secrets: Vec<crate::drive::nvmeof_dev::FabricKeys> = config
         .drives
         .iter()
         .enumerate()
         .map(|(i, d)| Ok(crate::drive::nvmeof_dev::FabricKeys { dhchap: d.dhchap(i)?, tls: d.tls(i)? }))
         .collect::<Result<_, String>>()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if let Some(store) = container_store.as_ref().filter(|s| !device_paths.contains(s)) {
+        device_paths.push(store.clone());
+        device_secrets.push(Default::default());
+    }
 
     // The control port answers health during a long restart, before a slow
     // shelf has finished opening. Storage routes stay unavailable until the
@@ -2056,6 +2065,13 @@ pub async fn run() -> anyhow::Result<()> {
         metrics::gauge!("stormblock_capacity_bytes").set(
             drives.iter().map(|d| d.capacity_bytes() as f64).sum::<f64>()
         );
+
+        // The container store is the engine's own: no raw namespace, no LUN,
+        // no array member (#877).
+        if let Some(store) = &container_store {
+            let opened = state.drives.read().await;
+            drives.retain(|d| !opened.iter().any(|i| i.path == *store && Arc::ptr_eq(&i.device, d)));
+        }
 
         // Phase 2: the arrays and volumes the config declares (#165); `--raid`
         // and `--volume` are the command line's way of declaring them

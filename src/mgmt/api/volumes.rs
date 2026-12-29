@@ -2747,7 +2747,7 @@ pub struct AttachRequest {
 /// What `/v1` has and this does not — epochs, fencing, the read-write
 /// master gate and the dual-attach window — is the CSI contract, and a
 /// caller that wants those uses `/v1`. This is the local-node door.
-async fn attach_volume(
+pub(crate) async fn attach_volume(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     body: Option<Json<AttachRequest>>,
@@ -2929,7 +2929,7 @@ fn peer_error(e: crate::mgmt::peers::PeerError) -> Response {
 
 /// `GET /api/v1/volumes/{id}/attach` — how the volume is being served
 /// right now, if it is.
-async fn get_attach(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+pub(crate) async fn get_attach(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     // A peer's volume attached here (#328).
     if let Ok(u) = id.parse::<Uuid>() {
         if let Some(a) = state.peer_attaches.lock().await.get(&u).cloned() {
@@ -3001,7 +3001,7 @@ pub struct DetachQuery {
 
 /// `DELETE /api/v1/volumes/{id}/attach` — stop serving it: the ublk device
 /// goes, the NVMe namespace is withdrawn. Idempotent.
-async fn detach_volume(
+pub(crate) async fn detach_volume(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<DetachQuery>,

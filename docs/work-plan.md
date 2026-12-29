@@ -1,5 +1,33 @@
 # stormblock — work plan
 
+## #877 container storage on Lite and StormKernel — 2026-12-29
+
+**What is there already:** thin clones, tar unpack with whiteouts, sealing,
+blank templates, ublk attach, per-namespace quotas and usage.
+
+**Plan.**
+1. `src/http.rs`: request headers, response headers, an authenticated
+   streamed GET. `src/oci.rs`: references, manifests and indexes, registry
+   tokens, layers checked by digest and diff id while they stream
+   (gzip, zstd by `ruzstd`: pure Rust, no other new crate, plain tar).
+2. `src/mgmt/containers.rs` + `api/containers.rs`: `/api/v1/container-storage`.
+   A layer is a sealed volume cloned from its parent's (shared between images
+   by chain id), an image is its top layer and its config, a root is a clone
+   of it, a data volume a clone of a blank. Commit: the mounted filesystem
+   frozen, snapshotted, thawed, its journal replayed on the snapshot, sealed.
+   Records in `containers.json`; the volumes in a namespace of their own
+   (quota, usage).
+3. `[containers] store`: a partition or a file, formatted as a slab at start
+   only when it is blank, never exported raw. A service unit, a config, an RPM
+   recipe for Lite.
+4. Tests in `tests/it`, a guest test (100 roots of one image over ublk, clone
+   times, commit of a mounted root), `docs/container-storage.md`.
+
+**Decided here:** ublk, not NVMe/TCP loopback: StormKernel has no NVMe/TCP
+host (stormkernel-nvme#25), and its ublk side is stormkernel#579 and
+stormkernel-block#137. The blank ext4 is made once per node by the engine's own
+library, sealed, and cloned from then on: no mkfs per container.
+
 ## #869 per-block checksums (bit rot) — 2026-12-22
 
 - Read the scrub (`volume/thin/scrub.rs`), the leg read/write paths
