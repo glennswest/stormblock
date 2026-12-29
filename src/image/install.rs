@@ -80,6 +80,9 @@ pub struct Plan {
     /// The other system legs' slabs (#573) a carried volume is read from
     /// (#880): linked to this node's slabs, their records read.
     pub carry_legs: HashSet<SlabId>,
+    /// Slabs a write of a carried volume failed on: what is there is old, and
+    /// is read only when no other copy is (#880).
+    pub stale: HashMap<VolumeId, HashSet<SlabId>>,
     /// Volumes the node made that this install does not carry, each with why
     /// (#880): said by name and counted, never left out in silence.
     pub not_carried: Vec<(String, String)>,
@@ -353,10 +356,14 @@ pub async fn plan_paired(
     let readable: HashSet<SlabId> = own_ids.iter().chain(leg_ids.iter()).copied().collect();
     let mut out_of_reach: Vec<String> = Vec::new();
     let mut carry_legs: HashSet<SlabId> = HashSet::new();
+    let mut stale: HashMap<VolumeId, HashSet<SlabId>> = HashMap::new();
     let mut to_carry = |v: &crate::volume::metadata::VolumeRecord| {
         let n = extents_out_of_reach(v, &readable);
         if n > 0 {
             out_of_reach.push(format!("{} ({n} extent(s))", v.name));
+        }
+        if !v.failed_slabs.is_empty() {
+            stale.insert(v.id, v.failed_slabs.iter().copied().collect());
         }
         carry_legs.extend(v.extents.values().flat_map(|l| l.legs().map(|g| g.slab_id).collect::<Vec<_>>()).filter(|s| leg_ids.contains(s)));
     };
@@ -508,6 +515,7 @@ pub async fn plan_paired(
         missing,
         system_unreadable,
         carry_legs,
+        stale,
         not_carried,
         leg_findings,
     })
@@ -869,7 +877,8 @@ pub async fn carry(device: &Arc<dyn BlockDevice>, plan: &Plan) -> anyhow::Result
 
 /// [`carry`], out of a system half on `system` (#402) and off the other
 /// system legs, on `legs` (#880): an extent is read from the system slab where
-/// it has a leg there, else from the leg that holds it.
+/// it has a leg there, else from the leg that holds it; a copy the volume's
+/// record says is old ([`Plan::stale`]) only when there is no other.
 pub async fn carry_split(
     device: &Arc<dyn BlockDevice>,
     system: Option<&Arc<dyn BlockDevice>>,
@@ -928,7 +937,15 @@ pub async fn carry_split(
                 // One leg moves; the extent's others in the system half are
                 // laid again with it. One the data half holds already needs
                 // no leg's copy.
-                let Some(leg) = sources.iter().find_map(|s| loc.leg_on(*s)) else { continue };
+                let old = |s: &SlabId| plan.stale.get(id).is_some_and(|f| f.contains(s));
+                let Some(leg) = sources
+                    .iter()
+                    .filter(|s| !old(s))
+                    .chain(sources.iter().filter(|s| old(s)))
+                    .find_map(|s| loc.leg_on(*s))
+                else {
+                    continue;
+                };
                 if Some(leg.slab_id) != plan_system && loc.legs().any(|l| !sources.contains(&l.slab_id)) {
                     continue;
                 }

@@ -15739,13 +15739,14 @@ file = "{state}"
     }
 
     /// #880 (forge1, 2026-12: 63 sealed registry blobs gone after an
-    /// install, nothing said): the system half on two legs. What the node made
+    /// install, nothing said): the system half on four legs. What the node made
     /// on the second leg alone is in that leg's records only, which an install
     /// did not read before it laid the leg again. It is carried, every byte,
     /// under its id, sealed as it was; so is a volume with only some of its
     /// extents there. With the leg not to be read, a volume known to have
     /// extents on it stops the install with nothing written; and a volume of
-    /// the node's that is left behind is named.
+    /// the node's that is left behind is named. A copy the record says is old
+    /// is not the one carried.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_install_carries_what_the_node_made_on_another_system_leg() {
         let _serial = crate::testlock::flow().await; // #585: process-wide state, one test at a time
@@ -15762,7 +15763,7 @@ file = "{state}"
             std::fs::File::create(&p).unwrap().set_len(20 * 1024 * MIB).unwrap();
             p
         };
-        let (ssd, leg) = (sparse("ssd.raw"), sparse("leg.raw"));
+        let (ssd, leg, third, fourth) = (sparse("ssd.raw"), sparse("leg.raw"), sparse("leg3.raw"), sparse("leg4.raw"));
         let claim_of = |image: &str, name: &str| {
             let p = dir.path().join(name).display().to_string();
             std::fs::copy(image, &p).unwrap();
@@ -15779,18 +15780,21 @@ file = "{state}"
         flow_into(&claim, &flow).await;
         let sys_id = crate::drive::slab::SlabId(uuid::Uuid::parse_str(&flow.system_slab).unwrap());
         let data_id = crate::drive::slab::SlabId(uuid::Uuid::parse_str(&flow.data_slab).unwrap());
-        let leg_id = {
-            let dev = super::open_storage(&leg).await.unwrap();
+        let mut leg_ids = Vec::new();
+        for path in [&leg, &third, &fourth] {
+            let dev = super::open_storage(path).await.unwrap();
             let mut layout = crate::image::local::LocalLayout::for_drive(dev.capacity_bytes());
             layout.slot_size = crate::volume::DEFAULT_EXTENT_SIZE;
-            crate::image::local::lay_system_drive(dev, &layout).await.unwrap().system.slab_id()
-        };
+            leg_ids.push(crate::image::local::lay_system_drive(dev, &layout).await.unwrap().system.slab_id());
+        }
+        let leg_id = leg_ids[0];
+        let drives = [ssd.clone(), hdd.clone(), leg.clone(), third.clone(), fourth.clone()];
 
         let bytes = |mark: u8| -> Vec<u8> { (0..8 * MIB as usize).map(|i| (i % 251) as u8 ^ mark).collect() };
-        let (mut node, _) = super::open_slabs_resuming(&[ssd.clone(), hdd.clone(), leg.clone()], None, false).await.unwrap();
+        let (mut node, _) = super::open_slabs_resuming(&drives, None, false).await.unwrap();
         let mut made = Vec::new();
         for (name, mark, options) in [
-            ("both-legs", 0x11u8, CreateOptions::redundant(RedundancyPolicy::mirror(2)).in_role(crate::drive::slab::SlabRole::System)),
+            ("every-leg", 0x11u8, CreateOptions::redundant(RedundancyPolicy::mirror(4)).in_role(crate::drive::slab::SlabRole::System)),
             ("blob-on-the-leg", 0x22, CreateOptions::pinned_to(leg_id)),
             ("blob-in-pieces", 0x33, CreateOptions::pinned_to(sys_id)),
             // A copy set aside: not carried, and said.
@@ -15814,11 +15818,25 @@ file = "{state}"
         for (_, _, id) in &made {
             node.seal_volume(*id, None).await.unwrap();
         }
+        // The system drive's copy of the mirrored one is old: a write failed
+        // there, the record says so, and its bytes are not the volume's.
+        {
+            let old = {
+                let g = node.gem().read().await;
+                g.lookup(made[0].2, 0).unwrap().leg_on(sys_id).expect("a leg on the system drive")
+            };
+            let reg = node.registry().read().await;
+            let slab = reg.get(&sys_id).unwrap();
+            let at = slab.data_offset() + old.slot_idx * slab.slot_size();
+            slab.device().write(at, &[0xEEu8; 4096]).await.unwrap();
+            slab.device().flush().await.unwrap();
+        }
+        node.get_volume_handle(&made[0].2).unwrap().set_failed_slabs([sys_id]);
         node.persist_checked().await.unwrap();
         drop(node);
 
         // The cause: the leg's volume is in no other slab's records.
-        for (path, there) in [(&ssd, false), (&hdd, false), (&leg, true)] {
+        for (path, there) in [(&ssd, false), (&hdd, false), (&leg, true), (&third, false), (&fourth, false)] {
             let dev = super::open_storage(path).await.unwrap();
             let mut names = Vec::new();
             for f in crate::drive::discover::slabs_in_partitions(&dev).await {
@@ -15838,17 +15856,20 @@ file = "{state}"
             .expect_err("extents on a leg that is not read")
             .to_string();
         assert!(e.contains("blob-in-pieces (1 extent(s))") && e.contains("nothing written"), "{e}");
-        assert!(!e.contains("both-legs"), "a mirrored volume loses nothing: {e}");
+        assert!(!e.contains("every-leg"), "a mirrored volume loses nothing: {e}");
         drop(mgr);
 
         // The plan names what stays behind.
-        let legs = vec![leg.clone()];
+        let legs = vec![leg.clone(), third.clone(), fourth.clone()];
         {
             let hdd_dev = super::open_storage(&hdd).await.unwrap();
             let ssd_dev = super::open_storage(&ssd).await.unwrap();
-            let leg_dev = super::open_storage(&leg).await.unwrap();
+            let mut leg_devs = Vec::new();
+            for l in &legs {
+                leg_devs.push(super::open_storage(l).await.unwrap());
+            }
             let release = ["svc"].iter().map(|s| s.to_string()).collect();
-            let plan = crate::image::install::plan_split(&hdd_dev, Some(&ssd_dev), &release, &[leg_dev]).await.unwrap();
+            let plan = crate::image::install::plan_split(&hdd_dev, Some(&ssd_dev), &release, &leg_devs).await.unwrap();
             let lines = plan.left_behind_lines();
             assert!(lines.iter().any(|l| l.contains("NOT CARRIED: svc@old")), "{lines:?}");
             assert!(lines.iter().any(|l| l.contains("1 volume(s) of the node's not carried")), "{lines:?}");
@@ -15864,10 +15885,12 @@ file = "{state}"
         let flow = flow.expect("laid again");
         let mut carried = report.expect("the data half kept").carried;
         carried.sort();
-        assert_eq!(carried, vec!["blob-in-pieces", "blob-on-the-leg", "both-legs"]);
-        super::relay_system_leg(&mgr, &leg, crate::volume::DEFAULT_EXTENT_SIZE, crate::placement::topology::StorageTier::Hot)
-            .await
-            .unwrap();
+        assert_eq!(carried, vec!["blob-in-pieces", "blob-on-the-leg", "every-leg"], "and svc@old is not");
+        for l in &legs {
+            super::relay_system_leg(&mgr, l, crate::volume::DEFAULT_EXTENT_SIZE, crate::placement::topology::StorageTier::Hot)
+                .await
+                .unwrap();
+        }
         for (name, mark, id) in &made[..3] {
             assert_eq!(mgr.find_volume(name).await, Some(*id), "{name}: under its id");
             assert!(volume_bytes(&mgr, name).await.unwrap() == bytes(*mark), "{name}: every byte");
@@ -15882,7 +15905,7 @@ file = "{state}"
         flow_into(&claim, &flow).await;
 
         // From the drives alone, the leg laid again.
-        let (m, _) = super::open_slabs_resuming(&[ssd.clone(), hdd.clone(), leg.clone()], None, false).await.unwrap();
+        let (m, _) = super::open_slabs_resuming(&drives, None, false).await.unwrap();
         for (name, mark, id) in &made[..3] {
             assert_eq!(m.find_volume(name).await, Some(*id), "{name}: after the flow-over");
             assert!(volume_bytes(&m, name).await.unwrap() == bytes(*mark), "{name}: after the flow-over");
