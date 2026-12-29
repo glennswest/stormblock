@@ -7,6 +7,7 @@
 //! a boot device was not found at all: the volume grew every five minutes and
 //! its filesystem never did.
 
+use crate::drive::BlockDevice;
 use crate::mgmt::AppState;
 use crate::volume::{VolumeError, VolumeId};
 
