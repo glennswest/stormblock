@@ -28,6 +28,13 @@ host (stormkernel-nvme#25), and its ublk side is stormkernel#579 and
 stormkernel-block#137. The blank ext4 is made once per node by the engine's own
 library, sealed, and cloned from then on: no mkfs per container.
 
+**Done (2026-12-29):** all of the plan, checked at `4c4f6cb2` (`check.sh`, 1,981
+tests); `ci-containers-verify.sh` at `347c0fe6`; both ublk guest tests at
+`dc0469c5`; the RPM recipe. **Open on #877:** the run on skboot1 with podman and
+stormpod, on Linux and StormKernel, which waits on their own projects.
+**Left out, filed:** #878 (an engine restart takes the devices), #879 (a
+layer's changes as a tar), #882 (the check at a commit).
+
 ## #869 per-block checksums (bit rot) — 2026-12-22
 
 - Read the scrub (`volume/thin/scrub.rs`), the leg read/write paths
