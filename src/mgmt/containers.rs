@@ -457,6 +457,9 @@ async fn clone(
 ) -> Result<(VolumeId, u64), Fail> {
     let mut spec = CloneSpec::new(name);
     spec.size_bytes = Some(bytes);
+    // Its source was checked when it was sealed. Walking a filesystem's
+    // metadata again for every container is most of what a clone would cost.
+    spec.verify = false;
     let c = match from {
         Some(l) => template::clone_volume(&state.volume_manager, VolumeId(l.volume), &spec).await?,
         None => {
@@ -1645,5 +1648,105 @@ pub async fn resume(state: &Arc<AppState>) {
             Ok(()) => tracing::info!("container storage: {} was not finished before the restart; deleted", id.0),
             Err(e) => tracing::warn!("container storage: {}", e.message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mgmt::config::ContainersSection;
+
+    fn section(store: &Path, size: Option<&str>) -> ContainersSection {
+        ContainersSection { store: Some(store.display().to_string()), store_size: size.map(String::from), ..Default::default() }
+    }
+
+    fn layer(id: &str, parent: Option<&str>) -> Layer {
+        Layer {
+            id: id.into(),
+            kind: Kind::Image,
+            volume: Uuid::new_v4(),
+            parent: parent.map(String::from),
+            fs: "ext4".into(),
+            size_bytes: 1,
+            created_at: 1,
+            diff_id: None,
+            labels: BTreeMap::new(),
+            failed: None,
+        }
+    }
+
+    #[test]
+    fn ids() {
+        for ok in ["a", "web-1", "a.b_c", &"f".repeat(64)] {
+            assert!(valid_id(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", "-a", "a/b", "a b", &"f".repeat(129)] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_file_is_made_once_and_opened_after() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("sub/containers.img");
+        let cfg = section(&p, Some("1G"));
+        assert_eq!(open_store(&cfg).await.unwrap(), cfg.store);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 1 << 30);
+        let dev = crate::drive::open_path(cfg.store.as_ref().unwrap(), false).await.unwrap();
+        let first = crate::drive::discover::slabs_in_partitions_why(&dev).await.0;
+        assert_eq!(first.len(), 1);
+        open_store(&cfg).await.unwrap();
+        let again = crate::drive::discover::slabs_in_partitions_why(&dev).await.0;
+        assert_eq!(first[0].slab.slab_id(), again[0].slab.slab_id(), "opened, not made again");
+    }
+
+    #[tokio::test]
+    async fn a_store_that_holds_something_is_left_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("used.img");
+        let mut was = vec![0u8; 8 << 20];
+        was[1080] = 0x53; // an ext4 superblock's magic
+        was[1081] = 0xef;
+        std::fs::write(&p, &was).unwrap();
+        let e = open_store(&section(&p, None)).await.unwrap_err().to_string();
+        assert!(e.contains("nothing was written"), "{e}");
+        assert!(std::fs::read(&p).unwrap() == was);
+        // No room for it: nothing made.
+        let p = dir.path().join("huge.img");
+        assert!(open_store(&section(&p, Some("4000000G"))).await.is_err());
+        assert!(!p.exists());
+        // A device that is not there is not made as a file.
+        assert!(open_store(&section(Path::new("/dev/no-such-disk"), None)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn records_are_kept_and_an_unreadable_file_is_set_aside() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Store::load(Some(dir.path()));
+        s.change(|r| r.layers.insert("a".into(), layer("a", None)));
+        s.save().await.unwrap();
+        assert!(Store::load(Some(dir.path())).layer("a").is_some());
+        std::fs::write(dir.path().join(FILE), "{ not json").unwrap();
+        assert!(Store::load(Some(dir.path())).layer("a").is_none());
+        let aside = std::fs::read_dir(dir.path()).unwrap().filter(|e| {
+            e.as_ref().unwrap().file_name().to_string_lossy().contains("unreadable")
+        });
+        assert_eq!(aside.count(), 1);
+    }
+
+    #[test]
+    fn a_layer_something_stands_on_is_not_released() {
+        let s = Store::load(None);
+        s.change(|r| {
+            r.layers.insert("a".into(), layer("a", None));
+            r.layers.insert("b".into(), layer("b", Some("a")));
+        });
+        assert_eq!(s.release("a").unwrap_err().status, 409);
+        let pin = s.pin("b").unwrap();
+        assert_eq!(s.release("b").unwrap_err().status, 409, "held");
+        drop(pin);
+        s.release("b").unwrap();
+        s.release("a").unwrap();
+        assert_eq!(s.release("a").unwrap_err().status, 404);
     }
 }

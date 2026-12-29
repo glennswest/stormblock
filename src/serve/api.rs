@@ -1959,6 +1959,24 @@ mod tests {
     }
 
     #[test]
+    fn container_storage_takes_the_node_token() {
+        // #877: a runtime deletes and seals what it made there.
+        let c = "/api/v1/container-storage";
+        for (m, p) in [
+            (Method::DELETE, format!("{c}/layers/a")),
+            (Method::DELETE, format!("{c}/layers/a/attach")),
+            (Method::DELETE, format!("{c}/images/sha256:{}", "a".repeat(64))),
+            (Method::POST, format!("{c}/layers/a/seal")),
+            (Method::PUT, format!("{c}/layers/a/diff")),
+        ] {
+            assert_eq!(classify(&m, &p, None), Class::Ordinary, "{m} {p}");
+        }
+        // Nothing beside it, and no volume, moves.
+        assert_eq!(classify(&Method::DELETE, "/api/v1/container-storages/a", None), Class::Destructive);
+        assert_eq!(classify(&Method::DELETE, "/api/v1/namespaces/containers", None), Class::Destructive);
+    }
+
+    #[test]
     fn a_blob_delete_takes_the_node_token() {
         // #732: the registry's GC deletes blobs and aborts its uploads.
         let d = format!("sha256:{}", "a".repeat(64));

@@ -1,0 +1,26 @@
+# StormBlock as a machine's container storage (#877): StormCOS Lite, on Linux
+# and on StormKernel. Started by rustysd or systemd. No target listens: the
+# API is on 127.0.0.1:9090 and volumes are local ublk devices.
+#
+# A stop takes the ublk devices with it: stop the containers first.
+[Unit]
+Description=StormBlock container storage
+Documentation=https://github.com/glennswest/stormblock
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/sbin/modprobe ublk_drv
+ExecStartPre=-/bin/sh -c 'test ! -e /proc/sys/kernel/io_uring_disabled || echo 0 > /proc/sys/kernel/io_uring_disabled'
+ExecStart=/usr/bin/stormblock --config /etc/stormblock/stormblock.toml --no-iscsi --no-nvmeof
+Restart=on-failure
+RestartSec=2
+# Above the engine's own worst case (~13 s, #105): never SIGKILL a ublk
+# teardown.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

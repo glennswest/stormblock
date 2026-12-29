@@ -110,8 +110,8 @@ pub struct ContainersSection {
     /// Thin: only what is written takes room.
     pub image_size: String,
     /// The filesystem template images start from, by name, when the node has
-    /// one of its own; its size is then the image size. Unset: an ext4 of
-    /// `image_size`, made once by the engine.
+    /// one of its own: an ext4 of `image_size`. Unset: one made once by the
+    /// engine.
     pub template: Option<String>,
     /// CA certificates (PEM files) a registry may be signed by, beside the
     /// public ones.
@@ -2030,6 +2030,20 @@ mod tests {
             None => assert_eq!(got, "127.0.0.1"),
         }
         assert_ne!(got, "0.0.0.0");
+    }
+
+    #[test]
+    fn containers_section() {
+        // The config StormCOS Lite is given (#877).
+        let c: StormBlockConfig = toml::from_str(include_str!("../../deploy/lite/stormblock.toml")).unwrap();
+        c.containers.validate().unwrap();
+        assert_eq!(c.containers.store.as_deref(), Some("/var/lib/stormblock/containers.img"));
+        assert!(c.drives.is_empty());
+        for bad in ["store = \"here\"", "image_size = \"1M\"", "store_size = \"x\"", "namespace = \"A_b\""] {
+            let c: StormBlockConfig = toml::from_str(&format!("[containers]\n{bad}")).unwrap();
+            assert!(c.containers.validate().is_err(), "{bad}");
+        }
+        assert!(toml::from_str::<StormBlockConfig>("[containers]\nstorre = \"/x\"").is_err());
     }
 
     #[test]

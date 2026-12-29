@@ -4,6 +4,11 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-29 (#877)
+- **feat:** #877 container storage, `/api/v1/container-storage`: OCI images pulled by tag or digest into sealed volumes (layers shared by chain id, every digest and diff id checked), container roots as copy-on-write clones, data volumes (ext4, XFS), layers written from a tar and sealed, a running root committed to a new image, deletes that prune, sizes, usage. No overlayfs. `docs/container-storage.md`.
+- **feat:** #877 `[containers]`: `store`, a blank partition or a file that becomes the engine's slab at start, never one that holds something; `namespace`, `image_size`, `template`, `ca_files`.
+- **feat:** #877 the engine as a service of one machine (StormCOS Lite): `systemd/stormblock.service`, `deploy/lite/stormblock.toml`, `deploy/build-rpm.sh`.
+
 ### 2026-12-24 (#866)
 - **test:** #866 passed on fresh VMs: `sh check.sh` at `7f52bf5b` (release compile, all-target Clippy, initramfs checks, 1,961 Rust tests, runtime tests); at `11ca3faa`, the same engine code, `ci-adopt-retry-verify.sh` (22 stages) and `ci-ublk-qd-verify.sh` (50) in a QEMU guest, Linux 7.3.6. No node test yet.
 - **fix:** #866 a hand-over takes the devices as they are when the incumbent has exited, not as they were before the slab devices were connected. A device attached in between was adopted by nobody; one detached and deleted in between failed the whole restore, with every device of the node held.

@@ -1,0 +1,14 @@
+# StormBlock on StormCOS Lite: container images, roots and volumes (#877).
+# docs/container-storage.md in the source is the reference.
+[management]
+listen_addr = "127.0.0.1:9090"
+data_dir = "/var/lib/stormblock"
+discovery_disabled = true
+
+[containers]
+# A blank partition here is best (nothing between the engine and the disk).
+# This file is made at the first start, half of what is free under it.
+store = "/var/lib/stormblock/containers.img"
+# store_size = "200G"
+image_size = "32G"
+# ca_files = ["/etc/pki/stormstar/forge1-ca.crt"]

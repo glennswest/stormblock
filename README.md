@@ -1111,6 +1111,7 @@ deleting an unsealed volume. Each destructive call is in `<data_dir>/audit.log`.
 | `/api/v1/exports`, `/luns`, `/sessions`, `/discovery`, `/cluster` | engine exports, iSCSI LUNs and sessions, discovery (`/discovery/cluster`, `…/join`, `…/leave`), cluster (`nodes`, `nodes/{id}`, `status`, `heartbeat`) |
 | `/raft/{vote,append,snapshot}` | openraft RPCs between cluster peers (feature `cluster`) |
 | `/api/v1/stormfs` | the StormFS data path (`docs/stormfs-api.md`) |
+| `/api/v1/container-storage` | container images, roots and data volumes (#877, `docs/container-storage.md`): `POST …/images {reference}` pulls an OCI image into sealed volumes, `POST …/layers {image}` clones a root, `…/layers/{id}/attach\|diff\|seal\|commit\|size`, deletes. The node's token |
 | `/api/v1/blobs`, `/api/v1/blobstore` | the content-addressed blob store (#732, `docs/blobstore.md`), the registry's OCI blobs (stormblock-registry#241): `PUT …/blobs/sha256:<hex>` (hashed as it lands: `201`, `200` held already, `400` a mismatch, `507` the pool full, nothing kept on either), `GET` with `Range` (`206`), `HEAD` the stat, `DELETE` (`deleted`; a read in flight finishes; the node's token), `GET …/blobs?after=&limit=` paged; upload sessions `POST …/blobs/uploads`, `PATCH …/uploads/{id}` at the session's length (`416` otherwise), `PUT …/uploads/{id}?digest=` to verify and seal, `DELETE` to abort, kept across a restart; `GET /api/v1/blobstore` (`used_bytes`, `pool_free_bytes`, counts), `POST\|GET …/blobstore/scrub`. One thin volume, `stormblock-blobs`, in the data slabs: whole slots for a blob's body, its tail packed with others in 4 KiB blocks. **A source by digest** (#733): a pallet member `"source": "blob", "digest"`, an import's `"blob"`, an image-spec member's `blob`, read in place and held against a delete until the operation ends; not held: `404` naming it. A sealed volume is a source the same way (#737): an import's `volume` + `byte_len`, an image-spec member's `volume` + `byte_len`, the ESP's `from_volume` + `byte_len` (`docs/blobstore.md`) |
 | `/v1` | the CSI / orchestrator contract (`contract/`): volumes (`GET /v1/volumes/{key}` takes a `/v1` id or a volume's name, #699), snapshots, `group-snapshots`, attach/detach, `nodes/capacity`, `placement` (create takes `placement.array_id`, `slab_id` or `drive`, exactly one, on this node: a slab or drive that cannot hold it is `409`, one this node lacks `507`, #426), `prestage`, `fence`, `promote`, `dual-attach`; the backup primitives (stormstorage#46, stormvm#31): `GET /v1/snapshots/{id}/changes[?base=]` (#399) and `POST /v1/snapshots/{id}/ship` → `/v1/ship-jobs/{id}` (#400), below |
 | `/serve/v1` (and `/mk/v1`) | the serving layer: `health`, `ready`, `status`, `volumes` (list, create, delete), exports, tar, raw, trim |
@@ -1856,6 +1857,9 @@ The blanks are the platform's. The initramfs (`/usr/sbin/stormblock`) is
 still built by stormcos beside the modules golden, from
 `scripts/build-stormblock-initramfs.sh`, and every service golden is written
 by `stormblock golden`.
+On StormCOS Lite it is a package (#877): `deploy/build-rpm.sh STORMBLOCK OUTDIR`,
+with `systemd/stormblock.service` and `deploy/lite/stormblock.toml`; nothing
+builds or publishes it yet but that command.
 For running it outside stormcos: `systemd/stormblock-target.service` (the
 daemon as a storage target) and `systemd/95-stormblock-iouring.conf`.
 `systemd/stormblock-ublk.service` runs `boot-iscsi --ublk` as an early-boot
@@ -4044,6 +4048,9 @@ What earlier docs described and the code does not do, each with its issue:
   enforced for each host that has a key, and off as a node's rule until every
   caller uses its keys. Under `crypto_profile` `fips` (#873) and `china-sm`
   (#874) there is no NVMe/TCP at all.
+- **Container storage** (#877): the runtimes that call it are their own
+  projects' (stormpod#1, stormcos-lite#60). A restart of the engine takes its
+  ublk devices with it, and a layer's changes are not given as a tar.
 - **BIG TCP's numbers** (#808): the PDUs go out in one piece each, but no throughput or CPU-per-GB run on the 25G blades exists yet. It waits for the NICs' gso/gro max (network-operator#61).
 - **The ISO install's firmware boot** (#442): `stormdist://` and
   `rd.stormblock.iso` read the ISO from a file, a CD or a USB stick, and the
@@ -4112,6 +4119,7 @@ What earlier docs described and the code does not do, each with its issue:
 | `docs/migration.md` | moving a disk between nodes: NVMe ANA (states, notices, multipath across nodes) and the `/v1` epoch enforced at the target (#83, #6) |
 | `docs/data-classes.md` | the data classes system / partner / customer as designed (pallet kinds `system`, `vendor`, `user`), what an install, a demote/reset and a factory wipe do to each, where `system-data` fits, and how the code differs today: two halves, no class split (#356) |
 | `docs/erase.md` | secure delete: freed slots overwritten before reuse, levels, the audit record, what it does not do on flash, crypto-erase (design) (#286) |
+| `docs/container-storage.md` | container images, roots and volumes as thin volumes: the API a container runtime calls, `[containers]`, the service and package for StormCOS Lite (#877) |
 | `docs/durability.md` | what survives a power cut: slot entries after their data, frees made durable before reuse, recovery from stale records, the handover order, a flow-over cut short |
 | `docs/redundancy.md` | per-volume redundancy, failure domains, health, resync, automatic rebuild, drain, whole-disk goldens and import |
 | `docs/multi-drive.md` | pools, placement, a drive's life, dedicated arrays, what a claim should ask for (part design) |
