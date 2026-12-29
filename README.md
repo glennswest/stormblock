@@ -1116,7 +1116,7 @@ deleting an unsealed volume. Each destructive call is in `<data_dir>/audit.log`.
 | `/v1` | the CSI / orchestrator contract (`contract/`): volumes (`GET /v1/volumes/{key}` takes a `/v1` id or a volume's name, #699), snapshots, `group-snapshots`, attach/detach, `nodes/capacity`, `placement` (create takes `placement.array_id`, `slab_id` or `drive`, exactly one, on this node: a slab or drive that cannot hold it is `409`, one this node lacks `507`, #426), `prestage`, `fence`, `promote`, `dual-attach`; the backup primitives (stormstorage#46, stormvm#31): `GET /v1/snapshots/{id}/changes[?base=]` (#399) and `POST /v1/snapshots/{id}/ship` → `/v1/ship-jobs/{id}` (#400), below |
 | `/serve/v1` (and `/mk/v1`) | the serving layer: `health`, `ready`, `status`, `volumes` (list, create, delete), exports, tar, raw, trim |
 | `/apis`, `/apis/storage.storm.io`, `/apis/storage.storm.io/v1` | API discovery, then Kubernetes-shaped `volumes`, `slabs`, `drives`, `nodes`, with `?watch=1` and `labelSelector` (`k=v`, `k!=v`, `k`, `!k`). A Volume's `status` carries `owner`, `consumer`, `inUse`, `attachments[]` (`transport`, `device`, `mountedAt`, `target`, `port`, `lun`, `nsid`, `state`, `remote`) and `kind` as the REST listing does (#649), and `attach`, the same list with `deviceHint` on a ublk entry (#658; it was one object or null, from the engine's own exports only), and its labels `storm.io/kind` and `storm.io/owner-kind`: `kubectl get volumes -l storm.io/owner-kind=Pod`, `-l '!storm.io/owner-kind,storm.io/kind=volume'` for orphan clones, or `?unowned=true` |
-| `PATCH /apis/storage.storm.io/v1/volumes/{id}` | `spec`: `redundancy`, `sealed`, `access`, `retention`, `resync`, and `sizeBytes` (#655), which grows the volume: thin, never smaller (`422`), never a sealed, exported or mirrored one (`409`). Its ublk device is told the new size. An ext4 mounted on it, in any mount namespace (reached through `/proc/<pid>/root`, #690), is grown online (`EXT4_IOC_RESIZE_FS`); anything else (an XFS) is left to the service that mounts it. `grow` (#690) sets or clears the volume's grow policy (below). `status.capacityBytes` follows, and the PATCH's answer carries `status.lastResize` (`from`, `to`, `device`, `filesystem`) |
+| `PATCH /apis/storage.storm.io/v1/volumes/{id}` | `spec`: `redundancy`, `sealed`, `access`, `retention`, `resync`, and `sizeBytes` (#655), which grows the volume: thin, never smaller (`422`), never a sealed, exported or mirrored one (`409`). Its ublk device is told the new size, a boot device the engine adopted as well as an attached one; a device that cannot be told refuses the grow (`409`, reason `DeviceCannotFollow`) and the volume stays as it was (#883; `PATCH /api/v1/volumes/{id}/resize` and a `/v1` expand do the same). An ext4 mounted on it, in any mount namespace (reached through `/proc/<pid>/root`, #690), is grown online (`EXT4_IOC_RESIZE_FS`); anything else (an XFS) is left to the service that mounts it. `grow` (#690) sets or clears the volume's grow policy (below). `status.capacityBytes` follows, and the PATCH's answer carries `status.lastResize` (`from`, `to`, `device`, `filesystem`) |
 | `/apis/storage.storm.io/v1/replications` | `Replication` (#656): sync this engine's store from a peer engine, once or following it; create, replace, patch, delete are the admin's. See "Replication" below |
 | the cluster's apiserver | The engine writes its `Volume`, `Replication` and `NodeInstall` objects there as CRDs (#655, #623, `deploy/crds.yaml`), takes back a spec changed there, and makes the `Golden` objects asked of it (#743). See "On the cluster's apiserver" below |
 | `/ui`, `/` | the old web UI, only with `--features ui`: behind the token like the API, and its forms (create, delete) behind the admin gate (#166) |
@@ -1727,10 +1727,20 @@ Every 15 s (`mgmt::kube_publish`):
   volume, once its filesystem is 80 % used, by a step up to `max`, at most
   once in 5 minutes, through the same grow as `spec.sizeBytes`. The step is
   cut to the room in the volume's pool: its free bytes less 1 GiB or 5 % of
-  what the pool promises, in whole GiB. Each grow is in `status.grown` (the
-  last 10: `from`, `to`, `device`, `filesystem`, `at`). One that was not made
-  says why in `status.growBlocked` (`AtMax`, `NoRoom`, `Refused`, or
-  `NotTheEngines` for a `/v1` attach's device, which its claim grows). The
+  what the pool promises, in whole GiB. The step is counted from the
+  filesystem's length, not the volume's (#883): where the volume is already
+  larger, the filesystem takes a step into it and the volume is left as it
+  is, so a filesystem that does not follow stops its volume after one step.
+  Each grow is in `status.grown` (the last 10: `from`, `to`, `device`,
+  `filesystem`, `filesystemBytes`, `at`). One that was not made says why in
+  `status.growBlocked`: `AtMax`, `NoRoom`, `Refused`, `DeviceCannotFollow`
+  (the volume is not grown), `FilesystemDidNotFollow`, `ReadOnly`, or
+  `NotTheEngines` for a `/v1` attach's device, which its claim grows. A
+  writable volume more than 1 GiB and a tenth larger than its filesystem says
+  so, with or without a policy, in `status.filesystem.behind` (`volumeBytes`,
+  `filesystemBytes`, `message`) and once in the log. A policy closes the gap a
+  step at a time; naming the volume's present size in `spec.sizeBytes` does
+  not. The
   policy is kept with the volume (a format-2 header block, `G`; a volume with
   none writes the header it did) and a clone inherits it, so a policy on a
   release's blank reaches every node's copy. A sealed volume takes one for

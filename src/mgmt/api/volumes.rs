@@ -3742,8 +3742,14 @@ async fn resize_volume(
         return ApiError::conflict(format!("volume {uuid} is being mirrored to a peer; stop the mirror first"));
     }
 
-    let mut vm = state.volume_manager.lock().await;
-    match vm.resize_volume(vol_id, new_size).await {
+    // With its ublk device (#883): it used to stay the size it was.
+    let grown = match crate::mgmt::grow::volume_and_device(&state, vol_id, new_size).await {
+        Ok(_) => Ok(()),
+        Err(crate::mgmt::grow::NotGrown::Volume(e)) => Err(e),
+        Err(crate::mgmt::grow::NotGrown::Device(why)) => return ApiError::conflict(format!("volume {uuid} is not grown: {why}")),
+    };
+    let vm = state.volume_manager.lock().await;
+    match grown {
         // Growth only — a shrink frees every extent past the new end and no
         // filesystem above it can follow, so it is a conflict rather than a
         // malformed request (#19).

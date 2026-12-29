@@ -30,6 +30,7 @@ pub mod ship;
 pub mod drive_busy;
 pub mod drive_errors;
 pub mod fill;
+pub mod grow;
 pub mod format_job;
 pub mod tls;
 pub mod plain;

@@ -10587,6 +10587,9 @@ async fn handle_adopt_ublk(
     // Attached after boot (#866): served as exports, which a detach takes
     // down, registered once the export table exists.
     let mut attached_exports: Vec<(String, uuid::Uuid, String, crate::mgmt::ublk_export::AdoptedExport)> = Vec::new();
+    // Each boot device's server, for the export table: a volume grown under
+    // one is a size it has to be told (#883).
+    let mut boot_servers: std::collections::HashMap<u32, Arc<UblkServer>> = Default::default();
     for (dev_id, name, dev, attached) in serving {
         if let Some((key, volume)) = attached {
             match crate::mgmt::ublk_export::AdoptedExport::spawn(dev, dev_id, name) {
@@ -10596,6 +10599,8 @@ async fn handle_adopt_ublk(
             continue;
         }
         let rx = shutdown_rx.clone();
+        let server = Arc::new(UblkServer::new(dev).adopting(dev_id));
+        boot_servers.insert(dev_id, server.clone());
         let thread = std::thread::Builder::new()
             .name(format!("ublk-adopt-{dev_id}"))
             .spawn(move || {
@@ -10604,7 +10609,6 @@ async fn handle_adopt_ublk(
                     .build()
                     .expect("runtime");
                 let listed = crate::mgmt::debug::register_runtime(format!("ublk-adopt-{dev_id} ({name})"), rt.handle().clone());
-                let server = UblkServer::new(dev).adopting(dev_id);
                 if let Err(e) = rt.block_on(server.run(rx)) {
                     tracing::error!("ublk adopt {dev_id} ({name}): {e}");
                 }
@@ -10849,7 +10853,11 @@ async fn handle_adopt_ublk(
         {
             let mut ublk = state.ublk_exports.lock().await;
             for (dev_id, id) in &adopted_ids {
-                ublk.record_adopted(&id.to_string(), format!("/dev/ublkb{dev_id}"));
+                let path = format!("/dev/ublkb{dev_id}");
+                match boot_servers.remove(dev_id) {
+                    Some(server) => ublk.adopt_boot(&id.to_string(), path, server),
+                    None => ublk.record_adopted(&id.to_string(), path),
+                }
             }
             // The predecessor's attached devices are this engine's exports
             // now (#866): a detach takes them down, a hand-over hands them on.

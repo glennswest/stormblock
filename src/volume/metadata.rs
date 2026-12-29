@@ -316,19 +316,6 @@ impl GrowPolicy {
         }
         Ok(GrowPolicy { max, step })
     }
-
-    /// What one grow takes a volume of `capacity` bytes to, within `room`
-    /// bytes its pool can still give: `None` when nothing is to be done
-    /// (at `max`, or no whole GiB of room).
-    pub fn next(&self, capacity: u64, room: u64) -> Option<u64> {
-        if capacity >= self.max {
-            return None;
-        }
-        // The room in whole GiB: a step cut by `max` may end off a GiB, one
-        // cut by the room never does.
-        let by = self.step.min(self.max - capacity).min(room / Self::GIB * Self::GIB);
-        (by > 0).then_some(capacity + by)
-    }
 }
 
 /// A rollback copy (#565): a node volume an install or upgrade renamed aside

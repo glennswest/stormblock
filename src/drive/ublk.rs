@@ -655,6 +655,28 @@ impl UblkServer {
         self.resizable.load(Ordering::Relaxed)
     }
 
+    /// Why this device could not be told a new size, before anything is
+    /// changed for it (#883): `None` when it can.
+    pub fn cannot_resize(&self) -> Option<String> {
+        let id = self.dev_id.load(Ordering::Relaxed);
+        if id < 0 {
+            return Some("its ublk device is not running".into());
+        }
+        if !self.resizable() {
+            return Some(format!("/dev/ublkb{id} was created without UBLK_F_UPDATE_SIZE (kernel too old): its size is fixed until it is made again"));
+        }
+        if is_lost(&format!("/dev/ublkb{id}")) {
+            return Some(format!("/dev/ublkb{id} was taken away by another process (#299)"));
+        }
+        None
+    }
+
+    /// The size the kernel gives this device now, in bytes.
+    pub fn kernel_bytes(&self) -> u64 {
+        let id = self.dev_id.load(Ordering::Relaxed);
+        u32::try_from(id).ok().and_then(kernel_sectors).unwrap_or_else(|| self.dev_sectors.load(Ordering::Relaxed)) * 512
+    }
+
     /// Tell the kernel the device is bigger now (#19).
     ///
     /// Without this a volume resize stops at the engine: `virtual_size` moves,
@@ -973,7 +995,17 @@ impl UblkServer {
         // setting them again on a live device would be redefining something a
         // mounted filesystem is currently using.
         let sectors = capacity / 512;
-        self.dev_sectors.store(sectors, Ordering::Relaxed);
+        // An adopted device is the size its last server left it, which is not
+        // the volume's when a grow never reached it (#883): taken for the
+        // volume's, a later grow to that size told the kernel nothing.
+        let known = self.adopt.and_then(kernel_sectors).unwrap_or(sectors);
+        self.dev_sectors.store(known, Ordering::Relaxed);
+        if known < sectors {
+            tracing::warn!(
+                "ublk: /dev/ublkb{assigned_id} is {} bytes and its volume {capacity}: a grow did not reach it (#883)",
+                known * 512
+            );
+        }
         if self.adopt.is_none() {
         let bs_shift = block_size.trailing_zeros() as u8;
         // A volume presented at 512 is 512e (#228): its storage is 4096-byte
@@ -2123,6 +2155,11 @@ pub fn lost() -> Vec<Lost> {
 /// Forget a lost device (#299): its volume has a new device now.
 pub fn forget_lost(device_path: &str) {
     LOST.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.ublk != device_path);
+}
+
+/// The size of `/dev/ublkb{id}` as the kernel has it, in 512-byte sectors.
+fn kernel_sectors(id: u32) -> Option<u64> {
+    std::fs::read_to_string(format!("/sys/block/ublkb{id}/size")).ok()?.trim().parse().ok()
 }
 
 /// Whether `device_path` (`/dev/ublkbN`) is one of them.

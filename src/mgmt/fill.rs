@@ -22,6 +22,14 @@
 //! `status.grown` (the last [`GROWN_KEPT`]); one that could not be made says
 //! why in `status.growBlocked`. No policy, no grow.
 //!
+//! **What is grown is the filesystem** (#883). A step is counted from its
+//! length, not the volume's: when the volume is already larger (a grow that
+//! never reached a boot device, for weeks), the filesystem takes a step into
+//! it and the volume is left alone. So a filesystem that does not follow stops
+//! the volume after one step, and one far behind is never grown to all of its
+//! volume at once. Every volume whose filesystem is far behind says so, policy
+//! or not, in `status.filesystem.behind`.
+//!
 //! A volume not mounted where the engine sees it (an iSCSI or NVMe/TCP
 //! export, a raw device) has no filesystem to read: no conditions.
 
@@ -116,6 +124,8 @@ struct VolFill {
     last_grow: Option<Instant>,
     grown: VecDeque<Value>,
     blocked: Option<Value>,
+    /// The volume's bytes and its filesystem's, when far apart (#883).
+    behind: Option<(u64, u64)>,
 }
 
 /// Every volume's fill, kept between passes.
@@ -139,6 +149,7 @@ impl Fill {
             last_grow: None,
             grown: VecDeque::new(),
             blocked: None,
+            behind: None,
         });
         for (c, on) in [(&mut v.filling, filling), (&mut v.full, full)] {
             if c.on != on {
@@ -186,6 +197,13 @@ impl Fill {
                 cond("VolumeFull", v.full, FULL_PERCENT, "Room"),
             ],
         });
+        if let Some((volume, fs)) = v.behind {
+            s["filesystem"]["behind"] = json!({
+                "volumeBytes": volume,
+                "filesystemBytes": fs,
+                "message": format!("the volume is {} and its filesystem {}: the rest is not used. {BEHIND_WAY}", gib(volume), gib(fs)),
+            });
+        }
         if !v.grown.is_empty() {
             s["grown"] = Value::Array(v.grown.iter().cloned().collect());
         }
@@ -243,9 +261,57 @@ pub fn spawn(state: Arc<AppState>) {
     });
 }
 
+/// How a filesystem far behind its volume is grown.
+const BEHIND_WAY: &str = "spec.grow grows it into the volume, a step each time it fills, up to its max";
+
+/// A filesystem this close to its volume's size fills it: an ext4 leaves out
+/// a last group too short for its own tables (128 MiB at 4 KiB blocks).
+const FILLS_WITHIN: u64 = 128 << 20;
+
+/// What one grow does.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    AtMax,
+    NoRoom,
+    /// The filesystem to `fs`, in a volume of `volume` bytes (the size it
+    /// has, when that is enough).
+    To { fs: u64, volume: u64 },
+}
+
+/// One step of `p` for a filesystem of `fs` bytes on a volume of `capacity`,
+/// whose pool can still give `room` (#883).
+fn step(p: GrowPolicy, fs: u64, capacity: u64, room: u64) -> Step {
+    let base = if capacity.saturating_sub(fs) < FILLS_WITHIN { capacity } else { fs };
+    if base >= p.max {
+        return Step::AtMax;
+    }
+    let want = base.saturating_add(p.step).min(p.max);
+    if want <= capacity {
+        return Step::To { fs: want, volume: capacity };
+    }
+    // The room in whole GiB: a step cut by `max` may end off a GiB, one cut
+    // by the room never does.
+    let to = capacity + (want - capacity).min(room / GrowPolicy::GIB * GrowPolicy::GIB);
+    match to {
+        to if to > capacity => Step::To { fs: to, volume: to },
+        _ if capacity > base => Step::To { fs: capacity, volume: capacity },
+        _ => Step::NoRoom,
+    }
+}
+
+/// The volume and its filesystem, in bytes, when the filesystem is so far
+/// behind that it is said (#883): by over a tenth and a GiB.
+fn far_behind(capacity: u64, fs: u64) -> Option<(u64, u64)> {
+    let by = capacity.saturating_sub(fs);
+    (by > GrowPolicy::GIB && by > capacity / 10).then_some((capacity, fs))
+}
+
 /// One volume read this pass.
 struct Read {
     id: VolumeId,
+    device: String,
+    /// Its mount, as this process reaches it.
+    reach: String,
     /// Keyed by the engine's own id: a grow can tell its device.
     own_device: bool,
     usage: FsUsage,
@@ -269,13 +335,13 @@ pub async fn pass(state: &Arc<AppState>) {
     for (id, dev, own_device) in devices {
         let r = tokio::task::spawn_blocking(move || {
             let (at, path) = crate::mgmt::ublk_export::reach_of(&dev)?;
-            statfs(&path).ok().map(|u| (at, u))
+            statfs(&path).ok().map(|u| (at, u, dev, path))
         })
         .await
         .ok()
         .flatten();
-        if let Some((mounted_at, usage)) = r {
-            reads.push(Read { id: VolumeId(id), own_device, usage, mounted_at });
+        if let Some((mounted_at, usage, device, reach)) = r {
+            reads.push(Read { id: VolumeId(id), device, reach, own_device, usage, mounted_at });
         }
     }
     // Handles and policies, the manager held only to take them; names after.
@@ -290,9 +356,22 @@ pub async fn pass(state: &Arc<AppState>) {
             Facts { name: h.name().await, capacity: h.capacity_bytes(), policy, role: h.placement_role().to_string(), sealed: h.is_sealed() },
         );
     }
+    // Far behind by `statfs` (which leaves an ext4's own tables out): asked
+    // exactly before it is said (#883).
+    let mut behind: HashMap<VolumeId, (u64, u64)> = HashMap::new();
+    for r in &reads {
+        let Some(f) = facts.get(&r.id) else { continue };
+        if f.sealed || r.usage.read_only || far_behind(f.capacity, r.usage.size).is_none() {
+            continue;
+        }
+        let fs = length_of(&r.reach, &r.device).await.map_or(r.usage.size, |e| e.bytes);
+        if let Some(b) = far_behind(f.capacity, fs) {
+            behind.insert(r.id, b);
+        }
+    }
     let now = now_secs();
     let ids: std::collections::HashSet<VolumeId> = reads.iter().map(|r| r.id).collect();
-    let mut to_grow: Vec<(VolumeId, GrowPolicy, u64, String)> = Vec::new();
+    let mut to_grow: Vec<(&Read, GrowPolicy)> = Vec::new();
     {
         let mut fill = state.fill.lock().unwrap_or_else(|e| e.into_inner());
         fill.keep_only(&ids);
@@ -302,6 +381,17 @@ pub async fn pass(state: &Arc<AppState>) {
             let before = fill.vols.get(&r.id).map(|v| (v.filling.on, v.full.on));
             let usage = FsUsage { read_only: r.usage.read_only || f.sealed, ..r.usage };
             let v = fill.read(r.id, usage, r.mounted_at.clone(), now);
+            let b = behind.get(&r.id).copied();
+            if let (Some((volume, fs)), None) = (b, v.behind) {
+                tracing::warn!(
+                    "volume {name} ({}): it is {} and its filesystem on {} {}: the rest is not used. {BEHIND_WAY} (#883)",
+                    r.id,
+                    gib(volume),
+                    r.mounted_at,
+                    gib(fs)
+                );
+            }
+            v.behind = b;
             let p = r.usage.percent();
             if before != Some((v.filling.on, v.full.on)) && (v.filling.on || before.is_some()) {
                 let what = if v.full.on { "VolumeFull" } else if v.filling.on { "VolumeFilling" } else { "room again" };
@@ -321,8 +411,8 @@ pub async fn pass(state: &Arc<AppState>) {
             if p < GrowPolicy::AT_PERCENT || v.last_grow.is_some_and(|t| t.elapsed() < GROW_EVERY) {
                 continue;
             }
-            if f.capacity >= policy.max {
-                v.blocked = Some(json!({ "at": rfc3339(now), "reason": "AtMax", "message": format!("{p} % used, and the volume is at its spec.grow.max ({} bytes)", policy.max) }));
+            if r.usage.read_only {
+                v.blocked = Some(json!({ "at": rfc3339(now), "reason": "ReadOnly", "message": format!("{p} % used, and {} is mounted read-only: its filesystem cannot be grown", r.mounted_at) }));
                 continue;
             }
             if !r.own_device {
@@ -331,13 +421,20 @@ pub async fn pass(state: &Arc<AppState>) {
             }
             // Tried now, whatever comes of it: never more than once per GROW_EVERY.
             v.last_grow = Some(Instant::now());
-            to_grow.push((r.id, policy, f.capacity, f.role.clone()));
+            to_grow.push((r, policy));
         }
     }
-    for (id, policy, capacity, role) in to_grow {
-        let name = facts.get(&id).map(|f| f.name.clone()).unwrap_or_default();
-        grow_one(state, id, policy, capacity, &role, name, now).await;
+    for (r, policy) in to_grow {
+        if let Some(f) = facts.get(&r.id) {
+            grow_one(state, r, policy, f, now).await;
+        }
     }
+}
+
+/// [`crate::fs::grow::extent_of`], off the runtime's threads.
+async fn length_of(reach: &str, device: &str) -> Option<crate::fs::grow::Extent> {
+    let (reach, device) = (reach.to_string(), device.to_string());
+    tokio::task::spawn_blocking(move || crate::fs::grow::extent_of(&reach, &device)).await.ok().flatten()
 }
 
 /// The room a role's pool can still give, less a margin: 1 GiB or 5 % of
@@ -349,39 +446,84 @@ async fn room_of(state: &AppState, role: &str) -> Option<(u64, u64)> {
     Some((pool.free_bytes.saturating_sub(margin), margin))
 }
 
-async fn grow_one(state: &Arc<AppState>, id: VolumeId, policy: GrowPolicy, capacity: u64, role: &str, name: String, now: u64) {
-    let blocked = |reason: &str, message: String| json!({ "at": rfc3339(now), "reason": reason, "message": message });
-    let (room, margin) = room_of(state, role).await.unwrap_or((0, 0));
-    let Some(to) = policy.next(capacity, room) else {
-        let b = blocked(
-            "NoRoom",
-            format!("the {role} pool has {} free past its margin of {}: not a GiB to grow by", gib(room), gib(margin)),
-        );
-        tracing::warn!("volume {name} ({id}): not grown: {} (#690)", b["message"].as_str().unwrap_or_default());
-        set_blocked(state, id, Some(b));
-        return;
+async fn grow_one(state: &Arc<AppState>, r: &Read, policy: GrowPolicy, f: &Facts, now: u64) {
+    let (id, name, capacity) = (r.id, &f.name, f.capacity);
+    let was = length_of(&r.reach, &r.device).await.map_or(r.usage.size, |e| e.bytes);
+    let (room, margin) = room_of(state, &f.role).await.unwrap_or((0, 0));
+    let (to, volume) = match step(policy, was, capacity, room) {
+        Step::To { fs, volume } => (fs, volume),
+        Step::AtMax => {
+            blocked(state, id, "AtMax", &format!("{} % used, and it is at its spec.grow.max ({} bytes)", r.usage.percent(), policy.max));
+            // Nothing was tried: a higher max is taken at the next pass.
+            if let Some(v) = state.fill.lock().unwrap_or_else(|e| e.into_inner()).vols.get_mut(&id) {
+                v.last_grow = None;
+            }
+            return;
+        }
+        Step::NoRoom => {
+            let why = format!("the {} pool has {} free past its margin of {}: not a GiB to grow by", f.role, gib(room), gib(margin));
+            tracing::warn!("volume {name} ({id}): not grown: {why} (#690)");
+            blocked(state, id, "NoRoom", &why);
+            return;
+        }
     };
-    match crate::mgmt::api::kube::grow_volume(state, id, to).await {
-        Ok(r) => {
-            tracing::warn!("volume {name} ({id}): grown by its spec.grow from {capacity} to {to} bytes: {r} (#690)");
-            metrics::counter!("storm_volume_grows_total", "volume" => id.0.to_string(), "name" => name).increment(1);
-            let mut fill = state.fill.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(v) = fill.vols.get_mut(&id) {
-                let mut g = r;
-                g["at"] = json!(rfc3339(now));
-                g["by"] = json!("spec.grow");
-                v.grown.push_back(g);
-                while v.grown.len() > GROWN_KEPT {
-                    v.grown.pop_front();
-                }
-                v.blocked = None;
+    let done = if volume > capacity {
+        match crate::mgmt::api::kube::grow_volume(state, id, volume).await {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::warn!("volume {name} ({id}): spec.grow refused: {} (#690)", e.message);
+                let why = if e.reason == crate::mgmt::api::kube::DEVICE_CANNOT_FOLLOW { e.reason } else { "Refused" };
+                blocked(state, id, why, &e.message);
+                return;
             }
         }
-        Err(e) => {
-            tracing::warn!("volume {name} ({id}): spec.grow refused: {} (#690)", e.message);
-            set_blocked(state, id, Some(blocked("Refused", e.message)));
+    } else {
+        // Room in the volume already (#883): its device brought to the
+        // volume's size, should a grow have missed it, then the filesystem.
+        let device = match crate::mgmt::grow::volume_and_device(state, id, capacity).await {
+            Ok(p) => format!("{} is at least {capacity} bytes", p.unwrap_or_default()),
+            Err(e) => {
+                tracing::warn!("volume {name} ({id}): its filesystem is not grown: {e} (#883)");
+                blocked(state, id, crate::mgmt::api::kube::DEVICE_CANNOT_FOLLOW, &e.to_string());
+                return;
+            }
+        };
+        let fs = crate::mgmt::grow::filesystem(state, id, to).await.unwrap_or_else(|e| e);
+        json!({ "from": capacity, "to": capacity, "device": device, "filesystem": fs })
+    };
+    // Judged by the filesystem's length, not by what was said (#883).
+    let is = length_of(&r.reach, &r.device).await.map_or(0, |e| e.bytes);
+    let followed = is > was;
+    tracing::warn!("volume {name} ({id}): grown by its spec.grow, its filesystem from {was} to {is} bytes: {done} (#690)");
+    if volume > capacity || followed {
+        metrics::counter!("storm_volume_grows_total", "volume" => id.0.to_string(), "name" => name.clone()).increment(1);
+        let mut fill = state.fill.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = fill.vols.get_mut(&id) {
+            let mut g = done.clone();
+            g["at"] = json!(rfc3339(now));
+            g["by"] = json!("spec.grow");
+            g["filesystemBytes"] = json!(is);
+            v.grown.push_back(g);
+            while v.grown.len() > GROWN_KEPT {
+                v.grown.pop_front();
+            }
+            v.blocked = None;
         }
     }
+    if !followed {
+        let why = format!("its filesystem did not grow, so its volume is not grown further: {}", done["filesystem"].as_str().unwrap_or_default());
+        blocked(state, id, "FilesystemDidNotFollow", &why);
+    }
+}
+
+/// Say on `id`'s object why it was not grown (when its filesystem is read).
+pub fn blocked(state: &AppState, id: VolumeId, reason: &str, message: &str) {
+    set_blocked(state, id, Some(json!({ "at": rfc3339(now_secs()), "reason": reason, "message": message })));
+}
+
+/// It was grown: nothing is in the way.
+pub fn unblocked(state: &AppState, id: VolumeId) {
+    set_blocked(state, id, None);
 }
 
 fn set_blocked(state: &AppState, id: VolumeId, b: Option<Value>) {
@@ -470,14 +612,56 @@ mod tests {
     fn a_policy_grows_by_its_step_to_its_max_within_the_room() {
         const G: u64 = GrowPolicy::GIB;
         let p = GrowPolicy { max: 8 * G, step: 2 * G };
-        assert_eq!(p.next(4 * G, 100 * G), Some(6 * G));
-        assert_eq!(p.next(7 * G, 100 * G), Some(8 * G), "the last step stops at max");
-        assert_eq!(p.next(8 * G, 100 * G), None, "at max");
-        assert_eq!(p.next(4 * G, G + G / 2), Some(5 * G), "the room, in whole GiB");
-        assert_eq!(p.next(4 * G, G / 2), None, "no GiB of room");
+        // The filesystem fills its volume, or all but a short last group.
+        let next = |p, cap: u64, room| match step(p, cap - (100 << 10), cap, room) {
+            Step::To { fs, volume } => {
+                assert_eq!(fs, volume);
+                Some(volume)
+            }
+            _ => None,
+        };
+        assert_eq!(next(p, 4 * G, 100 * G), Some(6 * G));
+        assert_eq!(next(p, 7 * G, 100 * G), Some(8 * G), "the last step stops at max");
+        assert_eq!(step(p, 8 * G, 8 * G, 100 * G), Step::AtMax);
+        assert_eq!(next(p, 4 * G, G + G / 2), Some(5 * G), "the room, in whole GiB");
+        assert_eq!(step(p, 4 * G, 4 * G, G / 2), Step::NoRoom, "no GiB of room");
         let small = GrowPolicy { max: 64 << 20, step: G };
-        assert_eq!(small.next(32 << 20, 10 * G), Some(64 << 20), "a step past max stops at max");
-        assert_eq!(small.next(64 << 20, 10 * G), None);
+        assert_eq!(next(small, 32 << 20, 10 * G), Some(64 << 20), "a step past max stops at max");
+        assert_eq!(step(small, 64 << 20, 64 << 20, 10 * G), Step::AtMax);
+    }
+
+    /// #883: forge1's ironprom-data, 24 TB of volume under a 512 MiB ext4:
+    /// the filesystem takes a step into it, whatever the pool has left, and
+    /// the volume is not touched; past the volume, both grow.
+    #[test]
+    fn a_filesystem_behind_its_volume_takes_a_step_and_the_volume_none() {
+        const G: u64 = GrowPolicy::GIB;
+        const M: u64 = 1 << 20;
+        let p = GrowPolicy { max: 64 * G, step: 8 * G };
+        let far = 24 << 40;
+        assert_eq!(step(p, 512 * M, far, 0), Step::To { fs: 8 * G + 512 * M, volume: far });
+        assert_eq!(step(p, 60 * G, far, 0), Step::To { fs: 64 * G, volume: far }, "stops at max, not at the volume");
+        assert_eq!(step(p, 64 * G, far, 0), Step::AtMax);
+        // Room for part of a step in the volume, the rest from the pool.
+        assert_eq!(step(p, 10 * G, 12 * G, 100 * G), Step::To { fs: 18 * G, volume: 18 * G });
+        assert_eq!(step(p, 10 * G, 12 * G, 0), Step::To { fs: 12 * G, volume: 12 * G }, "what the volume has, when the pool has none");
+        // One that never follows: the volume grew once and no more.
+        assert_eq!(step(p, 10 * G, 18 * G, 100 * G), Step::To { fs: 18 * G, volume: 18 * G });
+        assert_eq!(far_behind(far, 512 * M), Some((far, 512 * M)));
+        assert_eq!(far_behind(8 * G, 8 * G - 400 * M), None, "an ext4's own tables are not behind");
+        assert_eq!(far_behind(100 * G, 95 * G), None);
+    }
+
+    #[test]
+    fn a_filesystem_behind_its_volume_is_said() {
+        let id = VolumeId(uuid::Uuid::new_v4());
+        let mut f = Fill::default();
+        f.read(id, u(10, 90), "/data".into(), 1_000);
+        assert!(f.status(&id).unwrap()["filesystem"]["behind"].is_null());
+        f.vols.get_mut(&id).unwrap().behind = Some((24 << 40, 512 << 20));
+        let s = f.status(&id).unwrap();
+        assert_eq!(s["filesystem"]["behind"]["filesystemBytes"], 512u64 << 20);
+        assert!(s["filesystem"]["behind"]["message"].as_str().unwrap().contains("spec.grow"), "{s}");
     }
 
     #[test]
