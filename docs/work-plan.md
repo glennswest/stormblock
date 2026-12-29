@@ -1,5 +1,12 @@
 # stormblock — work plan
 
+## #762 full install over a same-version engine — closed 2026-12-29
+
+No code change now: the fixes (#761's delete without the locks, #762's `drives_unanswered`) were already on main. Field proof read from stormcentral's records: forge1's kept-data installs `forge1-1797447893` (14.18, engine `0974960`) and `forge1-1797468834` (14.19, `e5ed123`), both v24.47.0 over v24.47.0, were serving 18 s and 19 s after the hand-over began, the apiserver answered, node Ready, no `STUCK` or `HUNG` on either console. Both installs then failed on another check (data half kept).
+
+- Not seen again, so not proven on a node: a set that stops answering (stormraid#122, open).
+- forge1's `8542f78a` still stalls minutes after most boots: the legs mend holds the extent map 60 s or more. That is #866, fixed in `d2372a00`, in no release forge1 runs.
+
 ## #880 an install and the other system legs — 2026-12-29
 
 Cause: an install did not read the other legs' records (#700), and only a leg's own records name a volume that lies on it alone. The leg was then laid again.
