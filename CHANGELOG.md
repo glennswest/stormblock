@@ -4,6 +4,10 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-29 (#880)
+- **fix:** #880 an install carries what the node made on a system leg other than the system drive. A slab records only the volumes with an extent on it, and an install read the system drive's records alone, so a volume that lay on another leg was laid over with nothing said; one with only some extents there was carried without them. The legs' records are read for the plan (not beside the claim, #700) and those volumes are carried into the data half. An extent on no drive the install can read refuses the install before anything is written.
+- **fix:** #880 an install names every volume the node made that it does not carry, and how many; a leg whose records do not read, or that another layout left with a node's volumes on it, is said.
+
 ### 2026-12-29 (#877)
 - **feat:** #877 container storage, `/api/v1/container-storage`: OCI images pulled by tag or digest into sealed volumes (layers shared by chain id, every digest and diff id checked), container roots as copy-on-write clones, data volumes (ext4, XFS), layers written from a tar and sealed, a running root committed to a new image, deletes that prune, sizes, usage. No overlayfs. `docs/container-storage.md`.
 - **feat:** #877 `[containers]`: `store`, a blank partition or a file that becomes the engine's slab at start, never one that holds something; `namespace`, `image_size`, `template`, `ca_files`.

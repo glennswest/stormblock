@@ -1,5 +1,16 @@
 # stormblock — work plan
 
+## #880 an install and the other system legs — 2026-12-29
+
+Cause: an install did not read the other legs' records (#700), and only a leg's own records name a volume that lies on it alone. The leg was then laid again.
+
+- [x] `install::plan_paired` / `carry_split` take the legs; linked ones only (`leg_belongs`, #768)
+- [x] an extent on no readable drive refuses the install; the plan after a carry must have nothing left to carry
+- [x] volumes not carried are named and counted
+- [x] test: `an_install_carries_what_the_node_made_on_another_system_leg`
+- [ ] `sh check.sh`
+- [ ] forge1's next install (not to be asked for here): its console says what was carried
+
 ## #877 container storage on Lite and StormKernel — 2026-12-29
 
 **What is there already:** thin clones, tar unpack with whiteouts, sealing,

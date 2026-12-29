@@ -3821,6 +3821,15 @@ legs' records are the old system half's and are **not read** (#700). Once the
 system half is laid, each leg's system slab is laid again, its table and boot
 area kept, and mirrored from the new release (`System leg …: laid again with
 the system half`). With no system half laid, the legs are left as they are.
+The install's plan does read them, apart from the claim (#880): a slab
+records only the volumes with an extent on it, so what the node made on one
+leg alone is in that leg's records and no others. Such a volume, and one with
+only some of its extents there, is carried into the data half with the rest
+(#349) before anything is laid again. One with extents on no drive the install
+can read stops it, nothing written. A volume of the node's that is not carried
+(the release brings its own of that name, or it is a copy set aside) is named,
+and the console says how many. A leg whose records do not read is a `FINDING`.
+Before #880 the leg was laid again unread and nothing was said.
 Before #700 the old records came back beside the claim. They put the old
 release's volumes back live with legs on the system slab the install had just
 laid again (forge1 12.97: 16 volumes, EBADMSG logs, rustkube-node ENOEXEC).

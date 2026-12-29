@@ -6471,7 +6471,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         local_disk_force: bool,
         root: Option<&str>,
     ) -> anyhow::Result<(Option<crate::drive::handover::FlowOver>, Option<crate::image::install::Report>)> {
-        take_local_disk_paired(mgr, disk, local_tier, local_disk_force, root, &[], &[]).await
+        take_local_disk_paired(mgr, disk, local_tier, local_disk_force, root, &[], &[], &[]).await
     }
 
     /// [`take_local_disk_for`], `disk` being one drive of a system pair
@@ -6486,6 +6486,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         root: Option<&str>,
         twin_data: &[crate::drive::slab::SlabId],
         twin_system: &[crate::drive::slab::SlabId],
+        legs: &[String],
     ) -> anyhow::Result<(Option<crate::drive::handover::FlowOver>, Option<crate::image::install::Report>)> {
         let tier = parse_tier(local_tier).map_err(|e| anyhow::anyhow!("{e}"))?;
         let dest_dev: Arc<dyn BlockDevice> =
@@ -6617,7 +6618,8 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
             // half's records must read and every leg they name must be in it.
             let release: std::collections::HashSet<String> =
                 mgr.list_volumes().await.into_iter().map(|(_, n, _, _)| n).collect();
-            let mut plan = crate::image::install::plan_paired(&dest_dev, None, &release, twin_data, twin_system)
+            let legs = open_legs(legs).await;
+            let mut plan = crate::image::install::plan_paired(&dest_dev, None, &release, twin_data, twin_system, &legs)
                 .await
                 .map_err(|e| anyhow::anyhow!("not installing over {disk}, its data half untouched: {e}"))?;
             // What the node made in the system half is carried into the data
@@ -6626,15 +6628,22 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
             // them in it.
             let mut carried = Vec::new();
             if !plan.carry.is_empty() {
-                carried = crate::image::install::carry(&dest_dev, &plan)
+                carried = crate::image::install::carry_split(&dest_dev, None, &plan, &legs)
                     .await
                     .map_err(|e| anyhow::anyhow!("not installing over {disk}: carrying the node's volumes out of the system half: {e}"))?;
                 for c in &carried {
                     println!("Install: {c} — the node's, with extents in the system half: carried into the data half (#349, #369)");
                 }
-                plan = crate::image::install::plan_paired(&dest_dev, None, &release, twin_data, twin_system)
+                let left = std::mem::take(&mut plan.leg_findings);
+                plan = crate::image::install::plan_paired(&dest_dev, None, &release, twin_data, twin_system, &legs)
                     .await
                     .map_err(|e| anyhow::anyhow!("not installing over {disk}, its data half untouched: {e}"))?;
+                plan.leg_findings = left;
+                plan.nothing_left_to_carry().map_err(|e| anyhow::anyhow!("not installing over {disk}: {e}"))?;
+            }
+            for line in plan.left_behind_lines() {
+                println!("{line}");
+                tracing::warn!("{line}");
             }
             for d in &plan.dropped {
                 println!("Install: {d} — the old release's, not in this one: dropped with the system half (#349)");
@@ -7002,14 +7011,29 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         local_tier: &str,
         local_disk_force: bool,
         root: Option<&str>,
+        legs: &[String],
     ) -> anyhow::Result<(Option<crate::drive::handover::FlowOver>, Option<crate::image::install::Report>)> {
         if let Some(b) = pair_disk.filter(|b| *b != disk) {
-            return take_pair(mgr, disk, b, local_tier, local_disk_force, root).await;
+            return take_pair(mgr, disk, b, local_tier, local_disk_force, root, legs).await;
         }
         match system_disk.filter(|s| *s != disk) {
-            None => take_local_disk_for(mgr, disk, local_tier, local_disk_force, root).await,
-            Some(sys) => take_split(mgr, disk, sys, local_tier, local_disk_force, root).await,
+            None => take_local_disk_paired(mgr, disk, local_tier, local_disk_force, root, &[], &[], legs).await,
+            Some(sys) => take_split(mgr, disk, sys, local_tier, local_disk_force, root, legs).await,
         }
+    }
+
+    /// The drives of the node's other system legs, opened to be read (#880).
+    /// One that does not open is said: what only it held cannot be carried.
+    #[cfg(target_os = "linux")]
+    async fn open_legs(legs: &[String]) -> Vec<Arc<dyn BlockDevice>> {
+        let mut out = Vec::new();
+        for leg in legs {
+            match open_storage(leg).await {
+                Ok(d) => out.push(d),
+                Err(e) => println!("WARNING: system leg {leg}: not opened ({e}); what only it holds is not carried (#880)"),
+            }
+        }
+        out
     }
 
     /// A system pair (#350): `a` and `b` each laid as a whole node disk (boot
@@ -7029,6 +7053,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         local_tier: &str,
         local_disk_force: bool,
         root: Option<&str>,
+        legs: &[String],
     ) -> anyhow::Result<(Option<crate::drive::handover::FlowOver>, Option<crate::image::install::Report>)> {
         use crate::drive::slab::{SlabId, SlabRole};
         use crate::image::{local, partner};
@@ -7099,7 +7124,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
                 );
             }
         }
-        let (flow, report) = take_local_disk_paired(mgr, first, local_tier, local_disk_force, root, &twin_data, &twin_system).await?;
+        let (flow, report) = take_local_disk_paired(mgr, first, local_tier, local_disk_force, root, &twin_data, &twin_system, legs).await?;
         let Some(mut flow) = flow else {
             // The first drive holds everything already; the pair is kept by
             // the re-pairing at the next start.
@@ -7377,6 +7402,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         local_tier: &str,
         local_disk_force: bool,
         root: Option<&str>,
+        legs: &[String],
     ) -> anyhow::Result<(Option<crate::drive::handover::FlowOver>, Option<crate::image::install::Report>)> {
         use crate::image::local as local;
         let tier = parse_tier(local_tier).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -7453,19 +7479,27 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         let mut carried = Vec::new();
         if keep {
             let old_sys = old_system.as_ref().map(|(d, _)| d);
-            let mut p = crate::image::install::plan_split(&data_dev, old_sys, &release)
+            let legs = open_legs(legs).await;
+            let mut p = crate::image::install::plan_split(&data_dev, old_sys, &release, &legs)
                 .await
                 .map_err(|e| anyhow::anyhow!("not installing over {data_disk}, its data half untouched: {e}"))?;
             if !p.carry.is_empty() {
-                carried = crate::image::install::carry_split(&data_dev, old_sys, &p)
+                carried = crate::image::install::carry_split(&data_dev, old_sys, &p, &legs)
                     .await
                     .map_err(|e| anyhow::anyhow!("not installing over {data_disk}: carrying the node's volumes out of the system half: {e}"))?;
                 for c in &carried {
                     println!("Install: {c} — the node's, with extents in the system half: carried into the data half (#349)");
                 }
-                p = crate::image::install::plan_split(&data_dev, old_sys, &release)
+                let left = std::mem::take(&mut p.leg_findings);
+                p = crate::image::install::plan_split(&data_dev, old_sys, &release, &legs)
                     .await
                     .map_err(|e| anyhow::anyhow!("not installing over {data_disk}, its data half untouched: {e}"))?;
+                p.leg_findings = left;
+                p.nothing_left_to_carry().map_err(|e| anyhow::anyhow!("not installing over {data_disk}: {e}"))?;
+            }
+            for line in p.left_behind_lines() {
+                println!("{line}");
+                tracing::warn!("{line}");
             }
             for d in &p.dropped {
                 println!("Install: {d} — the old release's, not in this one: dropped with the system half (#349)");
@@ -9290,7 +9324,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
         let sources: Vec<String> = record.as_ref().map(|r| r.slabs.clone()).unwrap_or_default();
         let (flow, _) = {
             let mut vm = state.volume_manager.lock().await;
-            take_local_disks(&mut vm, data_disk, Some(system_disk), None, "hot", false, root.as_deref()).await?
+            take_local_disks(&mut vm, data_disk, Some(system_disk), None, "hot", false, root.as_deref(), legs).await?
         };
         let Some(mut flow) = flow else {
             anyhow::bail!("{system_disk} and {data_disk} hold this release already: nothing to flow over");
@@ -12129,7 +12163,7 @@ fn prove_chosen(
 
 /// Every slab a record names (#768): each extent's legs and each parity
 /// group's, of every volume the document holds.
-fn records_name(doc: &crate::volume::metadata::VolumeMetadata) -> std::collections::HashSet<crate::drive::slab::SlabId> {
+pub(crate) fn records_name(doc: &crate::volume::metadata::VolumeMetadata) -> std::collections::HashSet<crate::drive::slab::SlabId> {
     let mut ids = std::collections::HashSet::new();
     for v in &doc.volumes {
         for loc in v.extents.values() {
@@ -12497,9 +12531,12 @@ async fn handle_boot_local(
                 Some(p) => prove_chosen(p, None, (pair_disk_id, None)),
                 None => Ok(()),
             });
+        // The old system half's other legs (#880): what the node made there
+        // alone is carried off them before they are laid again.
+        let leg_paths: Vec<String> = legs.iter().filter(|_| install).map(|(p, _)| p.clone()).collect();
         let flow_over = match proved {
             Ok(()) => {
-                take_local_disks(&mut mgr, disk, system_disk, pair_disk, local_tier, local_disk_force, Some(&root_name)).await
+                take_local_disks(&mut mgr, disk, system_disk, pair_disk, local_tier, local_disk_force, Some(&root_name), &leg_paths).await
             }
             Err(e) => Err(e),
         };
@@ -13632,7 +13669,7 @@ file = "{state}"
 
         // The install, as boot-local runs it with the drive named.
         super::prove_chosen(&disk, None, (None, None)).unwrap();
-        super::take_local_disks(&mut mgr, &disk, None, None, "hot", false, None).await.unwrap();
+        super::take_local_disks(&mut mgr, &disk, None, None, "hot", false, None, &[]).await.unwrap();
         drop(mgr);
         assert!(head(&disk).iter().any(|b| *b != 0), "the system drive was laid");
         for (d, b) in shelf.iter().zip(&before) {
@@ -15458,7 +15495,7 @@ file = "{state}"
             async move {
                 std::fs::copy(&image, &claim).unwrap();
                 let (mut mgr, _) = super::open_slabs_resuming(std::slice::from_ref(&claim), None, true).await.unwrap();
-                let (flow, report) = super::take_local_disks(&mut mgr, &a, None, Some(&b), "hot", false, Some("stormpump"))
+                let (flow, report) = super::take_local_disks(&mut mgr, &a, None, Some(&b), "hot", false, Some("stormpump"), &[])
                     .await
                     .expect("a pair is taken");
                 let flow = flow.expect("laid");
@@ -15616,7 +15653,7 @@ file = "{state}"
         let claim = dir.path().join("claim-11.91.raw").display().to_string();
         std::fs::copy(&image_n1, &claim).unwrap();
         let (mut mgr, _) = super::open_slabs_resuming(std::slice::from_ref(&claim), None, true).await.unwrap();
-        let (flow, report) = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump")).await.unwrap();
+        let (flow, report) = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump"), &[]).await.unwrap();
         let flow = flow.expect("laid");
         assert_eq!(flow.disk, ssd, "the system drive is where local boot goes");
         assert_eq!(flow.data_disk.as_deref(), Some(hdd.as_str()));
@@ -15690,7 +15727,7 @@ file = "{state}"
         let claim_n = dir.path().join("claim-11.90.raw").display().to_string();
         std::fs::copy(&image_n, &claim_n).unwrap();
         let (mut mgr, _) = super::open_slabs_resuming(std::slice::from_ref(&claim_n), None, true).await.unwrap();
-        let (flow, report) = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump")).await.unwrap();
+        let (flow, report) = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump"), &[]).await.unwrap();
         let flow = flow.expect("laid again");
         assert!(report.is_some(), "the data half kept again");
         super::quarantine_flow_sources(&mgr, &flow).await;
@@ -15699,6 +15736,153 @@ file = "{state}"
         let (m, _) = super::open_slabs_resuming(&[ssd.clone(), hdd.clone()], None, false).await.unwrap();
         assert_eq!(volume_bytes(&m, "state").await.unwrap(), state_before, "state, after going back to N");
         assert_eq!(volume_bytes(&m, "pvc-default-db").await.unwrap(), pvc_bytes, "the PVC, after going back to N");
+    }
+
+    /// #880 (forge1, 2026-12: 63 sealed registry blobs gone after an
+    /// install, nothing said): the system half on two legs. What the node made
+    /// on the second leg alone is in that leg's records only, which an install
+    /// did not read before it laid the leg again. It is carried, every byte,
+    /// under its id, sealed as it was; so is a volume with only some of its
+    /// extents there. With the leg not to be read, a volume known to have
+    /// extents on it stops the install with nothing written; and a volume of
+    /// the node's that is left behind is named.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_install_carries_what_the_node_made_on_another_system_leg() {
+        let _serial = crate::testlock::flow().await; // #585: process-wide state, one test at a time
+        use crate::volume::redundancy::RedundancyPolicy;
+        use crate::volume::CreateOptions;
+        let Some(mkfs) = mkfs_ext4() else {
+            eprintln!("SKIP: needs e2fsprogs mkfs.ext4");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (hdd, image_n, image_n1, ..) = release_fixture(mkfs, &dir).await;
+        let sparse = |name: &str| {
+            let p = dir.path().join(name).display().to_string();
+            std::fs::File::create(&p).unwrap().set_len(20 * 1024 * MIB).unwrap();
+            p
+        };
+        let (ssd, leg) = (sparse("ssd.raw"), sparse("leg.raw"));
+        let claim_of = |image: &str, name: &str| {
+            let p = dir.path().join(name).display().to_string();
+            std::fs::copy(image, &p).unwrap();
+            p
+        };
+
+        // The node: data on the HDD, the system half on the SSD and a leg.
+        let claim = claim_of(&image_n1, "claim-1.raw");
+        let (mut mgr, _) = super::open_slabs_resuming(std::slice::from_ref(&claim), None, true).await.unwrap();
+        let (flow, _) = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump"), &[]).await.unwrap();
+        let flow = flow.expect("laid");
+        super::quarantine_flow_sources(&mgr, &flow).await;
+        drop(mgr);
+        flow_into(&claim, &flow).await;
+        let sys_id = crate::drive::slab::SlabId(uuid::Uuid::parse_str(&flow.system_slab).unwrap());
+        let data_id = crate::drive::slab::SlabId(uuid::Uuid::parse_str(&flow.data_slab).unwrap());
+        let leg_id = {
+            let dev = super::open_storage(&leg).await.unwrap();
+            let mut layout = crate::image::local::LocalLayout::for_drive(dev.capacity_bytes());
+            layout.slot_size = crate::volume::DEFAULT_EXTENT_SIZE;
+            crate::image::local::lay_system_drive(dev, &layout).await.unwrap().system.slab_id()
+        };
+
+        let bytes = |mark: u8| -> Vec<u8> { (0..8 * MIB as usize).map(|i| (i % 251) as u8 ^ mark).collect() };
+        let (mut node, _) = super::open_slabs_resuming(&[ssd.clone(), hdd.clone(), leg.clone()], None, false).await.unwrap();
+        let mut made = Vec::new();
+        for (name, mark, options) in [
+            ("both-legs", 0x11u8, CreateOptions::redundant(RedundancyPolicy::mirror(2)).in_role(crate::drive::slab::SlabRole::System)),
+            ("blob-on-the-leg", 0x22, CreateOptions::pinned_to(leg_id)),
+            ("blob-in-pieces", 0x33, CreateOptions::pinned_to(sys_id)),
+            // The release's own name: the release's copy takes its place.
+            ("svc@old", 0x44, CreateOptions::pinned_to(leg_id)),
+        ] {
+            let id = node.create_volume_with(name, 8 * MIB, options).await.unwrap();
+            let v = node.get_volume(&id).unwrap();
+            v.write(0, &bytes(mark)).await.unwrap();
+            v.flush().await.unwrap();
+            made.push((name, mark, id));
+        }
+        // One extent of it on the leg alone.
+        crate::placement::PlacementEngine::new()
+            .migrate_extent(node.gem(), node.registry(), made[2].2, 1, leg_id)
+            .await
+            .unwrap();
+        for (_, _, id) in &made {
+            node.seal_volume(*id, None).await.unwrap();
+        }
+        node.persist_checked().await.unwrap();
+        drop(node);
+
+        // The cause: the leg's volume is in no other slab's records.
+        for (path, there) in [(&ssd, false), (&hdd, false), (&leg, true)] {
+            let dev = super::open_storage(path).await.unwrap();
+            let mut names = Vec::new();
+            for f in crate::drive::discover::slabs_in_partitions(&dev).await {
+                if let Some(d) = crate::volume::metav2::read_slab(&f.slab).await.unwrap() {
+                    names.extend(d.volumes.into_iter().map(|v| v.name));
+                }
+            }
+            assert_eq!(names.iter().any(|n| n == "blob-on-the-leg"), there, "{path}: {names:?}");
+        }
+
+        // The leg not to be read: the volume in pieces stops the install, and
+        // nothing is written to the system half or carried.
+        let claim = claim_of(&image_n, "claim-2.raw");
+        let (mut mgr, _) = super::open_slabs_resuming(std::slice::from_ref(&claim), None, true).await.unwrap();
+        let e = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump"), &[])
+            .await
+            .expect_err("extents on a leg that is not read")
+            .to_string();
+        assert!(e.contains("blob-in-pieces (1 extent(s))") && e.contains("nothing written"), "{e}");
+        assert!(!e.contains("both-legs"), "a mirrored volume loses nothing: {e}");
+        drop(mgr);
+
+        // The plan names what stays behind.
+        let legs = vec![leg.clone()];
+        {
+            let hdd_dev = super::open_storage(&hdd).await.unwrap();
+            let ssd_dev = super::open_storage(&ssd).await.unwrap();
+            let leg_dev = super::open_storage(&leg).await.unwrap();
+            let release = ["svc"].iter().map(|s| s.to_string()).collect();
+            let plan = crate::image::install::plan_split(&hdd_dev, Some(&ssd_dev), &release, &[leg_dev]).await.unwrap();
+            let lines = plan.left_behind_lines();
+            assert!(lines.iter().any(|l| l.contains("NOT CARRIED: svc@old")), "{lines:?}");
+            assert!(lines.iter().any(|l| l.contains("1 volume(s) of the node's not carried")), "{lines:?}");
+            assert!(plan.leg_findings.is_empty(), "the node's own leg: {:?}", plan.leg_findings);
+        }
+
+        // The install, given the leg.
+        let claim = claim_of(&image_n, "claim-3.raw");
+        let (mut mgr, _) = super::open_slabs_resuming(std::slice::from_ref(&claim), None, true).await.unwrap();
+        let (flow, report) = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump"), &legs)
+            .await
+            .expect("the install carries the leg's volumes");
+        let flow = flow.expect("laid again");
+        let mut carried = report.expect("the data half kept").carried;
+        carried.sort();
+        assert_eq!(carried, vec!["blob-in-pieces", "blob-on-the-leg", "both-legs"]);
+        super::relay_system_leg(&mgr, &leg, crate::volume::DEFAULT_EXTENT_SIZE, crate::placement::topology::StorageTier::Hot)
+            .await
+            .unwrap();
+        for (name, mark, id) in &made[..3] {
+            assert_eq!(mgr.find_volume(name).await, Some(*id), "{name}: under its id");
+            assert!(volume_bytes(&mgr, name).await.unwrap() == bytes(*mark), "{name}: every byte");
+            assert!(mgr.is_sealed(id), "{name}: sealed as it was");
+            let g = mgr.gem().read().await;
+            let m = g.get_volume_map(id).expect("mapped");
+            assert_eq!(m.extents.len(), (8 * MIB / crate::volume::DEFAULT_EXTENT_SIZE) as usize, "{name}: no hole");
+            assert!(m.extents.values().all(|l| l.leg_on(data_id).is_some()), "{name}: in the data half");
+        }
+        super::quarantine_flow_sources(&mgr, &flow).await;
+        drop(mgr);
+        flow_into(&claim, &flow).await;
+
+        // From the drives alone, the leg laid again.
+        let (m, _) = super::open_slabs_resuming(&[ssd.clone(), hdd.clone(), leg.clone()], None, false).await.unwrap();
+        for (name, mark, id) in &made[..3] {
+            assert_eq!(m.find_volume(name).await, Some(*id), "{name}: after the flow-over");
+            assert!(volume_bytes(&m, name).await.unwrap() == bytes(*mark), "{name}: after the flow-over");
+        }
     }
 
     /// #402: a system drive with no room to stage the next release beside
@@ -15724,7 +15908,7 @@ file = "{state}"
         let claim = dir.path().join("claim-11.91.raw").display().to_string();
         std::fs::copy(&image_n1, &claim).unwrap();
         let (mut mgr, _) = super::open_slabs_resuming(std::slice::from_ref(&claim), None, true).await.unwrap();
-        let e = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump"))
+        let e = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump"), &[])
             .await
             .expect_err("no room for an update");
         let e = e.to_string();
