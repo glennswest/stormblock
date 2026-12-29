@@ -129,7 +129,7 @@ kill -TERM $d; wait $d
 # 2. Booted: served by boot-local, taken over by adopt-ublk.
 META=
 stormblock boot-local --slab /dev/vda --volume root --check > /run/check.log 2>&1 || META="--meta /run/sb"
-stormblock boot-local --slab /dev/vda $META --volume root --volume data --volume behind --volume plain > /run/boot-local.log 2>&1 &
+stormblock boot-local --slab /dev/vda $META --volume root --writable data --writable behind --writable plain > /run/boot-local.log 2>&1 &
 for i in $(seq 1 100); do [ -b /dev/ublkb3 ] && [ -e /run/stormblock/handover.json ] && break; sleep 0.2; done
 [ -b /dev/ublkb3 ] || die boot-local
 stormblock --config /run/sb.toml adopt-ublk --api 127.0.0.1:9095 --data-dir /run/eng1 > /run/adopt-a.log 2>&1 &
