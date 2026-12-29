@@ -85,9 +85,9 @@ bounds them together; `size` bounds one container.
 
 ## Not here
 
-- **A restart of the engine takes the devices with it.** On a stormcos node the
+- **A restart of the engine takes the devices with it** (#878). On a stormcos node the
   next engine adopts them; the service above does not do that, so containers
   are stopped before it is.
-- **The changes of a layer as a tar** (a push of a committed image).
+- **The changes of a layer as a tar** (#879), for a push of a committed image.
 - **XFS for images**: their tars are unpacked into ext4. Data volumes may be
   XFS.

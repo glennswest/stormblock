@@ -4050,7 +4050,8 @@ What earlier docs described and the code does not do, each with its issue:
   (#874) there is no NVMe/TCP at all.
 - **Container storage** (#877): the runtimes that call it are their own
   projects' (stormpod#1, stormcos-lite#60). A restart of the engine takes its
-  ublk devices with it, and a layer's changes are not given as a tar.
+  ublk devices with it (#878), and a layer's changes are not given as a tar
+  (#879).
 - **BIG TCP's numbers** (#808): the PDUs go out in one piece each, but no throughput or CPU-per-GB run on the 25G blades exists yet. It waits for the NICs' gso/gro max (network-operator#61).
 - **The ISO install's firmware boot** (#442): `stormdist://` and
   `rd.stormblock.iso` read the ISO from a file, a CD or a USB stick, and the

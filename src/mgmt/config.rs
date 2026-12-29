@@ -679,6 +679,7 @@ impl Default for GcConfig {
 impl Default for StormBlockConfig {
     fn default() -> Self {
         StormBlockConfig {
+            containers: ContainersSection::default(),
             management: ManagementConfig::default(),
             drives: Vec::new(),
             arrays: Vec::new(),
