@@ -1,5 +1,17 @@
 # stormblock — work plan
 
+## #883 a node's own volumes grow with their filesystem — 2026-12-29
+
+Cause: `UblkExportManager.adopted` held a path and no server, and `device_path` / `update_size` read `exports` alone.
+
+- [x] boot devices keep their server; one lookup by volume id for boot, attached and `/v1` devices
+- [x] `mgmt::grow`: the device is asked first, told after, the volume put back if it did not follow; PATCH, policy, REST resize and `/v1` expand all go through it
+- [x] the policy steps from the filesystem's length; `status.filesystem.behind`; new `growBlocked` reasons
+- [x] an adopter takes the device's size from the kernel
+- [x] tests: units, `a_volume_whose_device_cannot_follow_is_not_grown`, `ci-boot-grow-verify.sh`
+- [ ] `sh check.sh`; guest tests `ci-boot-grow-verify.sh`, `ci-adopt-retry-verify.sh`, `ci-ublk-qd-verify.sh`
+- [ ] forge1 on a release with it: `ironprom-data`'s ext4 grows by steps, its volume no more
+
 ## #762 full install over a same-version engine — closed 2026-12-29
 
 No code change now: the fixes (#761's delete without the locks, #762's `drives_unanswered`) were already on main. Field proof read from stormcentral's records: forge1's kept-data installs `forge1-1797447893` (14.18, engine `0974960`) and `forge1-1797468834` (14.19, `e5ed123`), both v24.47.0 over v24.47.0, were serving 18 s and 19 s after the hand-over began, the apiserver answered, node Ready, no `STUCK` or `HUNG` on either console. Both installs then failed on another check (data half kept).

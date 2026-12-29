@@ -4,6 +4,14 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-29 (#883)
+- **fix:** #883 a volume the node booted with is grown to its filesystem, by `spec.grow` and by `spec.sizeBytes`. The engine knew an adopted boot device by its path only, so the volume grew, every 5 minutes under a policy, and its ublk device and ext4 stayed as they were.
+- **fix:** #883 a volume whose device cannot be told the new size is not grown: `409`, reason `DeviceCannotFollow`, also in `status.growBlocked`. The REST resize tells the device too, which it never did, and a `/v1` expand no longer answers 200 over a device that stayed.
+- **fix:** #883 `spec.grow` steps from the filesystem's length. A volume already larger has its ext4 grown a step at a time up to `max`, never to all of the volume at once; a filesystem that does not follow stops the volume (`FilesystemDidNotFollow`).
+- **feat:** #883 `status.filesystem.behind`: a volume far larger than its filesystem says so, policy or not.
+- **fix:** #883 an engine that takes a ublk device over reads the device's size from the kernel. It took the volume's, so a device an earlier grow had missed could not be told that size.
+- **test:** #883 `ci-boot-grow-verify.sh`: volumes booted, adopted, mounted and filled past 80 % in a QEMU guest, judged by `df`.
+
 ### 2026-12-29 (#880)
 - **fix:** #880 an install carries what the node made on a system leg other than the system drive. A slab records only the volumes with an extent on it, and an install read the system drive's records alone, so a volume that lay on another leg was laid over with nothing said; one with only some extents there was carried without them. The legs' records are read for the plan (not beside the claim, #700) and those volumes are carried into the data half. An extent on no drive the install can read refuses the install before anything is written.
 - **fix:** #880 an install names every volume the node made that it does not carry, and how many; a leg whose records do not read, or that another layout left with a node's volumes on it, is said.
