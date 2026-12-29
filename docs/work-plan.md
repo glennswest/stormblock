@@ -8,7 +8,7 @@ Cause: an install did not read the other legs' records (#700), and only a leg's 
 - [x] an extent on no readable drive refuses the install; the plan after a carry must have nothing left to carry
 - [x] volumes not carried are named and counted
 - [x] test: `an_install_carries_what_the_node_made_on_another_system_leg`
-- [x] `sh check.sh` at `02c3361a`: run twice on fresh VMs. The new test passed both times. First run 1,980 of 1,982: `roots_cloned_while_the_legs_are_laid_leave_the_golden_whole` (a golden's slots let go) and `the_hosts_connected_to_a_volume_are_listed_while_they_are_connected` (`in_use` false just after an attach) failed. Second run 1,982 of 1,982. Neither is in code this change touches; both are intermittent and being looked at
+- [x] `sh check.sh` at `02c3361a`: run twice on fresh VMs. The new test passed both times. First run 1,980 of 1,982: `roots_cloned_while_the_legs_are_laid_leave_the_golden_whole` (a golden's slots let go) and `the_hosts_connected_to_a_volume_are_listed_while_they_are_connected` (`in_use` false just after an attach) failed. Second run 1,982 of 1,982. This change does not touch the code either one tests; filed as #884 and #885
 - [ ] forge1's next install (not to be asked for here): its console says what was carried
 
 ## #877 container storage on Lite and StormKernel — 2026-12-29
