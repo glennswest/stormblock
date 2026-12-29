@@ -1083,7 +1083,9 @@ impl UblkExportManager {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        None
+        {
+            None
+        }
     }
 
     /// Push a new size down to the kernel device serving `volume`.
