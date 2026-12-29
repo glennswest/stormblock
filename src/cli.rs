@@ -6463,7 +6463,7 @@ async fn run_local_boot(disk: &str, sources: &[String]) -> anyhow::Result<bool> 
     /// `/etc/stormblock/data-volumes` and `/etc/os-release` an install over a
     /// node's disk reads (#311). Also returns what the install did with the
     /// node's data half, when it kept one.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", test))]
     pub(crate) async fn take_local_disk_for(
         mgr: &mut crate::volume::VolumeManager,
         disk: &str,
