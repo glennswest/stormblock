@@ -15775,6 +15775,7 @@ file = "{state}"
         let (mut mgr, _) = super::open_slabs_resuming(std::slice::from_ref(&claim), None, true).await.unwrap();
         let (flow, _) = super::take_local_disks(&mut mgr, &hdd, Some(&ssd), None, "hot", false, Some("stormpump"), &[]).await.unwrap();
         let flow = flow.expect("laid");
+        let slot = mgr.slot_size();
         super::quarantine_flow_sources(&mgr, &flow).await;
         drop(mgr);
         flow_into(&claim, &flow).await;
@@ -15784,7 +15785,7 @@ file = "{state}"
         for path in [&leg, &third, &fourth] {
             let dev = super::open_storage(path).await.unwrap();
             let mut layout = crate::image::local::LocalLayout::for_drive(dev.capacity_bytes());
-            layout.slot_size = crate::volume::DEFAULT_EXTENT_SIZE;
+            layout.slot_size = slot;
             leg_ids.push(crate::image::local::lay_system_drive(dev, &layout).await.unwrap().system.slab_id());
         }
         let leg_id = leg_ids[0];
@@ -15887,7 +15888,7 @@ file = "{state}"
         carried.sort();
         assert_eq!(carried, vec!["blob-in-pieces", "blob-on-the-leg", "every-leg"], "and svc@old is not");
         for l in &legs {
-            super::relay_system_leg(&mgr, l, crate::volume::DEFAULT_EXTENT_SIZE, crate::placement::topology::StorageTier::Hot)
+            super::relay_system_leg(&mgr, l, slot, crate::placement::topology::StorageTier::Hot)
                 .await
                 .unwrap();
         }
@@ -15897,7 +15898,7 @@ file = "{state}"
             assert!(mgr.is_sealed(id), "{name}: sealed as it was");
             let g = mgr.gem().read().await;
             let m = g.get_volume_map(id).expect("mapped");
-            assert_eq!(m.extents.len(), (8 * MIB / crate::volume::DEFAULT_EXTENT_SIZE) as usize, "{name}: no hole");
+            assert_eq!(m.extents.len(), (8 * MIB / slot) as usize, "{name}: no hole");
             assert!(m.extents.values().all(|l| l.leg_on(data_id).is_some()), "{name}: in the data half");
         }
         super::quarantine_flow_sources(&mgr, &flow).await;
