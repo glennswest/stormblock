@@ -2326,6 +2326,12 @@ the release is written, explicitly, and travels with the clone:
   change; held `--after stormcos#1049` (registered 2026-11-20).
 
 ## #692 — compose/slab carries a golden's grow policy (2026-11-19, P1)
+- [x] 2026-12-29: nothing left to code. stormcos main declares the policies
+  (`05c1344`: `registry-data` 1T by 8G) and requires an engine with #883
+  (`4d2a65d2`); the three tests passed again at `6d2c2385`. No release has
+  `05c1344` yet.
+- [ ] the proof, on the first node that passes an install of a release with
+  `4d2a65d2`: `registry-data`'s `spec.grow` on its Volume object.
 - [x] 2026-11-20: reopened by its proof on 12.97, as #691: no release declares
   a grow yet (stormcos#1049 on `wip/1049-grow`, held for forge's engine
   upgrade, 24.2.2 → ≥24.37.0). Nothing for stormblock; held `--after
