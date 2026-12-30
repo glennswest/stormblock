@@ -1,5 +1,14 @@
 # stormblock — work plan
 
+## #890 a 512 boot golden served at 4096 — 2026-12-30
+
+Cause: stormcentral makes a media golden with a plain `POST /volumes` (4096), writes the image, seals it. The seal records `gpt`, `lba=512`; the volume stays 4096 and every clone took that. An import sets it (#110); this path is none.
+
+- [x] a clone or copy of a sealed GPT disk goes by the record (`VolumeManager::present_as`, `Lba::authored`); a pull from a peer too. The golden itself is not changed: the target reads the size at each command.
+- [x] test `a_clone_of_a_sealed_disk_is_presented_at_the_block_its_gpt_was_laid_in`
+- [ ] `sh check.sh`
+- [ ] forge1 on an engine with it; server1 boots `golden-stormkernel-8c9d6940d1041855`
+
 ## #873 NVMe/TCP under `crypto_profile = "fips"` — 2026-12-29
 
 - **Stopped for the owner's decision; no code.** AWS-LC 3 static (certificate 5314) has every primitive needed, but was tested on Amazon Linux 2023 only and lists no other platform. Asked on the issue: may a `fips` build use it on StormCOS all the same? Recommended: yes, as cargo feature `fips` (off) with its own golden, P-256/P-384 only, firmware boot refused, never called validated.
