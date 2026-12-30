@@ -460,6 +460,21 @@ two sides take turns on the same drive. `ci-checksum-cost.sh` does it on the
 drive under a build VM, through a guest's disk opened `O_DIRECT`, and
 overwrites nothing but its own file.
 
+Measured so far (2026-12-29, 15 rounds of 3 s, on a shared pool under two
+layers of virtual disk, where single rounds differ by 100 % and more; not a
+drive's figures):
+
+| median cost | checksums in memory | not in memory |
+|---|---|---|
+| random write 4 KiB, 32 at once | 25 % | 48 % |
+| random read 4 KiB, 32 at once | 21 % | 41 % |
+| random write 4 KiB, one at a time | 70 % | 75 % |
+| random read 4 KiB, one at a time | 15 % | 46 % |
+
+1 MiB reads and writes: no cost that shows above the noise. The one-at-a-time
+writes are the worst case the test can make: every 3 s run marks each region
+again (a write and a flush) and writes its checksums back within those 3 s.
+
 **Seen in.** `/api/v1/health` (`checksums`), and on `/metrics`
 `stormblock_checksum_mismatches_total`, `stormblock_blocks_healed_total`,
 `stormblock_blocks_lost_total`, `stormblock_checksum_covered_bytes`,
