@@ -24,7 +24,12 @@ use stormblock::placement::topology::StorageTier;
 
 const SLOT: u64 = 1 << 20;
 const STRIPE: u64 = 64 << 20;
-const RUN: Duration = Duration::from_secs(3);
+/// How long one run takes: `STORMBLOCK_COST_SECS`, else 3 s. A spinning drive
+/// does too little in 3 s for the checksums' write-back to be a share of it.
+fn run_for() -> Duration {
+    let secs = std::env::var("STORMBLOCK_COST_SECS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0);
+    Duration::from_secs(secs.unwrap_or(3))
+}
 
 /// The side's own bytes, spread over every other [`STRIPE`] of the slab.
 #[derive(Clone, Copy)]
@@ -57,9 +62,10 @@ fn cpu() -> f64 {
     s(u.ru_utime) + s(u.ru_stime)
 }
 
-/// `l.depth` tasks at once for [`RUN`]: I/Os a second, and CPU microseconds
+/// `l.depth` tasks at once for [`run_for`]: I/Os a second, and CPU microseconds
 /// an I/O. A write's run ends when it is flushed, checksums included.
 async fn run(slab: &Slab, dev: &Arc<dyn BlockDevice>, a: Area, l: Load, seed: u64) -> (f64, f64) {
+    let long = run_for();
     let (began, used) = (Instant::now(), cpu());
     let mut tasks = Vec::new();
     for t in 0..l.depth {
@@ -69,7 +75,7 @@ async fn run(slab: &Slab, dev: &Arc<dyn BlockDevice>, a: Area, l: Load, seed: u6
             let mut at = t * (a.span / l.depth) / l.len;
             let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed * 64 + t + 1);
             let mut n = 0u64;
-            while began.elapsed() < RUN {
+            while began.elapsed() < long {
                 if l.random {
                     x ^= x << 13;
                     x ^= x >> 7;
@@ -170,7 +176,7 @@ async fn main() {
         load("random write 4 KiB x1", 4096, 1, true, true),
         load("random read 4 KiB x1", 4096, 1, false, true),
     ];
-    println!("{} MiB a side, {rounds} rounds of {} s a run; medians", span >> 20, RUN.as_secs());
+    println!("{} MiB a side, {rounds} rounds of {} s a run; medians", span >> 20, run_for().as_secs());
     println!(
         "{:<24}{:>10}{:>10} {:<7}{:>8}  {:<17}{:>10}{:>10}",
         "", "without", "with", "", "cost", "(its rounds)", "CPU us", "with"
