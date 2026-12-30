@@ -9,7 +9,7 @@ Cause: `UblkExportManager.adopted` held a path and no server, and `device_path` 
 - [x] the policy steps from the filesystem's length; `status.filesystem.behind`; new `growBlocked` reasons
 - [x] an adopter takes the device's size from the kernel
 - [x] tests: units, `a_volume_whose_device_cannot_follow_is_not_grown`, `ci-boot-grow-verify.sh`
-- [ ] `sh check.sh`; guest tests `ci-boot-grow-verify.sh`, `ci-adopt-retry-verify.sh`, `ci-ublk-qd-verify.sh`
+- [x] `sh check.sh` ALL PASS at 6d2c2385 (1,987 tests); `ci-adopt-retry-verify.sh` and `ci-ublk-qd-verify.sh` ALL PASS there; `ci-boot-grow-verify.sh` ALL PASS at 739c115d (only that script changed between): a mounted ext4 487 -> 1,494 MiB by policy, a 6 GiB volume's ext4 the same one step
 - [ ] forge1 on a release with it: `ironprom-data`'s ext4 grows by steps, its volume no more
 
 ## #762 full install over a same-version engine — closed 2026-12-29
