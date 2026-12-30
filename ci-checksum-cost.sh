@@ -68,7 +68,7 @@ lsblk -o NAME,SIZE,ROTA,MODEL,TYPE 2>/dev/null
 echo "== boot $KERNEL in QEMU"
 timeout 2400 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -m 2048 -smp 4 \
     -nographic -no-reboot -kernel "$KERNEL" -initrd "$W/initrd.gz" \
-    -append "console=ttyS0 panic=-1 loglevel=4" \
+    -append "console=ttyS0 panic=-1 loglevel=1" \
     -drive file="$W/disk.img",if=virtio,format=raw,cache=none,aio=native > "$W/guest.log" 2>&1
 tr -d '\r' < "$W/guest.log" > "$W/log"
 grep -E '^(GUEST|RESULT)|panick' "$W/log"

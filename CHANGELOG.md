@@ -24,6 +24,10 @@
 - **test:** #877 `ci-containers-verify.sh`: 100 roots of one image, a mounted root committed, a restart, over ublk in a QEMU guest; the times are in `docs/container-storage.md`.
 - **feat:** #877 the engine as a service of one machine (StormCOS Lite): `systemd/stormblock.service`, `deploy/lite/stormblock.toml`, `deploy/build-rpm.sh`.
 
+### 2026-12-30 (#869)
+- **fix:** #869 a random write whose checksums are not in memory writes about one page of checksums, not all that the cache holds. Every overflow wrote every dirty page, one at a time, with all writers waiting: 92 % fewer 4 KiB random writes at depth 32 in a build VM's guest. Only with `[checksums] create`, and past about 64 GiB written at random.
+- **fix:** #869 a request dropped while checksums were being written for it (a client gone) no longer leaves a page of them called written when it may not be; good data could have read as bad later.
+
 ### 2026-12-25 (#869)
 - **test:** #869 `examples/checksum_cost.rs` compares like with like: with and without checksums take turns on the same drive, and writing the checksums back counts. `ci-checksum-cost.sh` runs it on the drive under a build VM with no page cache in between.
 

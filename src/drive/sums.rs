@@ -59,6 +59,9 @@ const DIRTY: u8 = 2;
 /// `STORMBLOCK_SUMS_CACHE_MB` overrides it.
 const DEFAULT_CACHE_MB: u64 = 64;
 
+/// Writes of checksum pages in flight at once.
+const WRITES_AT_ONCE: usize = 16;
+
 static CREATE: AtomicBool = AtomicBool::new(false);
 
 /// `[checksums] create`: whether the engine makes checksums on the slabs it
@@ -93,6 +96,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn other(why: String) -> DriveError {
     DriveError::Other(anyhow::anyhow!(why))
+}
+
+fn joined(r: Result<DriveResult<()>, tokio::task::JoinError>) -> DriveResult<()> {
+    r.unwrap_or_else(|e| Err(other(format!("the write of the checksums ended: {e}"))))
 }
 
 /// Where a slab's checksums are.
@@ -299,11 +306,16 @@ impl Cache {
         if self.pages.insert(no, p).is_none() {
             self.order.push_back(no);
         }
-        self.trim(256);
+        self.trim(16);
     }
 
-    /// Well past the bound: mostly dirty pages, to be written out.
+    /// Past the bound: mostly dirty pages, some to be written out.
     fn is_over(&self) -> bool {
+        self.pages.len() > self.cap + (self.cap / 8).min(256)
+    }
+
+    /// So far past it that whoever adds a page waits for room.
+    fn is_full(&self) -> bool {
         self.pages.len() > self.cap + self.cap / 4
     }
 
@@ -314,13 +326,35 @@ impl Cache {
         while self.pages.len() > self.cap && tries > 0 {
             tries -= 1;
             let Some(no) = self.order.pop_front() else { return };
-            let keep = self.pages.get(&no)
-                .is_some_and(|p| p.dirty.load(Ordering::SeqCst) || Arc::strong_count(p) > 1);
-            if keep {
-                self.order.push_back(no);
-            } else {
-                self.pages.remove(&no);
-            }
+            self.let_go(no);
+        }
+    }
+
+    /// Drop a page taken off `order`, or put it back at the end: what is
+    /// dirty or in use (being written is) stays.
+    fn let_go(&mut self, no: u64) {
+        let keep = self.pages.get(&no)
+            .is_some_and(|p| p.dirty.load(Ordering::SeqCst) || Arc::strong_count(p) > 1);
+        if keep {
+            self.order.push_back(no);
+        } else {
+            self.pages.remove(&no);
+        }
+    }
+}
+
+/// Pages taken off the cache's order to be written and let go. Dropped, also
+/// by a caller that went away, each is let go or back in the order.
+struct Leaving<'a> {
+    of: &'a Mutex<Cache>,
+    pages: Vec<u64>,
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        let mut c = lock(self.of);
+        for no in self.pages.drain(..) {
+            c.let_go(no);
         }
     }
 }
@@ -456,7 +490,9 @@ pub struct Summed {
     /// One read of a page at a time, so none is put back older than it was.
     loads: Vec<tokio::sync::Mutex<()>>,
     /// One write-back at a time, so none lands over a later one.
-    page_io: tokio::sync::Mutex<()>,
+    page_io: Arc<tokio::sync::Mutex<()>>,
+    /// Who makes room in the cache.
+    evict: tokio::sync::Mutex<()>,
     ranges: Ranges,
     mismatches: AtomicU64,
     bad_pages: AtomicU64,
@@ -505,6 +541,7 @@ impl Summed {
             }),
             loads: (0..64).map(|_| Default::default()).collect(),
             page_io: Default::default(),
+            evict: Default::default(),
             ranges: Default::default(),
             mismatches: 0.into(),
             bad_pages: 0.into(),
@@ -630,7 +667,7 @@ impl Summed {
         if quiet.is_empty() {
             return Ok(0);
         }
-        self.write_back(Some(&quiet)).await?;
+        self.write_back(|no| quiet.contains_key(&(no / REGION_PAGES))).await?;
         // The data and the pages, before the map says the pages are right.
         self.inner.flush().await?;
         let _io = self.map_io.lock().await;
@@ -718,48 +755,98 @@ impl Summed {
         page
     }
 
-    /// Write the dirty pages so they can go, and let them.
+    /// Bring the cache back to its bound, its oldest pages first, writing
+    /// only those that go. One caller does it; the others go on until the
+    /// cache is full.
     async fn shrink(&self) {
-        if let Err(e) = self.write_back(None).await {
-            tracing::warn!(device = %self.inner.id().path, "writing checksums back: {e}");
+        let _one = match self.evict.try_lock() {
+            Ok(g) => g,
+            Err(_) if !lock(&self.cache).is_full() => return,
+            Err(_) => self.evict.lock().await,
+        };
+        if !lock(&self.cache).is_over() {
+            return;
         }
-        lock(&self.cache).trim(usize::MAX);
+        loop {
+            let (before, leaving) = {
+                let mut c = lock(&self.cache);
+                let len = c.pages.len();
+                if len <= c.cap {
+                    return;
+                }
+                let n = (len - c.cap).max(16).min(c.order.len());
+                (len, Leaving { of: &self.cache, pages: c.order.drain(..n).collect() })
+            };
+            let these: BTreeSet<u64> = leaving.pages.iter().copied().collect();
+            let wrote = self.write_back(|no| these.contains(&no)).await;
+            drop(leaving);
+            if let Err(e) = wrote {
+                tracing::warn!(device = %self.inner.id().path, "writing checksums back: {e}");
+                return;
+            }
+            if lock(&self.cache).pages.len() >= before {
+                // All of them in use: the next page that comes tries again.
+                return;
+            }
+        }
     }
 
-    /// Write the dirty pages (of `regions`, or all). Their regions are
-    /// `DIRTY` on disk, so any order will do.
-    async fn write_back(&self, regions: Option<&HashMap<u64, u64>>) -> DriveResult<()> {
-        let _io = self.page_io.lock().await;
+    /// Write the dirty pages that `wanted` names. Their regions are `DIRTY`
+    /// on disk, so any order will do, and several are written at once. It is
+    /// a task of its own: a caller that goes away must not leave a page
+    /// called written that is not, or a write that lands over a later one.
+    async fn write_back(&self, wanted: impl Fn(u64) -> bool) -> DriveResult<()> {
+        let io = self.page_io.clone().lock_owned().await;
         let mut dirty: Vec<(u64, Arc<Page>)> = lock(&self.cache).pages.iter()
-            .filter(|(no, p)| p.dirty.load(Ordering::SeqCst)
-                && regions.is_none_or(|r| r.contains_key(&(*no / REGION_PAGES))))
+            .filter(|(no, p)| p.dirty.load(Ordering::SeqCst) && wanted(**no))
             .map(|(no, p)| (*no, p.clone()))
             .collect();
-        dirty.sort_unstable_by_key(|(no, _)| *no);
-        let mut i = 0;
-        while i < dirty.len() {
-            let (at, room) = self.layout.phys(self.layout.page_at(dirty[i].0))?;
-            let mut n = 1;
-            while i + n < dirty.len() && n < 256
-                && dirty[i + n].0 == dirty[i].0 + n as u64 && (n as u64 + 1) * PAGE <= room
-            {
-                n += 1;
-            }
-            let run = &dirty[i..i + n];
-            let mut b = Vec::with_capacity(n * PAGE as usize);
-            for (no, p) in run {
-                p.dirty.store(false, Ordering::SeqCst);
-                b.extend_from_slice(&p.to_bytes(self.layout.id, *no));
-            }
-            if let Err(e) = write_exact(self.inner.as_ref(), at, &b).await {
-                for (_, p) in run {
-                    p.dirty.store(true, Ordering::SeqCst);
-                }
-                return Err(e);
-            }
-            i += n;
+        if dirty.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        dirty.sort_unstable_by_key(|(no, _)| *no);
+        // Pages beside each other on the device, in one write.
+        let mut runs: Vec<(u64, Vec<(u64, Arc<Page>)>)> = Vec::new();
+        for (no, p) in dirty {
+            let (at, _) = self.layout.phys(self.layout.page_at(no))?;
+            match runs.last_mut() {
+                Some((first, run)) if run.len() < 256 && *first + run.len() as u64 * PAGE == at => run.push((no, p)),
+                _ => runs.push((at, vec![(no, p)])),
+            }
+        }
+        let (inner, id) = (self.inner.clone(), self.layout.id);
+        let all = tokio::spawn(async move {
+            let _io = io;
+            let mut going = tokio::task::JoinSet::new();
+            let mut result = Ok(());
+            for (at, run) in runs {
+                if going.len() == WRITES_AT_ONCE {
+                    if let Some(r) = going.join_next().await {
+                        result = result.and(joined(r));
+                    }
+                }
+                let inner = inner.clone();
+                going.spawn(async move {
+                    let mut b = Vec::with_capacity(run.len() * PAGE as usize);
+                    for (no, p) in &run {
+                        p.dirty.store(false, Ordering::SeqCst);
+                        b.extend_from_slice(&p.to_bytes(id, *no));
+                    }
+                    let r = write_exact(inner.as_ref(), at, &b).await;
+                    if r.is_err() {
+                        for (_, p) in &run {
+                            p.dirty.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    r
+                });
+            }
+            while let Some(r) = going.join_next().await {
+                result = result.and(joined(r));
+            }
+            result
+        });
+        joined(all.await)
     }
 
     // ── Writing ────────────────────────────────────────────────────────
@@ -1425,6 +1512,112 @@ mod tests {
             assert_eq!(b, data(i as u8, BLOCK as usize));
             assert_eq!(sums.expected(base + i * step).await, Some(sum(&b)), "block {i}");
         }
+    }
+
+    /// Random writes over more than the cache covers write about a page of
+    /// checksums each. (All of the cache was written for every few misses.)
+    #[tokio::test]
+    async fn a_miss_writes_a_page_and_not_the_cache() {
+        const PAGES: u64 = 30;
+        let raw = Arc::new(CrashDevice::new((PAGES + 2) * PER_PAGE * BLOCK));
+        let slab = summed_slab(&raw).await;
+        let sums = slab.sums().unwrap();
+        lock(&sums.cache).cap = 8;
+        let base = slab.data_offset() + 40 * SLOT;
+        let block = data(3, BLOCK as usize);
+        // Every region marked first: a mark flushes, and the count starts over.
+        for i in 0..PAGES {
+            slab.device().write(base + i * PER_PAGE * BLOCK, &block).await.unwrap();
+        }
+        let (before, flushes) = (raw.cached_writes(), raw.flushes());
+        for i in 0..PAGES * 2 {
+            slab.device().write(base + i * 7 % PAGES * PER_PAGE * BLOCK, &block).await.unwrap();
+        }
+        assert_eq!(raw.flushes(), flushes);
+        let pages = (raw.cached_writes() - before) as u64 - PAGES * 2;
+        assert!(pages <= PAGES * 3, "{pages} writes of checksums for {} writes of data", PAGES * 2);
+        assert!(sums.stats().cached_bytes <= 11 * PAGE, "{:?}", sums.stats());
+    }
+
+    /// A drive whose writes of checksum pages wait while `held` says so.
+    struct Stuck {
+        dev: Arc<CrashDevice>,
+        pages: std::sync::OnceLock<std::ops::Range<u64>>,
+        held: tokio::sync::watch::Sender<bool>,
+        waiting: AtomicU64,
+    }
+
+    #[async_trait]
+    impl BlockDevice for Stuck {
+        fn id(&self) -> &DeviceId { self.dev.id() }
+        fn capacity_bytes(&self) -> u64 { self.dev.capacity_bytes() }
+        fn block_size(&self) -> u32 { self.dev.block_size() }
+        fn optimal_io_size(&self) -> u32 { self.dev.optimal_io_size() }
+        fn device_type(&self) -> DriveType { self.dev.device_type() }
+        async fn read(&self, offset: u64, buf: &mut [u8]) -> DriveResult<usize> {
+            self.dev.read(offset, buf).await
+        }
+        async fn write(&self, offset: u64, buf: &[u8]) -> DriveResult<usize> {
+            if self.pages.get().is_some_and(|p| p.contains(&offset)) {
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                self.held.subscribe().wait_for(|h| !h).await.unwrap();
+            }
+            self.dev.write(offset, buf).await
+        }
+        async fn flush(&self) -> DriveResult<()> { self.dev.flush().await }
+        async fn discard(&self, offset: u64, len: u64) -> DriveResult<()> {
+            self.dev.discard(offset, len).await
+        }
+    }
+
+    /// A caller that goes away while checksums are written for it leaves none
+    /// of them called written that is not.
+    #[tokio::test]
+    async fn a_caller_that_goes_away_loses_no_checksum() {
+        let dev = Arc::new(Stuck {
+            dev: Arc::new(CrashDevice::new(48 << 20)),
+            pages: Default::default(),
+            held: tokio::sync::watch::channel(false).0,
+            waiting: 0.into(),
+        });
+        let mut slab = Slab::format(dev.clone(), SLOT, StorageTier::Hot).await.unwrap();
+        slab.make_sums().await.unwrap();
+        let sums = slab.sums().unwrap().clone();
+        lock(&sums.cache).cap = 2;
+        let l = sums.layout().clone();
+        assert_eq!(l.runs.len(), 1, "the pages are in one piece");
+        let first = l.phys(l.page_at(0)).unwrap().0;
+        dev.pages.set(first..first + (l.slots() - 1) * SLOT).unwrap();
+        let at = |i: u64| slab.data_offset() + 40 * SLOT + i * PER_PAGE * BLOCK;
+        for i in 0..8 {
+            slab.device().write(at(i), &data(1, BLOCK as usize)).await.unwrap();
+        }
+        dev.held.send_replace(true);
+        dev.waiting.store(0, Ordering::SeqCst);
+        for i in 0..8 {
+            let one = slab.device().clone();
+            let (to, new) = (at(i), data(2 + i as u8, BLOCK as usize));
+            let task = tokio::spawn(async move { one.write(to, &new).await });
+            for _ in 0..200 {
+                if task.is_finished() || dev.waiting.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            task.abort();
+            let _ = task.await;
+        }
+        assert!(dev.waiting.load(Ordering::SeqCst) > 0, "no write of checksums was waited for");
+        dev.held.send_replace(false);
+        // Every page out of the cache and in again, twice.
+        for i in (0..8).chain(0..8) {
+            let mut b = vec![0u8; BLOCK as usize];
+            slab.device().read(at(i), &mut b).await.unwrap();
+            let known = sums.expected(at(i)).await;
+            assert!(known.is_none_or(|k| k == sum(&b)), "block {i}: {known:?}");
+        }
+        assert_eq!(sums.stats().mismatches, 0);
+        assert_eq!(sums.stats().bad_pages, 0);
     }
 
     /// A page of checksums that rots makes nothing look bad.

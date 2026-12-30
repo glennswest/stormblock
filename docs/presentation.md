@@ -174,7 +174,7 @@ only the slot it touches.
 
 - **Scale to 40 PB a node**: compact resident metadata, extent size per class,
   incremental and paged metadata, 64-bit indexes (#155–#158).
-- **Scrub** on a schedule (#160, needs a decision: no checksums yet) and
+- **Scrub** on a schedule (#160, needs a decision: checksums per block are #869, off by default) and
   **erasure coding** wider than P+Q (#159).
 - **Claim policy**: redundancy / spread / tier from the StorageClass (#151),
   overcommit admission (#152), drive affinity (#153), new drives joining the

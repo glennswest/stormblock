@@ -451,8 +451,9 @@ whatever the setting.
 
 **Cost.** Memory: up to 64 MiB of checksums a slab
 (`STORMBLOCK_SUMS_CACHE_MB`), the checksums of about 64 GiB; a read past that
-reads a 4 KiB page first. The first write to a region takes a write and a
-flush. No ublk zero copy (#505) for volumes on such a slab: the engine must
+reads a 4 KiB page first, and a random write past it also writes about one
+page out to make room (the oldest go first, 16 writes at a time, while other
+writes go on). The first write to a region takes a write and a flush. No ublk zero copy (#505) for volumes on such a slab: the engine must
 see the data. To measure on a drive that may be overwritten:
 `cargo run --release --example checksum_cost -- /dev/X 4096 --destroy`; the
 two sides take turns on the same drive. `ci-checksum-cost.sh` does it on the
