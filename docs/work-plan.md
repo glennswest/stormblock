@@ -108,6 +108,7 @@ layer's changes as a tar), #882 (the check at a commit).
 - 2026-12-29, `c75e3b97`, 15 rounds: with the checksums not in memory, 4 KiB random writes at depth 32 cost 48 % (92 % before), about the one page each must write. The table is in `docs/durability.md`; the pool is still too noisy for a verdict. `check.sh`: 1,989 tests.
 - 2026-12-29: the owner: an X9 or the Dell may be erased. `ci-checksum-cost-media.sh` builds boot media that does it with no shell: server1 (its MAC) and its ST2000DM008 only, everything else refused; both ways booted in QEMU. stormblock may not lease the machines, so the master boots it (`stormcentral wait-hardware`).
 - 2026-12-30: the media's first build (`30b421c4`): refuses another machine, measures on the right one; the test's USB stick was never seen, no `usb_storage` in the initramfs, so its refusal was not shown. Added. server1's only drive is the ST2000DM008 (ZFL8T5VZ), shingled: what the blades run on, not what an SSD costs.
+- 2026-12-30: the owner, by name: "ok let it erase the drive on server1." After #890. What was erased is recorded on #869.
 - [ ] The cost on hardware: on a drive of its own (a machine whose drive may be overwritten). No test machine runs a known release (refused again 2026-12-25).
 - [ ] `[checksums] create` on by default, once no release a node can roll back to is from before this.
 
