@@ -173,7 +173,7 @@ fi
 
 # 5. By spec.sizeBytes, mounted.
 patch 9095 plain '{"sizeBytes":2147483648}' > /tmp/patch
-sed -n 's/.*"lastResize":\({[^}]*}\).*/GUEST patch: \1/p' /tmp/patch
+sed -n 's/.*"lastResize":\({[^}]*}\).*/GUEST patch: \1/p' /tmp/patch; echo
 p2=$(mib /mnt/plain)
 [ "$p2" -gt 1900 ] && r patch PASS || { r patch "FAIL ($p1 -> $p2 MiB)"; sed 's/^/LOG patch: /' /tmp/patch; echo; }
 
@@ -184,7 +184,7 @@ wait $a
 for i in $(seq 1 300); do grep -q "^Adopted" /run/adopt-b.log && break; alive $b || break; sleep 0.1; done
 up 9096 $b
 patch 9096 plain '{"sizeBytes":3221225472}' > /tmp/patch
-sed -n 's/.*"lastResize":\({[^}]*}\).*/GUEST handed-on: \1/p' /tmp/patch
+sed -n 's/.*"lastResize":\({[^}]*}\).*/GUEST handed-on: \1/p' /tmp/patch; echo
 p3=$(mib /mnt/plain)
 if alive $b && [ "$p3" -gt 2900 ] && [ "$(cksum < /mnt/data/fill)" = "$sum" ] && ! grep -q " /mnt/[a-z]* ext4 ro" /proc/mounts; then
     r handed-on PASS
