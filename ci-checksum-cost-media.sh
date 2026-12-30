@@ -70,7 +70,7 @@ done
 cp "$BIN" "$I/bin/checksum_cost"
 ldd "$BIN" | grep -o '/[^ ]*' | while read -r lib; do mkdir -p "$I$(dirname "$lib")"; cp -L "$lib" "$I$lib"; done
 # The X9's and the Dell's network cards and disk controllers, and QEMU's.
-for m in igb e1000e tg3 ixgbe mlx4_en mlx5_core e1000 ahci mpt3sas megaraid_sas nvme sd_mod; do
+for m in igb e1000e tg3 ixgbe mlx4_en mlx5_core e1000 ahci mpt3sas megaraid_sas nvme sd_mod usb_storage; do
     modprobe -S "$KVER" --show-depends "$m" 2>/dev/null | awk '$1 == "insmod" { print $2 }'
 done | sort -u > "$W/mods"
 while read -r m; do mkdir -p "$I$(dirname "$m")"; cp "$m" "$I$m"; done < "$W/mods"
@@ -107,7 +107,7 @@ say() {
 # The end: said again each minute, for a console that was not being read.
 stay() { while :; do sleep 60; while IFS= read -r l; do echo "<5>COST $l" > /dev/kmsg; done < /www/index.html; done; }
 refuse() { say "REFUSED: $*: nothing was written"; stay; }
-for m in ahci sd_mod nvme mpt3sas megaraid_sas igb e1000e e1000 tg3 ixgbe mlx4_en mlx5_core; do modprobe $m 2>/dev/null; done
+for m in ahci sd_mod nvme mpt3sas megaraid_sas usb_storage igb e1000e e1000 tg3 ixgbe mlx4_en mlx5_core; do modprobe $m 2>/dev/null; done
 sleep 15
 # Its own test, on QEMU: the same bytes, one short round.
 [ "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)" = QEMU ] && { ROUNDS=1; SECS=1; MIB=512; }
