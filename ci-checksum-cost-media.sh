@@ -63,8 +63,9 @@ say "the initramfs"
 I="$W/i"
 mkdir -p "$I"/{bin,dev,proc,sys,run,tmp,www,usr/share/udhcpc,lib/modules/$KVER}
 cp "$BUSYBOX" "$I/bin/busybox"
+"$BUSYBOX" --list > "$W/applets"  # not piped to grep -q: under pipefail that fails at random
 for a in sh mount cat echo sleep ls grep sed head tail dd sync ip udhcpc httpd logger syslogd modprobe basename readlink tr cut date hostname; do
-    "$BUSYBOX" --list | grep -qx "$a" || die "busybox has no $a"
+    grep -qx "$a" "$W/applets" || die "busybox has no $a"
     ln -sf busybox "$I/bin/$a"
 done
 cp "$BIN" "$I/bin/checksum_cost"
