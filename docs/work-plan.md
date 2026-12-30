@@ -2317,6 +2317,10 @@ the release is written, explicitly, and travels with the clone:
   rustkube-node#383 is closed and seen working (12.93). Closed with that.
 
 ## #691 — `grow` on an image spec's golden (2026-11-20: reopened by its proof)
+- [x] 2026-12-29: nothing left to code; as #692. stormcos main's `image.toml`
+  (`05c1344`) says `grow` on its goldens, and its test passed again at `6d2c2385`.
+- [ ] the proof, on the first node that passes an install of a release with
+  `4d2a65d2`.
 - [x] v24.36.0 (063b8434, check.sh ALL PASS); shipped with
   `api:/apis/storage.storm.io/v1/volumes ~ "grow":{"max":1099511627776,"step":8589934592}`
 - [x] reopened 2026-11-20 by 12.97's pvetest2: no Volume carries a grow,
