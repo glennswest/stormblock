@@ -1,5 +1,70 @@
 # stormblock — work plan
 
+## #883 a node's own volumes grow with their filesystem — 2026-12-29
+
+Cause: `UblkExportManager.adopted` held a path and no server, and `device_path` / `update_size` read `exports` alone.
+
+- [x] boot devices keep their server; one lookup by volume id for boot, attached and `/v1` devices
+- [x] `mgmt::grow`: the device is asked first, told after, the volume put back if it did not follow; PATCH, policy, REST resize and `/v1` expand all go through it
+- [x] the policy steps from the filesystem's length; `status.filesystem.behind`; new `growBlocked` reasons
+- [x] an adopter takes the device's size from the kernel
+- [x] tests: units, `a_volume_whose_device_cannot_follow_is_not_grown`, `ci-boot-grow-verify.sh`
+- [x] `sh check.sh` ALL PASS at 6d2c2385 (1,987 tests); `ci-adopt-retry-verify.sh` and `ci-ublk-qd-verify.sh` ALL PASS there; `ci-boot-grow-verify.sh` ALL PASS at 739c115d (only that script changed between): a mounted ext4 487 -> 1,494 MiB by policy, a 6 GiB volume's ext4 the same one step
+- [ ] forge1 on a release with it: `ironprom-data`'s ext4 grows by steps, its volume no more
+
+## #762 full install over a same-version engine — closed 2026-12-29
+
+No code change now: the fixes (#761's delete without the locks, #762's `drives_unanswered`) were already on main. Field proof read from stormcentral's records: forge1's kept-data installs `forge1-1797447893` (14.18, engine `0974960`) and `forge1-1797468834` (14.19, `e5ed123`), both v24.47.0 over v24.47.0, were serving 18 s and 19 s after the hand-over began, the apiserver answered, node Ready, no `STUCK` or `HUNG` on either console. Both installs then failed on another check (data half kept).
+
+- Not seen again, so not proven on a node: a set that stops answering (stormraid#122, open).
+- forge1's `8542f78a` still stalls minutes after most boots: the legs mend holds the extent map 60 s or more. That is #866, fixed in `d2372a00`, in no release forge1 runs.
+
+## #880 an install and the other system legs — 2026-12-29
+
+Cause: an install did not read the other legs' records (#700), and only a leg's own records name a volume that lies on it alone. The leg was then laid again.
+
+- [x] `install::plan_paired` / `carry_split` take the legs; linked ones only (`leg_belongs`, #768)
+- [x] an extent on no readable drive refuses the install; the plan after a carry must have nothing left to carry
+- [x] volumes not carried are named and counted
+- [x] test: `an_install_carries_what_the_node_made_on_another_system_leg`
+- [x] `sh check.sh` at `02c3361a`: run twice on fresh VMs. The new test passed both times. First run 1,980 of 1,982: `roots_cloned_while_the_legs_are_laid_leave_the_golden_whole` (a golden's slots let go) and `the_hosts_connected_to_a_volume_are_listed_while_they_are_connected` (`in_use` false just after an attach) failed. Second run 1,982 of 1,982. This change does not touch the code either one tests; filed as #884 and #885
+- [ ] forge1's next install (not to be asked for here): its console says what was carried
+
+## #877 container storage on Lite and StormKernel — 2026-12-29
+
+**What is there already:** thin clones, tar unpack with whiteouts, sealing,
+blank templates, ublk attach, per-namespace quotas and usage.
+
+**Plan.**
+1. `src/http.rs`: request headers, response headers, an authenticated
+   streamed GET. `src/oci.rs`: references, manifests and indexes, registry
+   tokens, layers checked by digest and diff id while they stream
+   (gzip, zstd by `ruzstd`: pure Rust, no other new crate, plain tar).
+2. `src/mgmt/containers.rs` + `api/containers.rs`: `/api/v1/container-storage`.
+   A layer is a sealed volume cloned from its parent's (shared between images
+   by chain id), an image is its top layer and its config, a root is a clone
+   of it, a data volume a clone of a blank. Commit: the mounted filesystem
+   frozen, snapshotted, thawed, its journal replayed on the snapshot, sealed.
+   Records in `containers.json`; the volumes in a namespace of their own
+   (quota, usage).
+3. `[containers] store`: a partition or a file, formatted as a slab at start
+   only when it is blank, never exported raw. A service unit, a config, an RPM
+   recipe for Lite.
+4. Tests in `tests/it`, a guest test (100 roots of one image over ublk, clone
+   times, commit of a mounted root), `docs/container-storage.md`.
+
+**Decided here:** ublk, not NVMe/TCP loopback: StormKernel has no NVMe/TCP
+host (stormkernel-nvme#25), and its ublk side is stormkernel#579 and
+stormkernel-block#137. The blank ext4 is made once per node by the engine's own
+library, sealed, and cloned from then on: no mkfs per container.
+
+**Done (2026-12-29):** all of the plan, checked at `4c4f6cb2` (`check.sh`, 1,981
+tests); `ci-containers-verify.sh` at `347c0fe6`; both ublk guest tests at
+`dc0469c5`; the RPM recipe. **Open on #877:** the run on skboot1 with podman and
+stormpod, on Linux and StormKernel, which waits on their own projects.
+**Left out, filed:** #878 (an engine restart takes the devices), #879 (a
+layer's changes as a tar), #882 (the check at a commit).
+
 ## #869 per-block checksums (bit rot) — 2026-12-22
 
 - Read the scrub (`volume/thin/scrub.rs`), the leg read/write paths
@@ -1326,6 +1391,8 @@ Check: check.sh ALL PASS at a186b5e0 (1692 tests); 437a42bc failed clippy (an if
 Forge1 health on both 192.168.31.203 and .204 reports `HTTP 403`: `system:serviceaccount:storm-block:stormblock` cannot `get configmaps` in `storm-block`. The engine's TLS SANs already include both addresses. The separate stormcert listener on :9098 has a serving certificate that omits .203.
 
 Source: the scoped ConfigMap reader Role and RoleBinding are in `deploy/crds.yaml`; the engine's fail-closed revocation behavior and its 404-as-empty rule stay in force. Stormcos#1723 must copy and deploy the grant; stormcos#1825 tracks stormcert's missing .203 SAN. The manifest passed YAML parsing and scope assertions. Fresh-VM `sh check.sh` at `b648b2bb` passed (job `c1599e840c`: release compile, all-target Clippy, initramfs checks, 1,907 Rust tests and available runtime tests). Short run `72350a355b` was requested on pvetest1 and is queued. Close #856 only after a named certificate gets the volume list from forge1 on a release carrying the fix.
+
+2026-12-29: forge1 still answers 403 on both addresses; its release predates the grant. 14.30 carries it and pvetest1's engine read the list there (stormcos#1723), but 14.30 has #880's fault, so forge1 is not to take it for this. Asked on #856: a forge1 cluster admin applies stormcos#1723's four objects by hand. The registry's certificate (:5100) lacks .203 as stormcert's does (stormcos#1825). Left: `known: true` in health, the named `curl`, and the same on a release with #880's fix.
 
 ## #773 — refuse a revoked node-CA client certificate from a live list (2026-12-03)
 

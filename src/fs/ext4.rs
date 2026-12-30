@@ -657,6 +657,11 @@ pub async fn check_replayed(
     Ok((report, done))
 }
 
+/// What a check found that a mount would not put right, in words.
+pub fn faults(report: &fsck::FsckReport) -> Vec<String> {
+    report.problems.iter().filter(|p| p.severity > Severity::Info).map(|p| format!("{}: {}", p.code, p.message)).collect()
+}
+
 /// Check and correct what can be corrected.
 ///
 /// RouterOS has no fsck and cannot cleanly unmount a network disk, so the

@@ -1111,11 +1111,12 @@ deleting an unsealed volume. Each destructive call is in `<data_dir>/audit.log`.
 | `/api/v1/exports`, `/luns`, `/sessions`, `/discovery`, `/cluster` | engine exports, iSCSI LUNs and sessions, discovery (`/discovery/cluster`, `…/join`, `…/leave`), cluster (`nodes`, `nodes/{id}`, `status`, `heartbeat`) |
 | `/raft/{vote,append,snapshot}` | openraft RPCs between cluster peers (feature `cluster`) |
 | `/api/v1/stormfs` | the StormFS data path (`docs/stormfs-api.md`) |
+| `/api/v1/container-storage` | container images, roots and data volumes (#877, `docs/container-storage.md`): `POST …/images {reference}` pulls an OCI image into sealed volumes, `POST …/layers {image}` clones a root, `…/layers/{id}/attach\|diff\|seal\|commit\|size`, deletes. The node's token |
 | `/api/v1/blobs`, `/api/v1/blobstore` | the content-addressed blob store (#732, `docs/blobstore.md`), the registry's OCI blobs (stormblock-registry#241): `PUT …/blobs/sha256:<hex>` (hashed as it lands: `201`, `200` held already, `400` a mismatch, `507` the pool full, nothing kept on either), `GET` with `Range` (`206`), `HEAD` the stat, `DELETE` (`deleted`; a read in flight finishes; the node's token), `GET …/blobs?after=&limit=` paged; upload sessions `POST …/blobs/uploads`, `PATCH …/uploads/{id}` at the session's length (`416` otherwise), `PUT …/uploads/{id}?digest=` to verify and seal, `DELETE` to abort, kept across a restart; `GET /api/v1/blobstore` (`used_bytes`, `pool_free_bytes`, counts), `POST\|GET …/blobstore/scrub`. One thin volume, `stormblock-blobs`, in the data slabs: whole slots for a blob's body, its tail packed with others in 4 KiB blocks. **A source by digest** (#733): a pallet member `"source": "blob", "digest"`, an import's `"blob"`, an image-spec member's `blob`, read in place and held against a delete until the operation ends; not held: `404` naming it. A sealed volume is a source the same way (#737): an import's `volume` + `byte_len`, an image-spec member's `volume` + `byte_len`, the ESP's `from_volume` + `byte_len` (`docs/blobstore.md`) |
 | `/v1` | the CSI / orchestrator contract (`contract/`): volumes (`GET /v1/volumes/{key}` takes a `/v1` id or a volume's name, #699), snapshots, `group-snapshots`, attach/detach, `nodes/capacity`, `placement` (create takes `placement.array_id`, `slab_id` or `drive`, exactly one, on this node: a slab or drive that cannot hold it is `409`, one this node lacks `507`, #426), `prestage`, `fence`, `promote`, `dual-attach`; the backup primitives (stormstorage#46, stormvm#31): `GET /v1/snapshots/{id}/changes[?base=]` (#399) and `POST /v1/snapshots/{id}/ship` → `/v1/ship-jobs/{id}` (#400), below |
 | `/serve/v1` (and `/mk/v1`) | the serving layer: `health`, `ready`, `status`, `volumes` (list, create, delete), exports, tar, raw, trim |
 | `/apis`, `/apis/storage.storm.io`, `/apis/storage.storm.io/v1` | API discovery, then Kubernetes-shaped `volumes`, `slabs`, `drives`, `nodes`, with `?watch=1` and `labelSelector` (`k=v`, `k!=v`, `k`, `!k`). A Volume's `status` carries `owner`, `consumer`, `inUse`, `attachments[]` (`transport`, `device`, `mountedAt`, `target`, `port`, `lun`, `nsid`, `state`, `remote`) and `kind` as the REST listing does (#649), and `attach`, the same list with `deviceHint` on a ublk entry (#658; it was one object or null, from the engine's own exports only), and its labels `storm.io/kind` and `storm.io/owner-kind`: `kubectl get volumes -l storm.io/owner-kind=Pod`, `-l '!storm.io/owner-kind,storm.io/kind=volume'` for orphan clones, or `?unowned=true` |
-| `PATCH /apis/storage.storm.io/v1/volumes/{id}` | `spec`: `redundancy`, `sealed`, `access`, `retention`, `resync`, and `sizeBytes` (#655), which grows the volume: thin, never smaller (`422`), never a sealed, exported or mirrored one (`409`). Its ublk device is told the new size. An ext4 mounted on it, in any mount namespace (reached through `/proc/<pid>/root`, #690), is grown online (`EXT4_IOC_RESIZE_FS`); anything else (an XFS) is left to the service that mounts it. `grow` (#690) sets or clears the volume's grow policy (below). `status.capacityBytes` follows, and the PATCH's answer carries `status.lastResize` (`from`, `to`, `device`, `filesystem`) |
+| `PATCH /apis/storage.storm.io/v1/volumes/{id}` | `spec`: `redundancy`, `sealed`, `access`, `retention`, `resync`, and `sizeBytes` (#655), which grows the volume: thin, never smaller (`422`), never a sealed, exported or mirrored one (`409`). Its ublk device is told the new size, a boot device the engine adopted as well as an attached one; a device that cannot be told refuses the grow (`409`, reason `DeviceCannotFollow`) and the volume stays as it was (#883; `PATCH /api/v1/volumes/{id}/resize` and a `/v1` expand do the same). An ext4 mounted on it, in any mount namespace (reached through `/proc/<pid>/root`, #690), is grown online (`EXT4_IOC_RESIZE_FS`); anything else (an XFS) is left to the service that mounts it. `grow` (#690) sets or clears the volume's grow policy (below). `status.capacityBytes` follows, and the PATCH's answer carries `status.lastResize` (`from`, `to`, `device`, `filesystem`) |
 | `/apis/storage.storm.io/v1/replications` | `Replication` (#656): sync this engine's store from a peer engine, once or following it; create, replace, patch, delete are the admin's. See "Replication" below |
 | the cluster's apiserver | The engine writes its `Volume`, `Replication` and `NodeInstall` objects there as CRDs (#655, #623, `deploy/crds.yaml`), takes back a spec changed there, and makes the `Golden` objects asked of it (#743). See "On the cluster's apiserver" below |
 | `/ui`, `/` | the old web UI, only with `--features ui`: behind the token like the API, and its forms (create, delete) behind the admin gate (#166) |
@@ -1726,10 +1727,20 @@ Every 15 s (`mgmt::kube_publish`):
   volume, once its filesystem is 80 % used, by a step up to `max`, at most
   once in 5 minutes, through the same grow as `spec.sizeBytes`. The step is
   cut to the room in the volume's pool: its free bytes less 1 GiB or 5 % of
-  what the pool promises, in whole GiB. Each grow is in `status.grown` (the
-  last 10: `from`, `to`, `device`, `filesystem`, `at`). One that was not made
-  says why in `status.growBlocked` (`AtMax`, `NoRoom`, `Refused`, or
-  `NotTheEngines` for a `/v1` attach's device, which its claim grows). The
+  what the pool promises, in whole GiB. The step is counted from the
+  filesystem's length, not the volume's (#883): where the volume is already
+  larger, the filesystem takes a step into it and the volume is left as it
+  is, so a filesystem that does not follow stops its volume after one step.
+  Each grow is in `status.grown` (the last 10: `from`, `to`, `device`,
+  `filesystem`, `filesystemBytes`, `at`). One that was not made says why in
+  `status.growBlocked`: `AtMax`, `NoRoom`, `Refused`, `DeviceCannotFollow`
+  (the volume is not grown), `FilesystemDidNotFollow`, `ReadOnly`, or
+  `NotTheEngines` for a `/v1` attach's device, which its claim grows. A
+  writable volume more than 1 GiB and a tenth larger than its filesystem says
+  so, with or without a policy, in `status.filesystem.behind` (`volumeBytes`,
+  `filesystemBytes`, `message`) and once in the log. A policy closes the gap a
+  step at a time; naming the volume's present size in `spec.sizeBytes` does
+  not. The
   policy is kept with the volume (a format-2 header block, `G`; a volume with
   none writes the header it did) and a clone inherits it, so a policy on a
   release's blank reaches every node's copy. A sealed volume takes one for
@@ -1856,6 +1867,9 @@ The blanks are the platform's. The initramfs (`/usr/sbin/stormblock`) is
 still built by stormcos beside the modules golden, from
 `scripts/build-stormblock-initramfs.sh`, and every service golden is written
 by `stormblock golden`.
+On StormCOS Lite it is a package (#877): `deploy/build-rpm.sh STORMBLOCK OUTDIR`,
+with `systemd/stormblock.service` and `deploy/lite/stormblock.toml`; nothing
+builds or publishes it yet but that command.
 For running it outside stormcos: `systemd/stormblock-target.service` (the
 daemon as a storage target) and `systemd/95-stormblock-iouring.conf`.
 `systemd/stormblock-ublk.service` runs `boot-iscsi --ublk` as an early-boot
@@ -3817,6 +3831,15 @@ legs' records are the old system half's and are **not read** (#700). Once the
 system half is laid, each leg's system slab is laid again, its table and boot
 area kept, and mirrored from the new release (`System leg …: laid again with
 the system half`). With no system half laid, the legs are left as they are.
+The install's plan does read them, apart from the claim (#880): a slab
+records only the volumes with an extent on it, so what the node made on one
+leg alone is in that leg's records and no others. Such a volume, and one with
+only some of its extents there, is carried into the data half with the rest
+(#349) before anything is laid again. One with extents on no drive the install
+can read stops it, nothing written. A volume of the node's that is not carried
+(the release brings its own of that name, or it is a copy set aside) is named,
+and the console says how many. A leg whose records do not read is a `FINDING`.
+Before #880 the leg was laid again unread and nothing was said.
 Before #700 the old records came back beside the claim. They put the old
 release's volumes back live with legs on the system slab the install had just
 laid again (forge1 12.97: 16 volumes, EBADMSG logs, rustkube-node ENOEXEC).
@@ -4044,6 +4067,10 @@ What earlier docs described and the code does not do, each with its issue:
   enforced for each host that has a key, and off as a node's rule until every
   caller uses its keys. Under `crypto_profile` `fips` (#873) and `china-sm`
   (#874) there is no NVMe/TCP at all.
+- **Container storage** (#877): the runtimes that call it are their own
+  projects' (stormpod#1, stormcos-lite#60). A restart of the engine takes its
+  ublk devices with it (#878), and a layer's changes are not given as a tar
+  (#879).
 - **BIG TCP's numbers** (#808): the PDUs go out in one piece each, but no throughput or CPU-per-GB run on the 25G blades exists yet. It waits for the NICs' gso/gro max (network-operator#61).
 - **The ISO install's firmware boot** (#442): `stormdist://` and
   `rd.stormblock.iso` read the ISO from a file, a CD or a USB stick, and the
@@ -4112,6 +4139,7 @@ What earlier docs described and the code does not do, each with its issue:
 | `docs/migration.md` | moving a disk between nodes: NVMe ANA (states, notices, multipath across nodes) and the `/v1` epoch enforced at the target (#83, #6) |
 | `docs/data-classes.md` | the data classes system / partner / customer as designed (pallet kinds `system`, `vendor`, `user`), what an install, a demote/reset and a factory wipe do to each, where `system-data` fits, and how the code differs today: two halves, no class split (#356) |
 | `docs/erase.md` | secure delete: freed slots overwritten before reuse, levels, the audit record, what it does not do on flash, crypto-erase (design) (#286) |
+| `docs/container-storage.md` | container images, roots and volumes as thin volumes: the API a container runtime calls, `[containers]`, the service and package for StormCOS Lite (#877) |
 | `docs/durability.md` | what survives a power cut: slot entries after their data, frees made durable before reuse, recovery from stale records, the handover order, a flow-over cut short |
 | `docs/redundancy.md` | per-volume redundancy, failure domains, health, resync, automatic rebuild, drain, whole-disk goldens and import |
 | `docs/multi-drive.md` | pools, placement, a drive's life, dedicated arrays, what a claim should ask for (part design) |

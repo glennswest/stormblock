@@ -5,6 +5,7 @@ pub mod arrays;
 pub mod shelves;
 pub mod volumes;
 pub mod blobs;
+pub mod containers;
 pub mod exports;
 pub mod fstemplates;
 pub mod images;
@@ -1104,6 +1105,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         // The content-addressed blob store (#732).
         .nest("/api/v1/blobs", blobs::router(state.clone()))
         .nest("/api/v1/blobstore", blobs::store_router(state.clone()))
+        // Container images and roots as volumes (#877).
+        .nest("/api/v1/container-storage", containers::router(state.clone()))
         .nest("/api/v1/exports", exports::router(state.clone()))
         .nest("/api/v1/slabs", slabs::router(state.clone()))
         .nest("/api/v1/pallets", pallets::router(state.clone()))

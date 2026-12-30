@@ -1414,6 +1414,37 @@ async fn spec_size_bytes_grows_a_volume() {
     server.abort();
 }
 
+/// #883: a volume whose ublk device cannot be told the new size stays the
+/// size it was, by every door, and the refusal says why. (A boot device was
+/// not found at all, and the volume grew without it.)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_volume_whose_device_cannot_follow_is_not_grown() {
+    let dir = TempDir::new().unwrap();
+    let state = setup(&dir).await;
+    let (url, server) = start(state.clone()).await;
+    let client = reqwest::Client::new();
+    let id = state.volume_manager.lock().await.create_volume_any("ironprom-data", 4 << 20).await.unwrap();
+    // A boot device with no server here: nothing can tell it a size.
+    state.ublk_exports.lock().await.record_adopted(&id.0.to_string(), "/dev/ublkb9".into());
+    let r = client
+        .patch(format!("{url}/apis/storage.storm.io/v1/volumes/ironprom-data"))
+        .json(&serde_json::json!({ "spec": { "sizeBytes": 64u64 << 20 } }))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 409);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["reason"], "DeviceCannotFollow", "{v}");
+    assert!(v["message"].as_str().unwrap().contains("/dev/ublkb9"), "{v}");
+    let r = client
+        .patch(format!("{url}/api/v1/volumes/{}/resize", id.0))
+        .json(&serde_json::json!({ "new_size": "64M" }))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 409, "{}", r.text().await.unwrap());
+    let h = state.volume_manager.lock().await.get_volume_handle(&id).unwrap();
+    assert_eq!(stormblock::drive::BlockDevice::capacity_bytes(&*h), 4 << 20, "the size it was");
+    server.abort();
+}
+
 /// #649: the Volume object says who owns a clone, what it is and whether
 /// it is in use, as the REST listing does; `storm.io/owner-kind` selects by
 /// owner, `!storm.io/owner-kind` and `?unowned=true` the orphans; with

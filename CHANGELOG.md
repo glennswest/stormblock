@@ -4,6 +4,26 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-29 (#883)
+- **fix:** #883 a volume the node booted with is grown to its filesystem, by `spec.grow` and by `spec.sizeBytes`. The engine knew an adopted boot device by its path only, so the volume grew, every 5 minutes under a policy, and its ublk device and ext4 stayed as they were.
+- **fix:** #883 a volume whose device cannot be told the new size is not grown: `409`, reason `DeviceCannotFollow`, also in `status.growBlocked`. The REST resize tells the device too, which it never did, and a `/v1` expand no longer answers 200 over a device that stayed.
+- **fix:** #883 `spec.grow` steps from the filesystem's length. A volume already larger has its ext4 grown a step at a time up to `max`, never to all of the volume at once; a filesystem that does not follow stops the volume (`FilesystemDidNotFollow`).
+- **feat:** #883 `status.filesystem.behind`: a volume far larger than its filesystem says so, policy or not.
+- **fix:** #883 an engine that takes a ublk device over reads the device's size from the kernel. It took the volume's, so a device an earlier grow had missed could not be told that size.
+- **test:** #883 `ci-boot-grow-verify.sh`: volumes booted, adopted, mounted and filled past 80 % in a QEMU guest, judged by `df`.
+
+### 2026-12-29 (#880)
+- **fix:** #880 an install carries what the node made on a system leg other than the system drive. A slab records only the volumes with an extent on it, and an install read the system drive's records alone, so a volume that lay on another leg was laid over with nothing said; one with only some extents there was carried without them. The legs' records are read for the plan (not beside the claim, #700) and those volumes are carried into the data half. An extent on no drive the install can read refuses the install before anything is written.
+- **fix:** #880 an install names every volume the node made that it does not carry, and how many; a leg whose records do not read, or that another layout left with a node's volumes on it, is said.
+- **fix:** #880 a carried volume is read from a copy its record does not say is old, when there is one; the system drive's was always taken.
+- **test:** #880 four system legs: volumes with all, one or a copy of their extents on another leg are carried by an install and read back; without those legs the install is refused.
+
+### 2026-12-29 (#877)
+- **feat:** #877 container storage, `/api/v1/container-storage`: OCI images pulled by tag or digest into sealed volumes (layers shared by chain id, every digest and diff id checked), container roots as copy-on-write clones, data volumes (ext4, XFS), layers written from a tar and sealed, a running root committed to a new image, deletes that prune, sizes, usage. No overlayfs. `docs/container-storage.md`.
+- **feat:** #877 `[containers]`: `store`, a blank partition or a file that becomes the engine's slab at start, never one that holds something; `namespace`, `image_size`, `template`, `ca_files`.
+- **test:** #877 `ci-containers-verify.sh`: 100 roots of one image, a mounted root committed, a restart, over ublk in a QEMU guest; the times are in `docs/container-storage.md`.
+- **feat:** #877 the engine as a service of one machine (StormCOS Lite): `systemd/stormblock.service`, `deploy/lite/stormblock.toml`, `deploy/build-rpm.sh`.
+
 ### 2026-12-25 (#869)
 - **test:** #869 `examples/checksum_cost.rs` compares like with like: with and without checksums take turns on the same drive, and writing the checksums back counts. `ci-checksum-cost.sh` runs it on the drive under a build VM with no page cache in between.
 

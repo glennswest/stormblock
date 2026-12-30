@@ -22,6 +22,7 @@ pub mod release_erase;
 pub mod erase_word;
 pub mod scrub;
 pub mod http;
+pub mod oci;
 pub mod logging;
 pub mod logcast;
 pub mod oom;

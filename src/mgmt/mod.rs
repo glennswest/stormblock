@@ -30,6 +30,7 @@ pub mod ship;
 pub mod drive_busy;
 pub mod drive_errors;
 pub mod fill;
+pub mod grow;
 pub mod format_job;
 pub mod tls;
 pub mod plain;
@@ -55,6 +56,7 @@ pub mod provenance;
 pub mod revoked_clients;
 pub mod creators;
 pub mod namespaces;
+pub mod containers;
 pub mod rollback;
 pub mod stormdist;
 #[cfg(feature = "ui")]
@@ -273,6 +275,8 @@ pub struct AppState {
     pub volume_read_table: api::volumes::ReadTable,
     /// The content-addressed blob store (#732), opened on first use.
     pub blobs: tokio::sync::Mutex<Option<Arc<crate::blobs::BlobStore>>>,
+    /// Container images, layers and roots (#877).
+    pub containers: containers::Store,
     pub exports: tokio::sync::RwLock<Vec<ExportEntry>>,
     pub slab_registry: Arc<crate::lockwatch::TrackedRwLock<SlabRegistry>>,
     pub gem: Arc<crate::lockwatch::TrackedRwLock<GlobalExtentMap>>,
@@ -672,6 +676,7 @@ impl AppState {
             volume_catalog,
             volume_read_table: api::volumes::ReadTable::default(),
             blobs: tokio::sync::Mutex::new(None),
+            containers: containers::Store::load(config.management.data_dir.as_deref().map(std::path::Path::new)),
             exports: tokio::sync::RwLock::new(Vec::new()),
             slab_registry,
             gem,
@@ -1074,6 +1079,8 @@ async fn prepare_management(state: Arc<AppState>) {
             }
             // A pull a restart cut short is not left half made (#656).
             crate::mgmt::pull::resume(&state).await;
+            // Nor an image import or a commit (#877).
+            crate::mgmt::containers::resume(&state).await;
             // Every replication not finished, and every mirror, run again (#656).
             crate::mgmt::replication::resume(state.clone());
             // This node's Volume and Replication objects on the cluster's

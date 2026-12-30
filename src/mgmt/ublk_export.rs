@@ -179,6 +179,25 @@ pub fn reach_of(device_path: &str) -> Option<(String, String)> {
     }
 }
 
+/// [`reach_of`], read from the kernel now and not from a table up to two
+/// seconds old (#877): a filesystem mounted a moment ago is one to freeze.
+pub fn reach_now(device_path: &str) -> Option<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let rdev = std::fs::metadata(device_path).ok()?.rdev();
+        let want = format!("{}:{}", libc::major(rdev), libc::minor(rdev));
+        let t = read_mount_tables();
+        let at = t.get(&want)?.first()?.clone();
+        Some((at, t.reach(&want)?.clone()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = device_path;
+        None
+    }
+}
+
 /// Every place `device_path` is mounted on the node, in every mount
 /// namespace (#658): a service's `/state`, a pod's `/var/log/pods`, not only
 /// what PID 1 and this engine see. The node's own namespace first.
@@ -397,13 +416,24 @@ fn exclusive_open(device_path: &str) -> std::io::Result<()> {
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(device_path).map(drop)
 }
 
+/// A boot device this engine adopted: its path, and the server to tell a new
+/// size (`None` only in tests: no kernel behind it).
+struct BootDevice {
+    device_path: String,
+    #[cfg(target_os = "linux")]
+    server: Option<Arc<crate::drive::ublk::UblkServer>>,
+}
+
 pub struct UblkExportManager {
     exports: HashMap<String, Export>,
     /// Devices this engine serves but did not create here: the boot devices
     /// an adopting engine took over from the initramfs, by volume id →
     /// device path. Counted as in use, never stopped by a detach — their
     /// lifetime is the handover's (#138).
-    adopted: HashMap<String, String>,
+    ///
+    /// With its server (#883): a volume grown under a boot device is a size
+    /// that device has to be told, as an attached one is.
+    adopted: HashMap<String, BootDevice>,
     /// Next /dev/ublkbN id to hand out (Linux only consumes this).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     next_id: u32,
@@ -961,13 +991,29 @@ impl UblkExportManager {
     }
 
     /// Record a boot device an adopting engine is serving (#138).
+    #[cfg(target_os = "linux")]
+    pub fn adopt_boot(&mut self, volume_id: &str, device_path: String, server: Arc<crate::drive::ublk::UblkServer>) {
+        self.record_adopted(volume_id, device_path);
+        if let Some(d) = self.adopted.get_mut(volume_id) {
+            d.server = Some(server);
+        }
+    }
+
+    /// [`adopt_boot`](Self::adopt_boot) with no server to tell a size.
     pub fn record_adopted(&mut self, volume_id: &str, device_path: String) {
         // Served for as long as this engine runs: the root, the mounted
         // volumes. Never released.
         if let Ok(v) = uuid::Uuid::parse_str(volume_id) {
             self.holds.hold(v, format!("ublk device {device_path} (adopted)"));
         }
-        self.adopted.insert(volume_id.to_string(), device_path);
+        self.adopted.insert(
+            volume_id.to_string(),
+            BootDevice {
+                device_path,
+                #[cfg(target_os = "linux")]
+                server: None,
+            },
+        );
     }
 
     /// Every ublk device this engine serves, created here or adopted: volume
@@ -976,7 +1022,7 @@ impl UblkExportManager {
         self.exports
             .iter()
             .map(|(v, e)| (v.clone(), e.device_path.clone()))
-            .chain(self.adopted.iter().map(|(v, d)| (v.clone(), d.clone())))
+            .chain(self.adopted.iter().map(|(v, d)| (v.clone(), d.device_path.clone())))
             .collect()
     }
 
@@ -996,24 +1042,72 @@ impl UblkExportManager {
         self.adopted.contains_key(volume_id) || self.exports.contains_key(volume_id)
     }
 
-    /// Push a new size down to the kernel device backing `volume_id`.
-    ///
-    /// `Ok(false)` means there is nothing to tell — no ublk export for this
-    /// volume — which is the common case and not a failure. `Err` means there
-    /// is a device and it could not be resized, which the caller must surface:
-    /// the volume is now bigger than the block device anything above it sees.
-    #[cfg(target_os = "linux")]
-    pub fn update_size(&self, volume_id: &str, new_capacity_bytes: u64) -> Result<bool, String> {
-        let Some(export) = self.exports.get(volume_id) else { return Ok(false) };
-        let Some(server) = export.server.as_ref() else {
-            return Err(format!("ublk export for {volume_id} has no server handle"));
-        };
-        server.update_size(new_capacity_bytes).map(|()| true).map_err(|e| e.to_string())
+    /// The device serving the engine's volume `volume`: attached through the
+    /// engine or through `/v1` (keyed by the `/v1` id, so found by what it
+    /// holds), or a boot device this engine adopted (#883).
+    pub fn device_of(&self, volume: uuid::Uuid) -> Option<String> {
+        let key = volume.to_string();
+        self.export_of(volume)
+            .map(|e| e.device_path.clone())
+            .or_else(|| self.adopted.get(&key).map(|d| d.device_path.clone()))
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub fn update_size(&self, _volume_id: &str, _new_capacity_bytes: u64) -> Result<bool, String> {
-        Ok(false)
+    fn export_of(&self, volume: uuid::Uuid) -> Option<&Export> {
+        self.exports
+            .get(&volume.to_string())
+            .or_else(|| self.exports.values().find(|e| e.held.as_ref().is_some_and(|(v, _)| *v == volume)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn server_of(&self, volume: uuid::Uuid) -> Option<Option<Arc<crate::drive::ublk::UblkServer>>> {
+        self.export_of(volume)
+            .map(|e| e.server.clone())
+            .or_else(|| self.adopted.get(&volume.to_string()).map(|d| d.server.clone()))
+    }
+
+    /// Why the device serving `volume` could not follow it to a new size
+    /// (#883): asked before the volume is grown. `None`: it can, or there is
+    /// no device.
+    pub fn cannot_follow(&self, volume: uuid::Uuid) -> Option<String> {
+        if self.pending.contains_key(&volume.to_string()) {
+            return Some("its ublk device is still coming up; ask again once it has".into());
+        }
+        if self.releasing {
+            return Some(HANDING_OVER.into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match self.server_of(volume)? {
+                Some(server) => server.cannot_resize(),
+                None => Some(format!("{} has no server here to tell", self.device_of(volume).unwrap_or_default())),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Push a new size down to the kernel device serving `volume`.
+    ///
+    /// `Ok(None)` means there is nothing to tell, no ublk device for this
+    /// volume, which is common and not a failure; else its path. `Err` means
+    /// there is a device and it could not be resized, which the caller must
+    /// act on: the volume is bigger than the device anything above it sees.
+    pub fn update_size(&self, volume: uuid::Uuid, new_capacity_bytes: u64) -> Result<Option<String>, String> {
+        let Some(path) = self.device_of(volume) else { return Ok(None) };
+        #[cfg(target_os = "linux")]
+        {
+            let Some(server) = self.server_of(volume).flatten() else {
+                return Err(format!("{path} has no server here to tell"));
+            };
+            if server.kernel_bytes() < new_capacity_bytes {
+                server.update_size(new_capacity_bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = new_capacity_bytes;
+        Ok(Some(path))
     }
 
     /// Take every export down, for a process that is stopping (#105).
@@ -1747,6 +1841,30 @@ mod tests {
         let _ = mgr.shutdown_all();
         assert!(holds.held_by(b).is_empty(), "a stop releases what it tore down");
         assert!(!holds.held_by(root).is_empty(), "the adopted root is held for the engine's life");
+    }
+
+    /// #883: a boot device is found by its volume as an attached one is, a
+    /// `/v1` attach by the volume it holds; one that cannot be told a size
+    /// says so before the volume is grown.
+    #[test]
+    fn a_boot_device_is_asked_whether_it_can_follow() {
+        let mut mgr = UblkExportManager::new();
+        let (root, vol, none) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        mgr.record_adopted(&root.to_string(), "/dev/ublkb0".to_string());
+        mgr.insert_fake(&vol.to_string(), "/dev/ublkb7");
+        // As a /v1 attach's is keyed.
+        let e = mgr.exports.remove(&vol.to_string()).unwrap();
+        mgr.exports.insert("vol-7".into(), e);
+        assert_eq!(mgr.device_of(root).as_deref(), Some("/dev/ublkb0"));
+        assert_eq!(mgr.device_of(vol).as_deref(), Some("/dev/ublkb7"));
+        assert_eq!(mgr.device_of(none), None);
+        assert_eq!(mgr.cannot_follow(none), None, "no device: nothing to follow");
+        assert_eq!(mgr.update_size(none, 1 << 30), Ok(None));
+        #[cfg(target_os = "linux")]
+        for (v, dev) in [(root, "/dev/ublkb0"), (vol, "/dev/ublkb7")] {
+            assert!(mgr.cannot_follow(v).unwrap().contains(dev));
+            assert!(mgr.update_size(v, 1 << 30).unwrap_err().contains(dev));
+        }
     }
 
     #[test]

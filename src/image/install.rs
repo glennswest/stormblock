@@ -77,9 +77,47 @@ pub struct Plan {
     /// be read); the data half, whose records read, is kept. Nothing of the
     /// system half's records is in `carry` or `dropped`.
     pub system_unreadable: Option<String>,
+    /// The other system legs' slabs (#573) a carried volume is read from
+    /// (#880): linked to this node's slabs, their records read.
+    pub carry_legs: HashSet<SlabId>,
+    /// Slabs a write of a carried volume failed on: what is there is old, and
+    /// is read only when no other copy is (#880).
+    pub stale: HashMap<VolumeId, HashSet<SlabId>>,
+    /// Volumes the node made that this install does not carry, each with why
+    /// (#880): said by name and counted, never left out in silence.
+    pub not_carried: Vec<(String, String)>,
+    /// What was found on the other system legs that the console must say
+    /// (#880): records that do not read, another layout's leg.
+    pub leg_findings: Vec<String>,
 }
 
 impl Plan {
+    /// The console lines for what the install leaves behind (#880): each
+    /// finding on a leg, each volume of the node's not carried, how many.
+    pub fn left_behind_lines(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.leg_findings.iter().map(|f| format!("Install: FINDING: {f} (#880)")).collect();
+        for (name, why) in &self.not_carried {
+            out.push(format!("Install: NOT CARRIED: {name} - the node's, goes with the old system half: {why} (#880)"));
+        }
+        if !self.not_carried.is_empty() {
+            out.push(format!("Install: {} volume(s) of the node's not carried, named above (#880)", self.not_carried.len()));
+        }
+        out
+    }
+
+    /// After a carry the plan is made again: anything still to carry did not
+    /// move, and laying the system half again would lose it (#880).
+    pub fn nothing_left_to_carry(&self) -> anyhow::Result<()> {
+        if self.carry.is_empty() {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "{} volume(s) of the node's are still in the system half after the carry: {}",
+            self.carry.len(),
+            self.carry.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ")
+        )
+    }
+
     /// The console line for a system half laid again over records that do
     /// not read (#756), `None` when they read.
     pub fn system_relaid_line(&self, disk: &str) -> Option<String> {
@@ -190,6 +228,41 @@ pub async fn halves_split(
     Ok((data, bulk, system))
 }
 
+/// One of the other system legs' slabs, and what it records (#880).
+struct LegSlab {
+    slab: Slab,
+    doc: Option<crate::volume::metadata::VolumeMetadata>,
+}
+
+/// The System slabs on the other system legs (#573), records read, and what
+/// must be said of those whose records do not read. Writes nothing.
+async fn leg_slabs(legs: &[Arc<dyn BlockDevice>]) -> (Vec<LegSlab>, Vec<String>) {
+    let (mut out, mut findings) = (Vec::new(), Vec::new());
+    for dev in legs {
+        for f in crate::drive::discover::slabs_in_partitions(dev).await {
+            if f.slab.role() != SlabRole::System {
+                continue;
+            }
+            match crate::volume::metav2::read_slab(&f.slab).await {
+                Ok(doc) => out.push(LegSlab { slab: f.slab, doc }),
+                Err(e) => findings.push(format!(
+                    "system leg {} (slab {}): its records do not read ({e}); what the node made there alone, if \
+                     anything, cannot be told or carried",
+                    dev.id().path,
+                    f.slab.slab_id()
+                )),
+            }
+        }
+    }
+    (out, findings)
+}
+
+/// How many extents of `v` have no leg on any slab of `readable`: copied
+/// without them, the volume would come back with holes (#880).
+fn extents_out_of_reach(v: &crate::volume::metadata::VolumeRecord, readable: &HashSet<SlabId>) -> usize {
+    v.extents.values().filter(|l| !l.legs().any(|g| readable.contains(&g.slab_id))).count()
+}
+
 /// Read the node's data half and check this install may keep it. Writes
 /// nothing; an error here means the install must not go on (the data is
 /// untouched, and the caller boots from the appliance).
@@ -202,7 +275,7 @@ pub async fn halves_split(
 /// does not name stops the install, named; a release's own previous
 /// generation (`<name>@<version>`, #122) and sealed goldens do not.
 pub async fn plan(device: &Arc<dyn BlockDevice>, release: &HashSet<String>) -> anyhow::Result<Plan> {
-    plan_split(device, None, release).await
+    plan_split(device, None, release, &[]).await
 }
 
 /// [`plan`], the system half on `system` when it has a drive of its own
@@ -212,22 +285,30 @@ pub async fn plan_split(
     device: &Arc<dyn BlockDevice>,
     system: Option<&Arc<dyn BlockDevice>>,
     release: &HashSet<String>,
+    legs: &[Arc<dyn BlockDevice>],
 ) -> anyhow::Result<Plan> {
-    plan_paired(device, system, release, &[], &[]).await
+    plan_paired(device, system, release, &[], &[], legs).await
 }
 
 /// [`plan_split`] for a system pair (#350): `twin_data` are the other
 /// drive's data (and bulk) slabs, part of the node's data half (a volume's
 /// mirror legs are there); `twin_system` its system slab, laid again with
-/// this drive's.
+/// this drive's. `legs` are the drives carrying the node's other system legs
+/// (#573), laid again with the system half too. A slab records only the
+/// volumes with an extent on it, so one that lies on a leg alone is in no
+/// other slab's records (#880, forge1: 63 sealed blobs of the registry's gone
+/// after an install, nothing said): each leg's records are read here, into
+/// this plan only, never beside the claim (#700).
 pub async fn plan_paired(
     device: &Arc<dyn BlockDevice>,
     system: Option<&Arc<dyn BlockDevice>>,
     release: &HashSet<String>,
     twin_data: &[SlabId],
     twin_system: &[SlabId],
+    legs: &[Arc<dyn BlockDevice>],
 ) -> anyhow::Result<Plan> {
     let (data, bulk, system) = halves_split(device, system).await?;
+    let (legs, mut leg_findings) = leg_slabs(legs).await;
     if !data.is_data() {
         anyhow::bail!("the partition typed as the data slab says it is a system slab");
     }
@@ -242,6 +323,18 @@ pub async fn plan_paired(
     let mut carry_from_data: Vec<(VolumeId, String)> = Vec::new();
     let mut missing: HashMap<SlabId, Vec<(String, usize)>> = Default::default();
     let sys_id = system.as_ref().map(|s| s.slab_id());
+    // This node's slabs, and every slab their records name: what tells a leg
+    // of this node's from one an older layout left (#768).
+    let own_ids: HashSet<SlabId> = half.iter().copied().chain(sys_id).collect();
+    let mut own_named: HashSet<SlabId> = HashSet::new();
+    let system_doc = match system.as_ref().filter(|s| s.has_metadata_region()) {
+        Some(s) => crate::volume::metav2::read_slab(s).await,
+        None => Ok(None),
+    };
+    if let Ok(Some(d)) = &system_doc {
+        own_named.extend(crate::cli::records_name(d));
+    }
+    let mut data_docs = Vec::new();
     for slab in std::iter::once(&data).chain(bulk.as_ref()) {
         if !slab.has_metadata_region() {
             anyhow::bail!("slab {} keeps no volume records: what it holds cannot be told, so it is not installed over", slab.slab_id());
@@ -251,6 +344,30 @@ pub async fn plan_paired(
             Ok(None) => continue,
             Err(e) => anyhow::bail!("the records of slab {} do not read ({e}); not installing over them", slab.slab_id()),
         };
+        own_named.extend(crate::cli::records_name(&doc));
+        data_docs.push(doc);
+    }
+    let (legs, strangers): (Vec<LegSlab>, Vec<LegSlab>) = legs.into_iter().partition(|l| {
+        let named = l.doc.as_ref().map(crate::cli::records_name).unwrap_or_default();
+        crate::cli::leg_belongs(&own_ids, &own_named, &[l.slab.slab_id()], &named)
+    });
+    let leg_ids: HashSet<SlabId> = legs.iter().map(|l| l.slab.slab_id()).collect();
+    // What a carry can read from: the data half, the system slab, the legs.
+    let readable: HashSet<SlabId> = own_ids.iter().chain(leg_ids.iter()).copied().collect();
+    let mut out_of_reach: Vec<String> = Vec::new();
+    let mut carry_legs: HashSet<SlabId> = HashSet::new();
+    let mut stale: HashMap<VolumeId, HashSet<SlabId>> = HashMap::new();
+    let mut to_carry = |v: &crate::volume::metadata::VolumeRecord| {
+        let n = extents_out_of_reach(v, &readable);
+        if n > 0 {
+            out_of_reach.push(format!("{} ({n} extent(s))", v.name));
+        }
+        if !v.failed_slabs.is_empty() {
+            stale.insert(v.id, v.failed_slabs.iter().copied().collect());
+        }
+        carry_legs.extend(v.extents.values().flat_map(|l| l.legs().map(|g| g.slab_id).collect::<Vec<_>>()).filter(|s| leg_ids.contains(s)));
+    };
+    for doc in data_docs {
         for v in doc.volumes {
             if !seen.insert(v.id) {
                 continue;
@@ -271,7 +388,7 @@ pub async fn plan_paired(
                 let mut gone: HashMap<SlabId, usize> = HashMap::new();
                 for s in away
                     .iter()
-                    .filter(|s| Some(**s) != system.as_ref().map(|x| x.slab_id()) && !twin_system.contains(s))
+                    .filter(|s| Some(**s) != sys_id && !twin_system.contains(s) && !leg_ids.contains(s))
                 {
                     *gone.entry(*s).or_default() += 1;
                 }
@@ -299,7 +416,8 @@ pub async fn plan_paired(
             // Anything else whose stray extents are all in this disk's own
             // system half loses nothing: it is carried into the data half
             // first (#349's carry), and kept.
-            if sys_id.is_some_and(|sys| away.iter().all(|s| *s == sys || twin_system.contains(s))) {
+            if away.iter().all(|s| Some(*s) == sys_id || twin_system.contains(s) || leg_ids.contains(s)) {
+                to_carry(&v);
                 carry_from_data.push((v.id, v.name.clone()));
                 volumes.push((v.id, v.name, v.sealed));
                 continue;
@@ -315,65 +433,91 @@ pub async fn plan_paired(
         );
     }
     // The system half: what laying it again would lose that the release does
-    // not bring back.
-    if let Some(sys) = system.as_ref().filter(|s| s.has_metadata_region()) {
-        // Records that do not read (#756: server7, `metadata page 5 is named
-        // twice`) are no reason to refuse the drive: the system half is laid
-        // again by every install, and what its records hold could not be
-        // carried anyway. The data half read above is what is kept.
-        let doc = match crate::volume::metav2::read_slab(sys).await {
-            Ok(d) => d,
-            Err(e) => {
-                return Ok(Plan {
-                    data_slab: data.slab_id(),
-                    bulk_slab: bulk.as_ref().map(|b| b.slab_id()),
-                    volumes,
-                    carry: carry_from_data,
-                    dropped: Vec::new(),
-                    release_strays,
-                    missing,
-                    system_unreadable: Some(e.to_string()),
-                })
+    // not bring back. Its slab on the system drive first, then each other
+    // leg's (#880): a volume on several is one volume, the first record of it
+    // taken, as a restore takes it.
+    //
+    // Records that do not read (#756: server7, `metadata page 5 is named
+    // twice`) are no reason to refuse the drive: the system half is laid
+    // again by every install, and what its records hold could not be carried
+    // anyway. The data half read above is what is kept.
+    let (system_doc, system_unreadable) = match system_doc {
+        Ok(d) => (d, None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    // Owner (#349): an install drops old system volumes, never a partner's
+    // or a user's. What the old release laid and this one does not name goes
+    // with the system half; what the node made - or what says nothing of
+    // where it came from, recorded before origins were - is carried into the
+    // data half, sealed or not.
+    use crate::volume::metadata::Origin;
+    let mut carry = carry_from_data;
+    let mut dropped = Vec::new();
+    let mut not_carried: Vec<(String, String)> = Vec::new();
+    for v in system_doc.into_iter().chain(legs.into_iter().filter_map(|l| l.doc)).flat_map(|d| d.volumes) {
+        if !seen.insert(v.id) {
+            continue;
+        }
+        let named = release.contains(&v.name);
+        if named || v.name.contains('@') {
+            if v.origin == Origin::Node {
+                let why = if named { "the release brings its own of that name" } else { "a copy set aside, `<name>@<release>`" };
+                not_carried.push((v.name, why.to_string()));
             }
-        };
-        // Owner (#349): an install drops old system volumes, never a partner's
-        // or a user's. What the old release laid and this one does not name
-        // goes with the system half; what the node made — or what says
-        // nothing of where it came from, recorded before origins were — is
-        // carried into the data half, sealed or not.
-        let mut carry = carry_from_data;
-        let mut dropped = Vec::new();
-        for v in doc.map(|d| d.volumes).unwrap_or_default() {
-            if seen.contains(&v.id) || release.contains(&v.name) || v.name.contains('@') {
-                continue;
-            }
-            match v.origin {
-                crate::volume::metadata::Origin::Release => dropped.push(v.name),
-                _ => carry.push((v.id, v.name)),
+            continue;
+        }
+        match v.origin {
+            Origin::Release => dropped.push(v.name),
+            _ => {
+                to_carry(&v);
+                carry.push((v.id, v.name));
             }
         }
-        carry.sort_by(|a, b| a.1.cmp(&b.1));
-        dropped.sort();
-        return Ok(Plan {
-            data_slab: data.slab_id(),
-            bulk_slab: bulk.as_ref().map(|b| b.slab_id()),
-            volumes,
-            carry,
-            dropped,
-            release_strays,
-            missing,
-            system_unreadable: None,
-        });
     }
+    if !out_of_reach.is_empty() {
+        anyhow::bail!(
+            "the node's own volume(s) in the system half with extents on no drive this install can read, which \
+             laying it again would lose: {} (nothing written). Bring the drive back, or delete them on the node (#880)",
+            out_of_reach.join(", ")
+        );
+    }
+    // Another layout's leg (#768): never read into this node, and said.
+    for l in strangers {
+        let theirs: Vec<String> = l
+            .doc
+            .map(|d| d.volumes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| v.origin == Origin::Node && !seen.contains(&v.id))
+            .map(|v| v.name)
+            .collect();
+        if !theirs.is_empty() {
+            leg_findings.push(format!(
+                "slab {} on {} is another layout's, linked to none of this node's slabs: laid again, and {} volume(s) \
+                 a node made there go with it: {}",
+                l.slab.slab_id(),
+                l.slab.device().id().path,
+                theirs.len(),
+                theirs.join(", ")
+            ));
+        }
+    }
+    carry.sort_by(|a, b| a.1.cmp(&b.1));
+    dropped.sort();
+    not_carried.sort();
     Ok(Plan {
         data_slab: data.slab_id(),
         bulk_slab: bulk.as_ref().map(|b| b.slab_id()),
         volumes,
-        carry: carry_from_data,
-        dropped: Vec::new(),
+        carry,
+        dropped,
         release_strays,
         missing,
-        system_unreadable: None,
+        system_unreadable,
+        carry_legs,
+        stale,
+        not_carried,
+        leg_findings,
     })
 }
 
@@ -728,29 +872,46 @@ pub fn version_id(os_release: &[u8]) -> Option<String> {
 /// The data half then holds them, and `adopt` keeps them like any data
 /// volume. Refused before anything moves when the data slab has no room.
 pub async fn carry(device: &Arc<dyn BlockDevice>, plan: &Plan) -> anyhow::Result<Vec<String>> {
-    carry_split(device, None, plan).await
+    carry_split(device, None, plan, &[]).await
 }
 
-/// [`carry`], out of a system half on `system` (#402).
+/// [`carry`], out of a system half on `system` (#402) and off the other
+/// system legs, on `legs` (#880): an extent is read from the system slab where
+/// it has a leg there, else from the leg that holds it; a copy the volume's
+/// record says is old ([`Plan::stale`]) only when there is no other.
 pub async fn carry_split(
     device: &Arc<dyn BlockDevice>,
     system: Option<&Arc<dyn BlockDevice>>,
     plan: &Plan,
+    legs: &[Arc<dyn BlockDevice>],
 ) -> anyhow::Result<Vec<String>> {
     if plan.carry.is_empty() {
         return Ok(Vec::new());
     }
     let started = std::time::Instant::now();
     let (data, bulk, system) = halves_split(device, system).await?;
-    let Some(system) = system else {
+    let data_id = data.slab_id();
+    // Where the carried extents are read from, the system slab first.
+    let mut from: Vec<crate::drive::discover::FoundSlab> =
+        system.into_iter().map(|slab| crate::drive::discover::FoundSlab { label: "system".into(), slab }).collect();
+    let (leg_slabs, _) = leg_slabs(legs).await;
+    from.extend(
+        leg_slabs
+            .into_iter()
+            .filter(|l| plan.carry_legs.contains(&l.slab.slab_id()))
+            .map(|l| crate::drive::discover::FoundSlab { label: "system leg".into(), slab: l.slab }),
+    );
+    let plan_system = from.first().filter(|f| f.label == "system").map(|f| f.slab.slab_id());
+    let sources: Vec<SlabId> = from.iter().map(|f| f.slab.slab_id()).collect();
+    if let Some(gone) = plan.carry_legs.iter().find(|s| !sources.contains(s)) {
+        anyhow::bail!("system leg slab {gone} no longer opens: its volumes cannot be carried (nothing moved)");
+    }
+    let Some(slot_size) = from.first().map(|f| f.slab.slot_size()) else {
         anyhow::bail!("the system half does not open: its volumes cannot be carried");
     };
-    let (data_id, system_id) = (data.slab_id(), system.slab_id());
-    let mut mgr = VolumeManager::new(system.slot_size());
-    let mut found = vec![
-        crate::drive::discover::FoundSlab { label: "data".into(), slab: data },
-        crate::drive::discover::FoundSlab { label: "system".into(), slab: system },
-    ];
+    let mut mgr = VolumeManager::new(slot_size);
+    let mut found = vec![crate::drive::discover::FoundSlab { label: "data".into(), slab: data }];
+    found.append(&mut from);
     if let Some(b) = bulk {
         found.push(crate::drive::discover::FoundSlab { label: "bulk".into(), slab: b });
     }
@@ -769,14 +930,28 @@ pub async fn carry_split(
         let mut seen: HashSet<Leg> = HashSet::new();
         for id in &ids {
             let Some(m) = g.get_volume_map(id) else { continue };
-            if m.parity.values().any(|grp| grp.legs.iter().any(|l| l.slab_id == system_id)) {
+            if m.parity.values().any(|grp| grp.legs.iter().any(|l| sources.contains(&l.slab_id))) {
                 anyhow::bail!("{} keeps parity in the system half: not carried automatically, move it by hand", id.0);
             }
             for (v, loc) in m.extents.iter() {
-                let Some(leg) = loc.leg_on(system_id) else { continue };
+                // One leg moves; the extent's others in the system half are
+                // laid again with it. One the data half holds already needs
+                // no leg's copy.
+                let old = |s: &SlabId| plan.stale.get(id).is_some_and(|f| f.contains(s));
+                let Some(leg) = sources
+                    .iter()
+                    .filter(|s| !old(s))
+                    .chain(sources.iter().filter(|s| old(s)))
+                    .find_map(|s| loc.leg_on(*s))
+                else {
+                    continue;
+                };
+                if Some(leg.slab_id) != plan_system && loc.legs().any(|l| !sources.contains(&l.slab_id)) {
+                    continue;
+                }
                 // Never two legs of one extent on one domain: refused here,
                 // before anything moves, not half-way through.
-                let others: Vec<_> = loc.legs().filter(|l| *l != leg).map(|l| reg.domain_of(&l.slab_id)).collect();
+                let others: Vec<_> = loc.legs().filter(|l| !sources.contains(&l.slab_id)).map(|l| reg.domain_of(&l.slab_id)).collect();
                 if reg.collides(&data_id, &others, crate::placement::domain::DEFAULT_RUNG) {
                     anyhow::bail!(
                         "{} extent {v}: the data half shares a failure domain with its other leg; not carried \
@@ -790,7 +965,7 @@ pub async fn carry_split(
             }
         }
     }
-    todo.sort_by_key(|(_, _, l)| l.slot_idx);
+    todo.sort_by_key(|(_, _, l)| (sources.iter().position(|s| *s == l.slab_id), l.slot_idx));
     let free = registry.read().await.get(&data_id).map(|s| s.free_slots()).unwrap_or(0);
     if todo.len() as u64 > free {
         anyhow::bail!(
@@ -799,7 +974,7 @@ pub async fn carry_split(
             todo.len()
         );
     }
-    let slot_size = registry.read().await.get(&system_id).map(|s| s.slot_size()).unwrap_or(1).max(1);
+    let slot_size = slot_size.max(1);
     let total = todo.len() as u64;
     let opened = started.elapsed();
     println!(

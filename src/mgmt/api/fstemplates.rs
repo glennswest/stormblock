@@ -597,6 +597,7 @@ async fn clone_template(
         // `role`, where the copy it costs is the caller's decision (#88).
         role: None,
         tier,
+        deferred: false,
     };
 
     match template::clone_template(&state.volume_manager, &state.fstemplates, &id, &spec).await {

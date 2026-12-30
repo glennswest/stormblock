@@ -1760,23 +1760,17 @@ async fn expand_volume(
     if req.size_bytes >= rec.vol.size_bytes {
         let local = rec.local_id;
         if let Some(local) = local {
-            let mut vm = state.volume_manager.lock().await;
-            vm.resize_volume(EngineVolumeId(local), req.size_bytes).await.map_err(|e| match e {
-                crate::volume::VolumeError::Sealed(_) => V1Error::Conflict(e.to_string()),
-                _ => V1Error::Internal(format!("backing volume {local} resize: {e}")),
+            // Layer 3 with it: the kernel device has to learn the new size, or
+            // the volume grew and nothing above it can tell (#19). One that
+            // cannot is refused, the volume as it was (#883): the node would
+            // run `xfs_growfs` against a device that did not move.
+            use crate::mgmt::grow::NotGrown;
+            let dev = crate::mgmt::grow::volume_and_device(&state, EngineVolumeId(local), req.size_bytes).await.map_err(|e| match e {
+                NotGrown::Volume(crate::volume::VolumeError::Sealed(_)) | NotGrown::Device(_) => V1Error::Conflict(format!("volume {id}: {e}")),
+                NotGrown::Volume(e) => V1Error::Internal(format!("backing volume {local} resize: {e}")),
             })?;
-            drop(vm);
-            // Layer 3: the kernel device has to learn the new size, or the
-            // volume grew and nothing above it can tell (#19). A failure
-            // here is loud: the node is about to run `xfs_growfs` against a
-            // device that did not move.
-            match state.ublk_exports.lock().await.update_size(&id, req.size_bytes) {
-                Ok(true) => tracing::info!("volume {id}: ublk device resized to {}", req.size_bytes),
-                Ok(false) => {}
-                Err(e) => tracing::error!(
-                    "volume {id} grew to {} but its ublk device did not follow: {e}",
-                    req.size_bytes
-                ),
+            if let Some(dev) = dev {
+                tracing::info!("volume {id}: {dev} resized to {}", req.size_bytes);
             }
         }
         rec.vol.size_bytes = req.size_bytes;

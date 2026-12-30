@@ -445,9 +445,13 @@ pub(crate) fn grow_policy_of(v: &Value) -> Result<Option<crate::volume::metadata
     }
 }
 
-/// Grow a volume through its object (#655): the engine's resize, then the
-/// kernel device told (a ublk export), then an ext4 the engine sees mounted
-/// grown online. What happened, in words, for `status.lastResize`.
+/// The reason of a grow refused because the volume's ublk device cannot be
+/// told the new size (#883).
+pub(crate) const DEVICE_CANNOT_FOLLOW: &str = "DeviceCannotFollow";
+
+/// Grow a volume through its object (#655): the engine's resize and the
+/// kernel device told (attached, or a boot device: #883), then an ext4 the
+/// engine sees mounted grown online. What happened, in words, for `status.lastResize`.
 pub(crate) async fn grow_volume(state: &AppState, id: VolumeId, to: u64) -> Result<Value, Refusal> {
     let uuid = id.0;
     let (sealed, from) = {
@@ -458,7 +462,15 @@ pub(crate) async fn grow_volume(state: &AppState, id: VolumeId, to: u64) -> Resu
         }
     };
     if to == from {
-        return Ok(json!({ "from": from, "to": to, "volume": "already that size" }));
+        // A device an earlier grow did not reach is told (#883). A filesystem
+        // smaller than the volume is not grown to all of it for this: a
+        // volume may have run far ahead of it (`spec.grow` grows it by steps).
+        let device = match crate::mgmt::grow::volume_and_device(state, id, to).await {
+            Ok(Some(p)) => format!("{p} is at least {to} bytes"),
+            Ok(None) => "no ublk device here".to_string(),
+            Err(e) => e.to_string(),
+        };
+        return Ok(json!({ "from": from, "to": to, "volume": "already that size", "device": device }));
     }
     if to < from {
         return Err(Refusal::new(
@@ -476,35 +488,25 @@ pub(crate) async fn grow_volume(state: &AppState, id: VolumeId, to: u64) -> Resu
     if crate::mgmt::live_mirror::is_mirrored(state, uuid).await {
         return Err(Refusal::new(StatusCode::CONFLICT, "Conflict", format!("volume {uuid} is being mirrored to a peer; stop the mirror first")));
     }
-    if let Err(e) = state.volume_manager.lock().await.resize_volume(id, to).await {
-        return Err(Refusal::new(StatusCode::CONFLICT, "Conflict", e.to_string()));
-    }
-    let key = uuid.to_string();
-    let (device, dev_path) = {
-        let u = state.ublk_exports.lock().await;
-        let p = u.device_path(&key);
-        (u.update_size(&key, to), p)
-    };
-    let device = match device {
-        Ok(true) => format!("{} told {to} bytes", dev_path.as_deref().unwrap_or("its ublk device")),
-        Ok(false) => "no ublk device here".to_string(),
-        Err(e) => {
-            tracing::error!("volume {uuid} grew to {to} but its ublk device did not follow: {e} (#655)");
-            format!("its ublk device did not follow: {e}")
+    let dev = match crate::mgmt::grow::volume_and_device(state, id, to).await {
+        Ok(d) => d,
+        Err(crate::mgmt::grow::NotGrown::Volume(e)) => return Err(Refusal::new(StatusCode::CONFLICT, "Conflict", e.to_string())),
+        // Not grown (#883): a bigger volume under a device that stays as it
+        // is only promises the pool away.
+        Err(crate::mgmt::grow::NotGrown::Device(why)) => {
+            tracing::warn!("volume {uuid} stays {from} bytes, not {to}: {why} (#883)");
+            crate::mgmt::fill::blocked(state, id, DEVICE_CANNOT_FOLLOW, &why);
+            return Err(Refusal::new(StatusCode::CONFLICT, DEVICE_CANNOT_FOLLOW, format!("volume {uuid} is not grown: {why}")));
         }
+    };
+    let device = match &dev {
+        Some(p) => format!("{p} told {to} bytes"),
+        None => "no ublk device here".to_string(),
     };
     // The mount reached through its own namespace (#690): a service's
     // mount is not a path in the engine's.
-    let fs = match dev_path.as_deref().and_then(crate::mgmt::ublk_export::reach_of) {
-        Some((mp, reach)) => {
-            let r = tokio::task::spawn_blocking(move || crate::fs::grow::grow_mounted(&reach, &mp, to)).await.unwrap_or_else(|e| Err(e.to_string()));
-            match r {
-                Ok(s) => s,
-                Err(e) => e,
-            }
-        }
-        None => "not mounted where the engine sees it: grown by the service that mounts it".to_string(),
-    };
+    let fs = crate::mgmt::grow::filesystem(state, id, to).await.unwrap_or_else(|e| e);
+    crate::mgmt::fill::unblocked(state, id);
     tracing::warn!("volume {uuid} grown from {from} to {to} bytes through its object: {device}; filesystem: {fs} (#655)");
     Ok(json!({ "from": from, "to": to, "device": device, "filesystem": fs }))
 }

@@ -85,6 +85,71 @@ pub struct StormBlockConfig {
     /// node's memory (default 25, none under 8 GiB) or `max_bytes`.
     #[serde(default)]
     pub read_cache: crate::volume::read_cache::ReadCacheConfig,
+    /// Container images and roots as volumes (#877).
+    #[serde(default)]
+    pub containers: ContainersSection,
+}
+
+/// `[containers]` (#877): `/api/v1/container-storage`, and where its volumes
+/// are on a machine that has no slab of its own (StormCOS Lite).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContainersSection {
+    /// A partition (or any block device) or a file that is this engine's
+    /// store. It becomes a slab at start when it is blank, and only then; it
+    /// is never exported as a drive. Unset: the slabs the engine has.
+    pub store: Option<String>,
+    /// The size of a `store` that is a file and is not there yet, its space
+    /// taken from its filesystem when it is made. Unset: half of what is
+    /// free there.
+    pub store_size: Option<String>,
+    /// The namespace its volumes are in, with a quota of its own
+    /// (`/api/v1/namespaces/{ns}/quota`).
+    pub namespace: String,
+    /// The size of an image's filesystem, and so of a root cloned from it.
+    /// Thin: only what is written takes room.
+    pub image_size: String,
+    /// The filesystem template images start from, by name, when the node has
+    /// one of its own: an ext4 of `image_size`. Unset: one made once by the
+    /// engine.
+    pub template: Option<String>,
+    /// CA certificates (PEM files) a registry may be signed by, beside the
+    /// public ones.
+    pub ca_files: Vec<String>,
+}
+
+impl Default for ContainersSection {
+    fn default() -> Self {
+        ContainersSection {
+            store: None,
+            store_size: None,
+            namespace: "containers".into(),
+            image_size: "32G".into(),
+            template: None,
+            ca_files: Vec::new(),
+        }
+    }
+}
+
+impl ContainersSection {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !crate::volume::metadata::valid_namespace(&self.namespace) {
+            anyhow::bail!("[containers] namespace = {:?} is not a DNS-1123 label", self.namespace);
+        }
+        for (key, size) in [("image_size", Some(&self.image_size)), ("store_size", self.store_size.as_ref())] {
+            if let Some(s) = size {
+                match parse_size(s) {
+                    Ok(n) if n >= 64 << 20 => {}
+                    Ok(_) => anyhow::bail!("[containers] {key} = {s:?}: at least 64M"),
+                    Err(e) => anyhow::bail!("[containers] {key} = {s:?}: {e}"),
+                }
+            }
+        }
+        if self.store.as_deref().is_some_and(|s| !s.starts_with('/')) {
+            anyhow::bail!("[containers] store: an absolute path");
+        }
+        Ok(())
+    }
 }
 
 /// `[owners]` (#649): every pod and container traceable to its volumes.
@@ -614,6 +679,7 @@ impl Default for GcConfig {
 impl Default for StormBlockConfig {
     fn default() -> Self {
         StormBlockConfig {
+            containers: ContainersSection::default(),
             management: ManagementConfig::default(),
             drives: Vec::new(),
             arrays: Vec::new(),
@@ -1664,6 +1730,7 @@ impl StormBlockConfig {
         if !matches!(self.rollback.prune.as_str(), "boot-ok" | "off") {
             anyhow::bail!("[rollback] prune = {:?}: boot-ok or off", self.rollback.prune);
         }
+        self.containers.validate()?;
         // Half a CHAP pair is a mistake, not a choice to run without
         // authentication (#164): refused rather than quietly served open.
         #[cfg(feature = "iscsi")]
@@ -1964,6 +2031,20 @@ mod tests {
             None => assert_eq!(got, "127.0.0.1"),
         }
         assert_ne!(got, "0.0.0.0");
+    }
+
+    #[test]
+    fn containers_section() {
+        // The config StormCOS Lite is given (#877).
+        let c: StormBlockConfig = toml::from_str(include_str!("../../deploy/lite/stormblock.toml")).unwrap();
+        c.containers.validate().unwrap();
+        assert_eq!(c.containers.store.as_deref(), Some("/var/lib/stormblock/containers.img"));
+        assert!(c.drives.is_empty());
+        for bad in ["store = \"here\"", "image_size = \"1M\"", "store_size = \"x\"", "namespace = \"A_b\""] {
+            let c: StormBlockConfig = toml::from_str(&format!("[containers]\n{bad}")).unwrap();
+            assert!(c.containers.validate().is_err(), "{bad}");
+        }
+        assert!(toml::from_str::<StormBlockConfig>("[containers]\nstorre = \"/x\"").is_err());
     }
 
     #[test]
