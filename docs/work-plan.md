@@ -1,5 +1,10 @@
 # stormblock — work plan
 
+## #873 NVMe/TCP under `crypto_profile = "fips"` — 2026-12-29
+
+- **Stopped for the owner's decision; no code.** AWS-LC 3 static (certificate 5314) has every primitive needed, but was tested on Amazon Linux 2023 only and lists no other platform. Asked on the issue: may a `fips` build use it on StormCOS all the same? Recommended: yes, as cargo feature `fips` (off) with its own golden, P-256/P-384 only, firmware boot refused, never called validated.
+- Needs CMake and Go to build; to check first: that the crate builds exactly 3.1.0.
+
 ## #883 a node's own volumes grow with their filesystem — 2026-12-29
 
 Cause: `UblkExportManager.adopted` held a path and no server, and `device_path` / `update_size` read `exports` alone.
@@ -2320,6 +2325,10 @@ the release is written, explicitly, and travels with the clone:
   rustkube-node#383 is closed and seen working (12.93). Closed with that.
 
 ## #691 — `grow` on an image spec's golden (2026-11-20: reopened by its proof)
+- [x] 2026-12-29: nothing left to code; as #692. stormcos main's `image.toml`
+  (`05c1344`) says `grow` on its goldens, and its test passed again at `6d2c2385`.
+- [ ] the proof, on the first node that passes an install of a release with
+  `4d2a65d2`.
 - [x] v24.36.0 (063b8434, check.sh ALL PASS); shipped with
   `api:/apis/storage.storm.io/v1/volumes ~ "grow":{"max":1099511627776,"step":8589934592}`
 - [x] reopened 2026-11-20 by 12.97's pvetest2: no Volume carries a grow,
@@ -2329,6 +2338,12 @@ the release is written, explicitly, and travels with the clone:
   change; held `--after stormcos#1049` (registered 2026-11-20).
 
 ## #692 — compose/slab carries a golden's grow policy (2026-11-19, P1)
+- [x] 2026-12-29: nothing left to code. stormcos main declares the policies
+  (`05c1344`: `registry-data` 1T by 8G) and requires an engine with #883
+  (`4d2a65d2`); the three tests passed again at `6d2c2385`. No release has
+  `05c1344` yet.
+- [ ] the proof, on the first node that passes an install of a release with
+  `4d2a65d2`: `registry-data`'s `spec.grow` on its Volume object.
 - [x] 2026-11-20: reopened by its proof on 12.97, as #691: no release declares
   a grow yet (stormcos#1049 on `wip/1049-grow`, held for forge's engine
   upgrade, 24.2.2 → ≥24.37.0). Nothing for stormblock; held `--after
