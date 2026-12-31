@@ -19,6 +19,13 @@ trap 'rm -rf "$W"' EXIT
 
 git clone -q --depth 1 -b "$TAG" https://github.com/Tongsuo-Project/Tongsuo "$W/tongsuo"
 [ "$(git -C "$W/tongsuo" rev-parse HEAD)" = "$COMMIT" ] || { echo "FAIL: Tongsuo $TAG is not $COMMIT"; exit 1; }
+# After a HelloRetryRequest `s_client` drops a `-psk_session` key: it compares
+# the digest's address, and the library's fetched SM3 is not the built-in one
+# (OpenSSL's s_client does the same). Compared by type here; the command alone
+# is changed, not the library.
+APP="$W/tongsuo/apps/s_client.c"
+sed -i 's/SSL_CIPHER_get_handshake_digest(cipher) != md)/EVP_MD_get_type(SSL_CIPHER_get_handshake_digest(cipher)) != EVP_MD_get_type(md))/' "$APP"
+[ "$(grep -c 'EVP_MD_get_type(md))' "$APP")" = 1 ] || { echo "FAIL: s_client.c is not as expected"; exit 1; }
 (
     cd "$W/tongsuo"
     ./config no-shared no-tests no-module >"$W/build.log" 2>&1 &&
