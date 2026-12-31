@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The stormblock package for StormCOS Lite (#877), not signed (StormStar signs
+# The stormblock package for StormCOS Lite, not signed (StormStar signs
 # what it is sent): `deploy/build-rpm.sh STORMBLOCK OUTDIR`, with the static
 # program of
 #   cargo build --locked --profile dist --target x86_64-unknown-linux-musl

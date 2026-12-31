@@ -1271,9 +1271,6 @@ pub struct CloneSpec {
     /// source's (#672): `fast` puts a claim cloned from a template on the
     /// HDD onto the node's SSD. What it shares stays where it is.
     pub tier: Option<crate::placement::topology::StorageTier>,
-    /// Leave the clone's metadata write to the caller, who has more to record
-    /// with it (#877). Until it is made a crash leaves no clone.
-    pub deferred: bool,
 }
 
 impl CloneSpec {
@@ -1416,13 +1413,6 @@ async fn magic_missing(kind: &str, dev: &Arc<dyn crate::drive::BlockDevice>) -> 
     }
 }
 
-/// The one metadata write a mint makes, unless its caller makes it.
-async fn persist_clone(vm: &Arc<VmLock>, spec: &CloneSpec) {
-    if !spec.deferred {
-        crate::volume::VolumeManager::persist_detached(vm).await;
-    }
-}
-
 async fn clone_volume_impl(
     vm: &Arc<VmLock>,
     source: VolumeId,
@@ -1525,7 +1515,7 @@ async fn clone_volume_impl(
     crate::lockwatch::step("snapshot");
     // No filesystem the engine knows about: a plain clone, done.
     let Some(fs) = fs else {
-        persist_clone(vm, spec).await;
+        crate::volume::VolumeManager::persist_detached(vm).await;
         return Ok(CloneResult {
             volume_id: id,
             source,
@@ -1568,7 +1558,7 @@ async fn clone_volume_impl(
             info.uuid = fs_uuid;
             let _ = m.set_fs_info_deferred(id, Some(info));
         }
-        persist_clone(vm, spec).await;
+        crate::volume::VolumeManager::persist_detached(vm).await;
         return Ok(CloneResult {
             volume_id: id,
             source,
@@ -1706,7 +1696,7 @@ async fn clone_volume_impl(
     }
     // Detached (#269): the manager is held only to take the records, so the
     // rest of the API does not wait behind this mint's flushes.
-    persist_clone(vm, spec).await;
+    crate::volume::VolumeManager::persist_detached(vm).await;
     crate::lockwatch::step("persist");
 
     Ok(CloneResult {

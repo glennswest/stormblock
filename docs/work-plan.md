@@ -1,5 +1,15 @@
 # stormblock — work plan
 
+## #890 a 512 boot golden served at 4096 — 2026-12-30
+
+Cause: stormcentral makes a media golden with a plain `POST /volumes` (4096), writes the image, seals it. The seal records `gpt`, `lba=512`; the volume stays 4096 and every clone took that. An import sets it (#110); this path is none.
+
+- [x] a clone or copy of a sealed GPT disk goes by the record (`VolumeManager::present_as`, `Lba::authored`); a pull from a peer too. The golden itself is not changed: the target reads the size at each command.
+- [x] test `a_clone_of_a_sealed_disk_is_presented_at_the_block_its_gpt_was_laid_in`
+- [x] `sh check.sh` ALL PASS at `a1473b7d` (1,990 tests, runtime tests)
+- [x] golden `golden-stormblock-2d38772da28a` (main at `5b142ec`)
+- Owner, 2026-12-31: stormcos disks are 4096 and match; the image was the odd one. stormkernel#169 lays its golden at 4096. This stays as a guard: no rollout or boot is asked for. It closes with the next release; no machine has booted through it.
+
 ## #873 NVMe/TCP under `crypto_profile = "fips"` — 2026-12-29
 
 - **Stopped for the owner's decision; no code.** AWS-LC 3 static (certificate 5314) has every primitive needed, but was tested on Amazon Linux 2023 only and lists no other platform. Asked on the issue: may a `fips` build use it on StormCOS all the same? Recommended: yes, as cargo feature `fips` (off) with its own golden, P-256/P-384 only, firmware boot refused, never called validated.
@@ -35,40 +45,13 @@ Cause: an install did not read the other legs' records (#700), and only a leg's 
 - [x] `sh check.sh` at `02c3361a`: run twice on fresh VMs. The new test passed both times. First run 1,980 of 1,982: `roots_cloned_while_the_legs_are_laid_leave_the_golden_whole` (a golden's slots let go) and `the_hosts_connected_to_a_volume_are_listed_while_they_are_connected` (`in_use` false just after an attach) failed. Second run 1,982 of 1,982. This change does not touch the code either one tests; filed as #884 and #885
 - [ ] forge1's next install (not to be asked for here): its console says what was carried
 
-## #877 container storage on Lite and StormKernel — 2026-12-29
+## #891 the in-engine container API removed (#877 withdrawn) — 2026-12-30
 
-**What is there already:** thin clones, tar unpack with whiteouts, sealing,
-blank templates, ublk attach, per-namespace quotas and usage.
+Owner: "remove the containers api from stormblock", and "All of this has been working for a while in stormcos. Everything is a golden." Images, roots and PVCs on Lite use the stormcos pipeline as it stands: sbregistry on the machine (stormblock-registry#321, stormcos-lite#104) makes ext4 goldens, runtimes take ordinary clones. No second store or format path. stormblock keeps templates, clones, seal and attach.
 
-**Plan.**
-1. `src/http.rs`: request headers, response headers, an authenticated
-   streamed GET. `src/oci.rs`: references, manifests and indexes, registry
-   tokens, layers checked by digest and diff id while they stream
-   (gzip, zstd by `ruzstd`: pure Rust, no other new crate, plain tar).
-2. `src/mgmt/containers.rs` + `api/containers.rs`: `/api/v1/container-storage`.
-   A layer is a sealed volume cloned from its parent's (shared between images
-   by chain id), an image is its top layer and its config, a root is a clone
-   of it, a data volume a clone of a blank. Commit: the mounted filesystem
-   frozen, snapshotted, thawed, its journal replayed on the snapshot, sealed.
-   Records in `containers.json`; the volumes in a namespace of their own
-   (quota, usage).
-3. `[containers] store`: a partition or a file, formatted as a slab at start
-   only when it is blank, never exported raw. A service unit, a config, an RPM
-   recipe for Lite.
-4. Tests in `tests/it`, a guest test (100 roots of one image over ublk, clone
-   times, commit of a mounted root), `docs/container-storage.md`.
-
-**Decided here:** ublk, not NVMe/TCP loopback: StormKernel has no NVMe/TCP
-host (stormkernel-nvme#25), and its ublk side is stormkernel#579 and
-stormkernel-block#137. The blank ext4 is made once per node by the engine's own
-library, sealed, and cloned from then on: no mkfs per container.
-
-**Done (2026-12-29):** all of the plan, checked at `4c4f6cb2` (`check.sh`, 1,981
-tests); `ci-containers-verify.sh` at `347c0fe6`; both ublk guest tests at
-`dc0469c5`; the RPM recipe. **Open on #877:** the run on skboot1 with podman and
-stormpod, on Linux and StormKernel, which waits on their own projects.
-**Left out, filed:** #878 (an engine restart takes the devices), #879 (a
-layer's changes as a tar), #882 (the check at a commit).
+- [x] out: `src/oci.rs`, `mgmt/containers.rs`, `api/containers.rs`, `fs/freeze.rs`, `[containers]`, the request headers in `http.rs`, `CloneSpec.deferred`, `ruzstd`, their tests and docs
+- [x] kept: the Lite unit, config and package. `[containers] store` was also what made a Lite machine's slab: that is now `stormblock slab format` once and a `[[drives]]` entry
+- [x] `sh check.sh` ALL PASS at `4601c2bb` (1,971 tests, runtime tests)
 
 ## #869 per-block checksums (bit rot) — 2026-12-22
 

@@ -4,7 +4,7 @@
 Name: stormblock
 Version: %{VERSION}
 Release: %{RELEASE}
-Summary: Block storage engine: container images and volumes as copy-on-write clones
+Summary: Block storage engine: thin volumes and copy-on-write clones
 License: MIT
 URL: https://github.com/glennswest/stormblock
 VCS: git:https://github.com/glennswest/stormblock#%{COMMIT}
@@ -12,9 +12,8 @@ AutoReqProv: no
 Requires: filesystem
 
 %description
-Thin copy-on-write volumes. Set up as the container storage of one machine: an
-image is a sealed volume, a container's root a clone of it, a local ublk block
-device. Built from commit %{COMMIT}.
+Thin volumes, sealed goldens and copy-on-write clones of them, attached on one
+machine as local ublk block devices. Built from commit %{COMMIT}.
 
 %install
 cp -a %{STAGE}/. %{buildroot}/

@@ -26,7 +26,6 @@ mod integration_kube_publish;
 mod integration_in_place;
 mod integration_locks;
 mod integration_compose_disk;
-mod integration_containers;
 mod integration_destructive;
 mod integration_emulated;
 mod integration_erase;

@@ -4,6 +4,10 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-30 (#890)
+- **fix:** #890 a clone of a sealed disk image is presented at the block its GPT was laid in. A golden written into a plain volume and sealed is recorded at 4096, so a boot claim served a 512-byte-sector image at 4096: no GPT at LBA 1, and server1 fell through to its own disk. The seal already recorded what the GPT was laid at; clones, boot claims and pulls from a peer now go by it. Goldens already sealed need nothing done.
+- **fix:** #890 a clone copied into another role's slab keeps its source's 512; it came out at 4096.
+
 ### 2026-12-29 (#883)
 - **fix:** #883 a volume the node booted with is grown to its filesystem, by `spec.grow` and by `spec.sizeBytes`. The engine knew an adopted boot device by its path only, so the volume grew, every 5 minutes under a policy, and its ublk device and ext4 stayed as they were.
 - **fix:** #883 a volume whose device cannot be told the new size is not grown: `409`, reason `DeviceCannotFollow`, also in `status.growBlocked`. The REST resize tells the device too, which it never did, and a `/v1` expand no longer answers 200 over a device that stayed.
@@ -18,11 +22,9 @@
 - **fix:** #880 a carried volume is read from a copy its record does not say is old, when there is one; the system drive's was always taken.
 - **test:** #880 four system legs: volumes with all, one or a copy of their extents on another leg are carried by an install and read back; without those legs the install is refused.
 
-### 2026-12-29 (#877)
-- **feat:** #877 container storage, `/api/v1/container-storage`: OCI images pulled by tag or digest into sealed volumes (layers shared by chain id, every digest and diff id checked), container roots as copy-on-write clones, data volumes (ext4, XFS), layers written from a tar and sealed, a running root committed to a new image, deletes that prune, sizes, usage. No overlayfs. `docs/container-storage.md`.
-- **feat:** #877 `[containers]`: `store`, a blank partition or a file that becomes the engine's slab at start, never one that holds something; `namespace`, `image_size`, `template`, `ca_files`.
-- **test:** #877 `ci-containers-verify.sh`: 100 roots of one image, a mounted root committed, a restart, over ublk in a QEMU guest; the times are in `docs/container-storage.md`.
-- **feat:** #877 the engine as a service of one machine (StormCOS Lite): `systemd/stormblock.service`, `deploy/lite/stormblock.toml`, `deploy/build-rpm.sh`.
+### 2026-12-30 (#891)
+- **BREAKING:** #891 the engine's container storage (#877, never in a release) is gone: `/api/v1/container-storage`, `[containers]`, the registry client. Container images on StormCOS Lite are goldens sbregistry makes, as on a stormcos node, and roots and volumes are ordinary clones of them. Templates, clones, seal and attach are unchanged.
+- **feat:** the engine as a service of one machine (StormCOS Lite): `systemd/stormblock.service`, `deploy/lite/stormblock.toml`, `deploy/build-rpm.sh`. Its drive is a `[[drives]]` entry, made a slab once with `stormblock slab format`.
 
 ### 2026-12-30 (#869)
 - **test:** #869 `ci-checksum-cost-media.sh`: boot media that runs `checksum_cost` on one named machine's drive, for a machine nobody has a shell on. It erases that drive.
