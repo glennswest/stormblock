@@ -534,6 +534,96 @@ mod tests {
         }
     }
 
+    /// #866 at forge1's size: 12,930 legs to add, all shared, in maps of
+    /// about a million extents. How long anyone else waits for each of the
+    /// engine-wide locks while the mend runs; forge1's waited 342 s for the
+    /// extent map. Release build, `ci-legs-mend-scale.sh`: minutes in debug.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a measurement at scale: ci-legs-mend-scale.sh"]
+    async fn the_mend_at_forge1s_size_lets_every_lock_go() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        const LEGS: u64 = 12_930;
+        const GOLDENS: u64 = 5;
+        const CLONES: u64 = 75;
+        let dir = tempfile::tempdir().unwrap();
+        let slot = 64 * 1024;
+        let mut mgr = VolumeManager::new(slot);
+        for n in ["a", "b"] {
+            let p = dir.path().join(format!("leg-{n}.raw")).display().to_string();
+            let dev = crate::drive::filedev::FileDevice::open_with_capacity(&p, 2 << 30).await.unwrap();
+            mgr.add_slab(Slab::format(Arc::new(dev), slot, StorageTier::Hot).await.unwrap()).await;
+        }
+        let each = LEGS / GOLDENS;
+        for g in 0..GOLDENS {
+            let id = mgr.create_volume_with(&format!("golden-{g}"), each * slot, crate::volume::CreateOptions::default()).await.unwrap();
+            {
+                let v = mgr.get_volume(&id).unwrap();
+                for e in 0..each {
+                    v.write(e * slot, &[(e % 251) as u8; 4096]).await.unwrap();
+                }
+                v.flush().await.unwrap();
+            }
+            mgr.seal_volume(id, None).await.unwrap();
+            for c in 0..CLONES {
+                mgr.create_snapshot(id, &format!("clone-{g}-{c}")).await.unwrap();
+            }
+        }
+        let (gem, registry) = (mgr.gem().clone(), mgr.registry().clone());
+        let sweep = {
+            let _pin = crate::volume::gem::pin_resident(&gem).await.unwrap();
+            let mut g = gem.write().await;
+            let nobody = crate::volume::gem::Leg::new(SlabId(uuid::Uuid::new_v4()), 0);
+            let t = Instant::now();
+            assert_eq!(g.add_legs_beside(&[(nobody, nobody)]), 0);
+            println!("SCALE maps hold {} extents; one sweep of them {:.1?}", g.total_extents(), t.elapsed());
+            t.elapsed()
+        };
+        let vm = Arc::new(TrackedMutex::new(mgr));
+        let stop = Arc::new(AtomicBool::new(false));
+        // One waiter a lock, as a flush or an API call is: the longest wait,
+        // and how many waits there were.
+        macro_rules! probe {
+            ($take:expr) => {{
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    let (mut worst, mut n) = (Duration::ZERO, 0u64);
+                    while !stop.load(Ordering::Relaxed) {
+                        let t = Instant::now();
+                        drop($take.await);
+                        worst = worst.max(t.elapsed());
+                        n += 1;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    (worst, n)
+                })
+            }};
+        }
+        let (g1, g2, r1, v1) = (gem.clone(), gem.clone(), registry.clone(), vm.clone());
+        let probes = [
+            ("extent map, read", probe!(g1.read())),
+            ("extent map, write", probe!(g2.write())),
+            ("slab registry, write", probe!(r1.write())),
+            ("volume manager", probe!(v1.lock())),
+        ];
+        let t = Instant::now();
+        let r = legs_up_unlocked(&vm, 2).await;
+        let took = t.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        println!("SCALE mend: {} legs added in {took:.1?}; one sweep a leg would be {:.0?}", r.legs_added, sweep * LEGS as u32);
+        assert!(r.is_whole(), "{:?}", r.problems);
+        assert_eq!(r.legs_added as u64, LEGS, "{r:?}");
+        let mut long = Vec::new();
+        for (name, p) in probes {
+            let (worst, n) = p.await.unwrap();
+            println!("SCALE {name}: longest wait {worst:.1?} of {n}");
+            if worst > Duration::from_secs(2) {
+                long.push(name);
+            }
+        }
+        assert!(long.is_empty(), "waited over 2 s for: {long:?}");
+    }
+
     /// #608 (pvetest3 12.86): a sealed volume of the data half (a pvc
     /// blank, sparse ext4) is not one the legs mirror, and is not reported
     /// as "one leg only" for every extent it maps.
