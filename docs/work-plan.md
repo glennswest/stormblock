@@ -1,18 +1,12 @@
 # stormblock — work plan
 
-<<<<<<< HEAD
-## #890 a 512 boot golden served at 4096 — 2026-12-30
+## #890 a 512 boot golden served at 4096: not the engine's — 2026-12-30
 
-Cause: stormcentral makes a media golden with a plain `POST /volumes` (4096), writes the image, seals it. The seal records `gpt`, `lba=512`; the volume stays 4096 and every clone took that. An import sets it (#110); this path is none.
+Owner, 2026-12-31: "Don't want to change stormblock just because of a different issue. We can use 512 or 4k drives, SAS drives are routinely 4k." stormcentral's pve boot gave the forge clone to the VM at QEMU's default 512 instead of the namespace's 4096 (stormcentral#2669), so stormkernel laid its golden at 512. The golden goes back to 4096.
 
-- [x] a clone or copy of a sealed GPT disk goes by the record (`VolumeManager::present_as`, `Lba::authored`); a pull from a peer too. The golden itself is not changed: the target reads the size at each command.
-- [x] test `a_clone_of_a_sealed_disk_is_presented_at_the_block_its_gpt_was_laid_in`
-- [x] `sh check.sh` ALL PASS at `a1473b7d` (1,990 tests, runtime tests)
-- [x] golden `golden-stormblock-2d38772da28a` (main at `5b142ec`)
-- Owner, 2026-12-31: stormcos disks are 4096 and match; the image was the odd one. stormkernel#169 lays its golden at 4096. This stays as a guard: no rollout or boot is asked for. It closes with the next release; no machine has booted through it.
+- [x] `a1473b7d` (clones presented at the block their GPT was laid in) reverted
+- [ ] a golden without it: `golden-stormblock-2d38772da28a` (main at `5b142ec`) has it, and the container API #891 removed
 
-=======
->>>>>>> parent of a1473b7d (fix(#890): a clone of a sealed disk is presented at the block its GPT was laid in)
 ## #873 NVMe/TCP under `crypto_profile = "fips"` — 2026-12-29
 
 - **Stopped for the owner's decision; no code.** AWS-LC 3 static (certificate 5314) has every primitive needed, but was tested on Amazon Linux 2023 only and lists no other platform. Asked on the issue: may a `fips` build use it on StormCOS all the same? Recommended: yes, as cargo feature `fips` (off) with its own golden, P-256/P-384 only, firmware boot refused, never called validated.
