@@ -5,6 +5,7 @@
 Owner, 2026-12-31: "stormcos has been working fine. I talked about the stormkernel driver change." No engine change. The stormkernel golden is laid at 4096 like every stormcos disk, and stormkernel's boot path accounts for a 512 device (stormkernel#1384); the VM side is stormcentral#2669.
 
 - [x] `a1473b7d` (clones presented at the block their GPT was laid in) reverted. An earlier revert on `wip/869` was taken back on a misread "keep it"; this one is final.
+- [x] `sh check.sh` ALL PASS at `7498f47a` (1,970 tests, runtime tests); only this file differs since
 - [ ] a golden without it: `golden-stormblock-2d38772da28a` (main at `5b142ec`) has it, and the container API #891 removed
 
 ## #873 NVMe/TCP under `crypto_profile = "fips"` — 2026-12-29
