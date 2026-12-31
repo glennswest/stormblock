@@ -27,7 +27,9 @@ OUT=$(realpath -m "${1:?usage: ci-checksum-cost-media.sh OUT.img}")
 MAC=${MAC:-ac:1f:6b:8a:a7:9c}
 MODEL=${MODEL:-ST2000DM008}
 MIB=${MIB:-4096}
-ROUNDS=${ROUNDS:-9}
+# 20 minutes of runs, about 35 with the write-backs: a hardware boot is ended,
+# and the machine powered off, 3600 s after power-on.
+ROUNDS=${ROUNDS:-5}
 SECS=${SECS:-10}
 LOGHOST=${LOGHOST:-192.168.8.170}
 KVER=${KVER:-$(uname -r)}

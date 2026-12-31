@@ -92,6 +92,7 @@ Owner: "remove the containers api from stormblock", and "All of this has been wo
 - 2026-12-29: the owner: an X9 or the Dell may be erased. `ci-checksum-cost-media.sh` builds boot media that does it with no shell: server1 (its MAC) and its ST2000DM008 only, everything else refused; both ways booted in QEMU. stormblock may not lease the machines, so the master boots it (`stormcentral wait-hardware`).
 - 2026-12-30: the media's first build (`30b421c4`): refuses another machine, measures on the right one; the test's USB stick was never seen, no `usb_storage` in the initramfs, so its refusal was not shown. Added. server1's only drive is the ST2000DM008 (ZFL8T5VZ), shingled: what the blades run on, not what an SSD costs.
 - 2026-12-30: the owner, by name: "ok let it erase the drive on server1." After #890. What was erased is recorded on #869.
+- 2026-12-30: five rounds, not nine: `testhost boot` ends a hardware run 3600 s after power-on and powers the machine off, and nine rounds with their write-backs could take longer. The master runs it on server1 on 2026-12-31, 07:00-19:00 Central.
 - [ ] The cost on hardware: on a drive of its own (a machine whose drive may be overwritten). No test machine runs a known release (refused again 2026-12-25).
 - [ ] `[checksums] create` on by default, once no release a node can roll back to is from before this.
 
