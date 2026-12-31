@@ -46,6 +46,8 @@ Cause: an install did not read the other legs' records (#700), and only a leg's 
 
 ## #877 container storage on Lite and StormKernel — 2026-12-29
 
+**Owner, 2026-12-30: the in-engine container API is not to be extended.** "All of this has been working for a while in stormcos. Everything is a golden." Images, roots and PVCs on Lite use the stormcos pipeline as it stands: sbregistry's pushed image, a clone of the empty ext4 template, mkfs.ext4.rs / fio.ext4.rs, sealed as a golden, CoW clones. No second store or format path; ext4 only. stormblock keeps templates, clones, seal and attach.
+
 **What is there already:** thin clones, tar unpack with whiteouts, sealing,
 blank templates, ublk attach, per-namespace quotas and usage.
 
