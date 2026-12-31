@@ -3465,6 +3465,7 @@ impl VolumeManager {
             self.present.insert(snap_id);
             self.origins.insert(snap_id, crate::volume::metadata::Origin::Node);
             self.record_lineage(snap_id, *source_id);
+            self.present_as(snap_id, *source_id);
             ids.push(snap_id);
         }
         self.persist().await;
@@ -3856,6 +3857,7 @@ impl VolumeManager {
         self.present.insert(snap_id);
         self.origins.insert(snap_id, crate::volume::metadata::Origin::Node);
         self.record_lineage(snap_id, source_id);
+        self.present_as(snap_id, source_id);
         Ok(snap_id)
     }
 
@@ -3953,6 +3955,7 @@ impl VolumeManager {
         drop(dest);
 
         self.record_lineage(dest_id, source_id);
+        self.present_as(dest_id, source_id);
         self.persist().await;
         tracing::info!(
             "volume {source_id} copied into a {role} slab as '{name}' ({dest_id}): \
@@ -4045,6 +4048,7 @@ impl VolumeManager {
         {
             let mut m = vm.lock().await;
             m.record_lineage(dest_id, source_id);
+            m.present_as(dest_id, source_id);
         }
         Self::persist_detached(vm).await;
         tracing::info!(
@@ -4053,6 +4057,19 @@ impl VolumeManager {
             extents.len()
         );
         Ok(dest_id)
+    }
+
+    /// A clone or a copy is presented at its source's block size, or, of a
+    /// sealed source, at the one its record says its GPT was laid in (#890):
+    /// a golden written into a plain volume is recorded at 4096. The golden
+    /// itself is left as it is: the target reads the size at each command,
+    /// and a host attached to it goes by the one it was told. Not for a
+    /// composition, which is not the disk its first member is.
+    fn present_as(&self, child: VolumeId, source: VolumeId) {
+        if let (Some(src), Some(new)) = (self.volumes.get(&source), self.volumes.get(&child)) {
+            let fs = if src.is_sealed() { self.fs_info.get(&source) } else { None };
+            new.set_lba(thin::Lba::authored(src.lba(), fs));
+        }
     }
 
     /// A clone descends from its source and starts out carrying the same
@@ -8662,6 +8679,64 @@ mod redundancy_tests {
         let mut back = vec![0u8; 512];
         mgr.get_volume(&clone).unwrap().read(1024, &mut back).await.unwrap();
         assert!(back.iter().all(|&b| b == 0x55));
+    }
+
+    /// #890: a disk image written into a plain volume (4096) and sealed. Its
+    /// clones, and theirs, are presented at the 512 its GPT was laid in, and
+    /// stay so across a restart; a GPT laid at 4096 stays at 4096.
+    #[tokio::test]
+    async fn a_clone_of_a_sealed_disk_is_presented_at_the_block_its_gpt_was_laid_in() {
+        let d = dir();
+        let meta = d.join("meta");
+        let slot = 4096u64;
+        let (golden, boot, path) = {
+            let mut mgr = VolumeManager::with_data_dir(slot, meta.clone()).unwrap();
+            let (s, p) = file_slab(&d, "a", slot).await;
+            mgr.add_slab(s).await;
+            let mut made = Vec::new();
+            for (name, at) in [("g512", 512u64), ("g4096", 4096)] {
+                let id = mgr.create_volume_any(name, 1 << 20).await.unwrap();
+                let dev: Arc<dyn BlockDevice> = mgr.get_volume(&id).unwrap();
+                let mut head = vec![0u8; 8192];
+                head[at as usize..at as usize + 8].copy_from_slice(b"EFI PART");
+                dev.write(0, &head).await.unwrap();
+                // What the seal verb records.
+                let fs = crate::fs::disk::probe(&dev).await;
+                let open = mgr.create_snapshot(id, &format!("{name}-open")).await.unwrap();
+                assert_eq!(mgr.lba(&open), Some(Lba::DEFAULT), "nothing is known of an unsealed source");
+                mgr.seal_volume(id, fs).await.unwrap();
+                made.push(id);
+            }
+            // The host's own golden, then the boot clone, as a claim makes them.
+            let host = mgr.create_snapshot(made[0], "hostgolden").await.unwrap();
+            mgr.seal_volume(host, None).await.unwrap();
+            let boot = mgr.create_snapshot(host, "boot").await.unwrap();
+            assert_eq!(mgr.lba(&made[0]), Some(Lba::DEFAULT), "the golden is left as it was made");
+            assert_eq!(mgr.lba(&host), Some(Lba::BOOT));
+            let dev = mgr.get_volume(&boot).unwrap();
+            assert_eq!(dev.block_size(), 512);
+            // The GPT header is at the LBA 1 a host is told.
+            let id = crate::target::nvmeof::admin::identify_namespace(&dev);
+            assert_eq!(id[130], 9);
+            let mut lba1 = vec![0u8; 512];
+            dev.read(512, &mut lba1).await.unwrap();
+            assert_eq!(&lba1[..8], b"EFI PART");
+            // A copy across roles, which shares nothing.
+            let copy = mgr.copy_volume(made[0], "copy", SlabRole::System).await.unwrap();
+            assert_eq!(mgr.lba(&copy), Some(Lba::BOOT));
+            let c = mgr.create_snapshot(made[1], "c4096").await.unwrap();
+            assert_eq!(mgr.lba(&c), Some(Lba::DEFAULT), "laid at 4096, presented at 4096");
+            mgr.persist().await;
+            (made[0], boot, p)
+        };
+        let mut mgr = VolumeManager::with_data_dir(slot, meta).unwrap();
+        let dev = FileDevice::open(&path).await.unwrap();
+        mgr.add_slab(Slab::open(Arc::new(dev)).await.unwrap()).await;
+        mgr.restore().await.unwrap();
+        assert_eq!(mgr.lba(&boot), Some(Lba::BOOT));
+        let again = mgr.create_snapshot(golden, "again").await.unwrap();
+        assert_eq!(mgr.lba(&again), Some(Lba::BOOT), "a golden sealed before this, by its record");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// #151: the tier a claim asked for is a preference that places the
