@@ -174,7 +174,8 @@ Owner: "remove the containers api from stormblock", and "All of this has been wo
   release build; 12,930 shared legs, maps of 982,680 extents): 9.5 s in all, the
   longest wait 163 ms for the extent map, 1 ms for the slab registry. One sweep a
   leg, as forge1's engine does it, would be about 697 s there. 64 KiB slots and
-  file-backed slabs, so the lock holds are measured and not the copying.
+  file-backed slabs, so the lock holds are measured and not the copying. `sh check.sh`
+  ALL PASS at `173fbf52` (1,979 tests, runtime tests).
 - [ ] On forge1 or a test node: the mend with no `STUCK` lock line, a hand-over
   adopting post-boot devices, a second adopter refused; and what attached
   devices lose there without zero copy and batch I/O.
