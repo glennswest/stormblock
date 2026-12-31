@@ -22,11 +22,9 @@
 - **fix:** #880 a carried volume is read from a copy its record does not say is old, when there is one; the system drive's was always taken.
 - **test:** #880 four system legs: volumes with all, one or a copy of their extents on another leg are carried by an install and read back; without those legs the install is refused.
 
-### 2026-12-29 (#877)
-- **feat:** #877 container storage, `/api/v1/container-storage`: OCI images pulled by tag or digest into sealed volumes (layers shared by chain id, every digest and diff id checked), container roots as copy-on-write clones, data volumes (ext4, XFS), layers written from a tar and sealed, a running root committed to a new image, deletes that prune, sizes, usage. No overlayfs. `docs/container-storage.md`.
-- **feat:** #877 `[containers]`: `store`, a blank partition or a file that becomes the engine's slab at start, never one that holds something; `namespace`, `image_size`, `template`, `ca_files`.
-- **test:** #877 `ci-containers-verify.sh`: 100 roots of one image, a mounted root committed, a restart, over ublk in a QEMU guest; the times are in `docs/container-storage.md`.
-- **feat:** #877 the engine as a service of one machine (StormCOS Lite): `systemd/stormblock.service`, `deploy/lite/stormblock.toml`, `deploy/build-rpm.sh`.
+### 2026-12-30 (#891)
+- **BREAKING:** #891 the engine's container storage (#877, never in a release) is gone: `/api/v1/container-storage`, `[containers]`, the registry client. Container images on StormCOS Lite are goldens sbregistry makes, as on a stormcos node, and roots and volumes are ordinary clones of them. Templates, clones, seal and attach are unchanged.
+- **feat:** the engine as a service of one machine (StormCOS Lite): `systemd/stormblock.service`, `deploy/lite/stormblock.toml`, `deploy/build-rpm.sh`. Its drive is a `[[drives]]` entry, made a slab once with `stormblock slab format`.
 
 ### 2026-12-30 (#869)
 - **fix:** #869 a random write whose checksums are not in memory writes about one page of checksums, not all that the cache holds. Every overflow wrote every dirty page, one at a time, with all writers waiting: 92 % fewer 4 KiB random writes at depth 32 in a build VM's guest. Only with `[checksums] create`, and past about 64 GiB written at random.

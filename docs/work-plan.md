@@ -44,42 +44,13 @@ Cause: an install did not read the other legs' records (#700), and only a leg's 
 - [x] `sh check.sh` at `02c3361a`: run twice on fresh VMs. The new test passed both times. First run 1,980 of 1,982: `roots_cloned_while_the_legs_are_laid_leave_the_golden_whole` (a golden's slots let go) and `the_hosts_connected_to_a_volume_are_listed_while_they_are_connected` (`in_use` false just after an attach) failed. Second run 1,982 of 1,982. This change does not touch the code either one tests; filed as #884 and #885
 - [ ] forge1's next install (not to be asked for here): its console says what was carried
 
-## #877 container storage on Lite and StormKernel — 2026-12-29
+## #891 the in-engine container API removed (#877 withdrawn) — 2026-12-30
 
-**Owner, 2026-12-30: the in-engine container API is not to be extended.** "All of this has been working for a while in stormcos. Everything is a golden." Images, roots and PVCs on Lite use the stormcos pipeline as it stands: sbregistry's pushed image, a clone of the empty ext4 template, mkfs.ext4.rs / fio.ext4.rs, sealed as a golden, CoW clones. No second store or format path; ext4 only. stormblock keeps templates, clones, seal and attach.
+Owner: "remove the containers api from stormblock", and "All of this has been working for a while in stormcos. Everything is a golden." Images, roots and PVCs on Lite use the stormcos pipeline as it stands: sbregistry on the machine (stormblock-registry#321, stormcos-lite#104) makes ext4 goldens, runtimes take ordinary clones. No second store or format path. stormblock keeps templates, clones, seal and attach.
 
-**What is there already:** thin clones, tar unpack with whiteouts, sealing,
-blank templates, ublk attach, per-namespace quotas and usage.
-
-**Plan.**
-1. `src/http.rs`: request headers, response headers, an authenticated
-   streamed GET. `src/oci.rs`: references, manifests and indexes, registry
-   tokens, layers checked by digest and diff id while they stream
-   (gzip, zstd by `ruzstd`: pure Rust, no other new crate, plain tar).
-2. `src/mgmt/containers.rs` + `api/containers.rs`: `/api/v1/container-storage`.
-   A layer is a sealed volume cloned from its parent's (shared between images
-   by chain id), an image is its top layer and its config, a root is a clone
-   of it, a data volume a clone of a blank. Commit: the mounted filesystem
-   frozen, snapshotted, thawed, its journal replayed on the snapshot, sealed.
-   Records in `containers.json`; the volumes in a namespace of their own
-   (quota, usage).
-3. `[containers] store`: a partition or a file, formatted as a slab at start
-   only when it is blank, never exported raw. A service unit, a config, an RPM
-   recipe for Lite.
-4. Tests in `tests/it`, a guest test (100 roots of one image over ublk, clone
-   times, commit of a mounted root), `docs/container-storage.md`.
-
-**Decided here:** ublk, not NVMe/TCP loopback: StormKernel has no NVMe/TCP
-host (stormkernel-nvme#25), and its ublk side is stormkernel#579 and
-stormkernel-block#137. The blank ext4 is made once per node by the engine's own
-library, sealed, and cloned from then on: no mkfs per container.
-
-**Done (2026-12-29):** all of the plan, checked at `4c4f6cb2` (`check.sh`, 1,981
-tests); `ci-containers-verify.sh` at `347c0fe6`; both ublk guest tests at
-`dc0469c5`; the RPM recipe. **Open on #877:** the run on skboot1 with podman and
-stormpod, on Linux and StormKernel, which waits on their own projects.
-**Left out, filed:** #878 (an engine restart takes the devices), #879 (a
-layer's changes as a tar), #882 (the check at a commit).
+- [x] out: `src/oci.rs`, `mgmt/containers.rs`, `api/containers.rs`, `fs/freeze.rs`, `[containers]`, the request headers in `http.rs`, `CloneSpec.deferred`, `ruzstd`, their tests and docs
+- [x] kept: the Lite unit, config and package. `[containers] store` was also what made a Lite machine's slab: that is now `stormblock slab format` once and a `[[drives]]` entry
+- [ ] `sh check.sh`
 
 ## #869 per-block checksums (bit rot) — 2026-12-22
 

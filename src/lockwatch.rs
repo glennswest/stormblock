@@ -138,20 +138,6 @@ where
     }
 }
 
-/// `tokio::spawn` for work of a request that goes on when its caller hangs
-/// up (#877): in the request's name, its steps in the request's `api:` line.
-/// Its persists are made, never owed: a middleware that is gone pays nothing.
-pub fn spawn_whole<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    match ACTIVITY.try_with(|a| Activity { api: false, ..a.clone() }) {
-        Ok(a) => tokio::spawn(scope(a, fut)),
-        Err(_) => tokio::spawn(fut),
-    }
-}
-
 /// [`spawn_inheriting`] for work a request starts that changes the shared
 /// volume manager (#364): the task runs as a request, so its persists are
 /// owed rather than made under the manager's lock, and `pay` makes the owed

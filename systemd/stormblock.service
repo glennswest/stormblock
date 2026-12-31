@@ -1,10 +1,10 @@
-# StormBlock as a machine's container storage (#877): StormCOS Lite, on Linux
+# StormBlock as one machine's block storage: StormCOS Lite, on Linux
 # and on StormKernel. Started by rustysd or systemd. No target listens: the
 # API is on 127.0.0.1:9090 and volumes are local ublk devices.
 #
-# A stop takes the ublk devices with it: stop the containers first.
+# A stop takes the ublk devices with it: stop what uses them first.
 [Unit]
-Description=StormBlock container storage
+Description=StormBlock block storage engine
 Documentation=https://github.com/glennswest/stormblock
 After=local-fs.target
 

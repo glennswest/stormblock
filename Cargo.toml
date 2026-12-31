@@ -163,9 +163,6 @@ http-body-util = "0.1"
 # qcow2 clusters and VMDK grains are deflate/zlib; the Rust backend is
 # miniz_oxide + crc32fast, no C.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-# zstd container layers (#877): a decoder in Rust, no C. Its own frame check
-# is left out: every layer is checked by its sha256.
-ruzstd = { version = "0.8.2", default-features = false, features = ["std"] }
 crc32fast = "1"
 webpki-roots = "1"
 

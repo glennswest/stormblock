@@ -73,11 +73,3 @@ pin_cores = true
 # heartbeat_timeout_ms = 5000
 # tls_enabled = true                          # use HTTPS for inter-node RPCs
 # tls_ca_cert = "/etc/stormblock/ca.pem"      # CA cert for verifying peer nodes
-
-# Container images and roots as volumes (#877, docs/container-storage.md).
-# [containers]
-# store = "/dev/nvme0n1p4"       # a blank partition, or a file to be made
-# store_size = "200G"            # of a file; default: half of what is free
-# namespace = "containers"
-# image_size = "32G"             # thin
-# ca_files = ["/etc/pki/registry-ca.pem"]
