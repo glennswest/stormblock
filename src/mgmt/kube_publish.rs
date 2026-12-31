@@ -285,14 +285,15 @@ pub fn emit_replication_event(state: &Arc<AppState>, name: &str, kind: &str, rea
 
 /// Every object of `plural` on the apiserver, by name.
 pub(crate) async fn listed(state: &AppState, plural: &str) -> Result<BTreeMap<String, Value>, String> {
-    let v = call(state, "GET", &format!("{GROUP_PATH}/{plural}"), None).await.map_err(|(_, e)| e)?;
-    let mut out = BTreeMap::new();
-    for it in v["items"].as_array().into_iter().flatten() {
-        if let Some(n) = it["metadata"]["name"].as_str() {
-            out.insert(n.to_string(), it.clone());
-        }
-    }
-    Ok(out)
+    listed_at(state, &format!("{GROUP_PATH}/{plural}")).await.map_err(|(_, e)| e)
+}
+
+/// Every object of the collection at `path`, by name: all of its pages, or
+/// an error (#886).
+pub(crate) async fn listed_at(state: &AppState, path: &str) -> Result<BTreeMap<String, Value>, (u16, String)> {
+    let kube = state.kube_auth.as_ref().ok_or((0, "no apiserver configured".to_string()))?;
+    let items = kube.list(path).await?;
+    Ok(items.into_iter().filter_map(|it| it["metadata"]["name"].as_str().map(str::to_string).map(|n| (n, it))).collect())
 }
 
 /// Write one object: create it when missing, else merge-patch its labels,

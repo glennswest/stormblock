@@ -4,6 +4,10 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-31 (#886)
+- **fix:** #886 the engine reads every page of a list from the apiserver. It read the first alone (500 objects), so on a node with more volumes each pass tried to create the rest again (forge1: 17 failed creates a second), a spec change asked on one of them was never applied, and the object of a deleted volume stayed. A list that breaks off is an error, and nothing is created, changed or deleted by it.
+- **fix:** #886 past the first page a Replication was taken for deleted on the apiserver and stopped here, and a running RaidBench for gone and its scratch volume deleted; a Golden was never made, and a cluster Node was no peer.
+
 ### 2026-12-31 (#866)
 - **test:** #866 `ci-legs-mend-scale.sh`: the legs mend at forge1's size (12,930 shared legs, about a million mapped extents) with a waiter on each engine-wide lock. The longest wait was 163 ms, where forge1's old engine held the extent map 342 s.
 

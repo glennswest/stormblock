@@ -1,5 +1,13 @@
 # stormblock — work plan
 
+## #886 the apiserver's lists read whole — 2026-12-31
+
+- [x] `KubeAuth::list`: pages of 500 followed to the end; 410 begins again (3 times), any other failure, a body that is no list or a repeated token is an error
+- [x] its users: Volumes, Slabs, Replications, Goldens (`listed`), RaidBenches and RaidSets (`listed_at`), Nodes (`list_nodes`)
+- [x] test `objects_past_the_first_page_are_there`, the stand-in apiserver paging as rustkube does
+- [ ] `sh check.sh`
+- [ ] forge1 on a release with it: no `create 409` for volumes, about as many objects as volumes. Its first pass deletes the ~2,800 stale ones
+
 ## #874 NVMe/TCP under `crypto_profile = "china-sm"` — 2026-12-30
 
 No decision needed: sqlair's ADR 0013 (named by #822) settled algorithms, crates (RustCrypto) and wording (not a certified product).

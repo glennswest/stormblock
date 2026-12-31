@@ -397,21 +397,53 @@ impl KubeAuth {
     /// Node's name and its `InternalIP`s, as the apiserver lists them. The
     /// engine's own bearer must be allowed `list nodes`.
     pub async fn list_nodes(&self) -> Result<Vec<(String, Vec<String>)>, String> {
-        let t = self.target_blocking()?;
-        let url = format!("{}/api/v1/nodes", t.api_url);
-        let r = t
-            .client
-            .get(&url)
-            .bearer(t.own_token().as_deref())
-            .send()
-            .await
-            .map_err(|e| format!("{url}: {e}"))?;
-        let status = r.status();
-        let v: Value = r.json().await.map_err(|e| format!("{url}: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("{url} answered {status}: {}", v["message"].as_str().unwrap_or("")));
+        let items = self.list("/api/v1/nodes").await.map_err(|(_, e)| e)?;
+        Ok(nodes_of(&serde_json::json!({ "items": items })))
+    }
+
+    /// Every object of the collection at `path`, page by page (#886): the
+    /// whole list or an error, never part of one. An apiserver may answer a
+    /// list in pages whether or not a limit was asked (rustkube: 500), and
+    /// what is not in a list is created, or taken for deleted, by those who
+    /// read it. A list whose token has expired (410) is begun again. The
+    /// error is the HTTP status (0: no answer) and what was said.
+    pub async fn list(&self, path: &str) -> Result<Vec<Value>, (u16, String)> {
+        let mut begun = 0;
+        'whole: loop {
+            begun += 1;
+            let mut items: Vec<Value> = Vec::new();
+            let mut token = String::new();
+            loop {
+                let mut url = format!("{path}?limit={LIST_PAGE}");
+                if !token.is_empty() {
+                    // rustkube's is the storage key as it is, `/` and all.
+                    url.push_str(&format!("&continue={}", crate::mgmt::peers::urlencode(&token)));
+                }
+                let (code, v) = self.call("GET", &url, None).await.map_err(|e| (0, e))?;
+                if code == 410 && !token.is_empty() && begun < LIST_TRIES {
+                    tracing::debug!("kubernetes: the list of {path} expired after {} objects: begun again (#886)", items.len());
+                    continue 'whole;
+                }
+                if !(200..300).contains(&code) {
+                    let said = v["message"].as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                    return Err((code, format!("GET {path} answered {code}: {said} ({} objects read)", items.len())));
+                }
+                match v.get("items") {
+                    Some(Value::Array(page)) => items.extend(page.iter().cloned()),
+                    // What a Go server writes for an empty list.
+                    Some(Value::Null) => {}
+                    _ => return Err((code, format!("GET {path} answered {code} and no list"))),
+                }
+                let next = v["metadata"]["continue"].as_str().unwrap_or_default();
+                if next.is_empty() {
+                    return Ok(items);
+                }
+                if next == token {
+                    return Err((code, format!("GET {path}: the same page again after {} objects", items.len())));
+                }
+                token = next.to_string();
+            }
         }
-        Ok(nodes_of(&v))
     }
 
     /// One call to the apiserver with the engine's own bearer (#655: the
@@ -586,6 +618,11 @@ async fn access_review(
         Review::Denied(user, why)
     }
 }
+
+/// Objects asked for in one page of a list (#886).
+const LIST_PAGE: usize = 500;
+/// Times one list is begun before an expired token is an error.
+const LIST_TRIES: usize = 3;
 
 /// Each Node of a `NodeList`: its name and `InternalIP` addresses.
 pub fn nodes_of(list: &Value) -> Vec<(String, Vec<String>)> {

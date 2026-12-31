@@ -1644,7 +1644,8 @@ the apiserver and bearer it reviews callers with (`[management.kubernetes]`,
 or the cluster's record on a worker, #557). With none configured, nothing is
 published and the start says so.
 
-Every 15 s (`mgmt::kube_publish`):
+Every 15 s (`mgmt::kube_publish`), each list read page by page to its end
+(#886; one that breaks off is an error and changes nothing):
 - **NodeInstall** (#623). One object per node, named after it, whose
   `status` is the node's install record (`/api/v1/install/progress`, #616):
   `state`, `stage`, `steps`, each drive's state, format percent, ETA and last

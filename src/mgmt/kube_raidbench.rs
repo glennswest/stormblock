@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::mgmt::kube_publish::{call, Summary};
+use crate::mgmt::kube_publish::{call, listed_at, Summary};
 use crate::mgmt::AppState;
 use crate::volume::VolumeId;
 
@@ -76,20 +76,10 @@ pub fn on_device(path: &str, set_device: &str) -> bool {
     num.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn items(v: &Value) -> BTreeMap<String, Value> {
-    let mut out = BTreeMap::new();
-    for it in v["items"].as_array().into_iter().flatten() {
-        if let Some(n) = it["metadata"]["name"].as_str() {
-            out.insert(n.to_string(), it.clone());
-        }
-    }
-    out
-}
-
 /// One pass. A cluster without stormraid's CRDs (a 404) is no error.
 pub async fn pass(state: &Arc<AppState>, b: &mut Benches, s: &mut Summary) -> Result<(), String> {
-    let benches = match call(state, "GET", &format!("{GROUP_PATH}/raidbenches"), None).await {
-        Ok(v) => items(&v),
+    let benches = match listed_at(state, &format!("{GROUP_PATH}/raidbenches")).await {
+        Ok(v) => v,
         Err((404, _)) => BTreeMap::new(),
         Err((_, e)) => return Err(e),
     };
@@ -108,10 +98,7 @@ pub async fn pass(state: &Arc<AppState>, b: &mut Benches, s: &mut Summary) -> Re
     if wanted.is_empty() {
         return Ok(());
     }
-    let sets = match call(state, "GET", &format!("{GROUP_PATH}/raidsets"), None).await {
-        Ok(v) => items(&v),
-        Err((_, e)) => return Err(e),
-    };
+    let sets = listed_at(state, &format!("{GROUP_PATH}/raidsets")).await.map_err(|(_, e)| e)?;
     let node = state.local_node_name();
     for (name, bench) in wanted {
         let set_name = bench["spec"]["set"].as_str().unwrap_or_default();

@@ -528,7 +528,7 @@ pub async fn release(state: &AppState, peer: &str, volume: Uuid, host_nqn: &str,
     }
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {

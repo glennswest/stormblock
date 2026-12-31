@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::get,
     Json, Router,
@@ -43,9 +43,58 @@ fn not_found() -> (StatusCode, Json<Value>) {
     (StatusCode::NOT_FOUND, Json(json!({ "kind": "Status", "code": 404, "message": "not found" })))
 }
 
-async fn list(State(s): State<Store>, Path(plural): Path<String>) -> Json<Value> {
-    let items: Vec<Value> = s.lock().unwrap().iter().filter(|((p, _), _)| *p == plural).map(|(_, v)| v.clone()).collect();
-    Json(json!({ "kind": "List", "items": items }))
+/// What was asked of the stand-in, and what it is told to refuse (#886).
+#[derive(Default)]
+struct Asked {
+    /// Every request: its method and path with the query.
+    log: Mutex<Vec<String>>,
+    /// The next answers to a list's later pages of this plural: 410, 500.
+    refuse: Mutex<Vec<(String, u16)>>,
+}
+
+impl Asked {
+    /// How many requests of `method` since the last [`clear`](Self::clear)
+    /// whose path has `part` in it.
+    fn count(&self, method: &str, part: &str) -> usize {
+        self.log.lock().unwrap().iter().filter(|l| l.starts_with(method) && l.contains(part)).count()
+    }
+
+    fn clear(&self) {
+        self.log.lock().unwrap().clear();
+    }
+
+    fn refuse(&self, plural: &str, codes: &[u16]) {
+        *self.refuse.lock().unwrap() = codes.iter().map(|c| (plural.to_string(), *c)).collect();
+    }
+}
+
+/// A page of a list as rustkube gives it: 500 when no limit is asked, and a
+/// token that is the last object's storage key, slashes and all.
+async fn list(
+    State(s): State<Store>,
+    axum::Extension(asked): axum::Extension<Arc<Asked>>,
+    Path(plural): Path<String>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    let limit: usize = q.get("limit").map_or(500, |l| l.parse().unwrap());
+    let prefix = format!("/registry/{plural}+x/");
+    let after = q.get("continue").map(|c| c.strip_prefix(&prefix).expect("the token as it was given").to_string());
+    if after.is_some() {
+        let mut r = asked.refuse.lock().unwrap();
+        if r.first().is_some_and(|(p, _)| *p == plural) {
+            let code = r.remove(0).1;
+            return (StatusCode::from_u16(code).unwrap(), Json(json!({ "kind": "Status", "code": code, "message": "told to" })));
+        }
+    }
+    let g = s.lock().unwrap();
+    let mut left = g.iter().filter(|((p, n), _)| *p == plural && after.as_ref().is_none_or(|a| n > a));
+    let page: Vec<(&String, &Value)> = left.by_ref().take(limit).map(|((_, n), v)| (n, v)).collect();
+    let mut meta = json!({ "resourceVersion": "1" });
+    if left.next().is_some() {
+        meta["continue"] = json!(format!("{prefix}{}", page.last().unwrap().0));
+    }
+    let items: Vec<&Value> = page.iter().map(|(_, v)| *v).collect();
+    (StatusCode::OK, Json(json!({ "kind": "List", "metadata": meta, "items": items })))
 }
 
 async fn create(State(s): State<Store>, Path(plural): Path<String>, Json(mut body): Json<Value>) -> (StatusCode, Json<Value>) {
@@ -99,12 +148,26 @@ async fn delete_one(State(s): State<Store>, Path((plural, name)): Path<(String, 
 }
 
 async fn apiserver() -> (String, Store) {
+    let (url, store, _) = apiserver_asked().await;
+    (url, store)
+}
+
+async fn apiserver_asked() -> (String, Store, Arc<Asked>) {
+    let asked: Arc<Asked> = Arc::default();
+    let log = asked.clone();
     let store: Store = Arc::default();
     let g = "/apis/storage.storm.io/v1";
     let app = Router::new()
         .route(&format!("{g}/{{plural}}"), get(list).post(create))
         .route(&format!("{g}/{{plural}}/{{name}}"), get(get_one).patch(patch_main).delete(delete_one))
         .route(&format!("{g}/{{plural}}/{{name}}/status"), axum::routing::patch(patch_status))
+        // stormraid's group: only its benches, and only read here.
+        .route("/apis/storage.storm.io/v1alpha1/{plural}", get(list))
+        .layer(axum::Extension(asked.clone()))
+        .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            log.log.lock().unwrap().push(format!("{} {}", req.method(), req.uri()));
+            next.run(req)
+        }))
         .with_state(store.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -112,7 +175,7 @@ async fn apiserver() -> (String, Store) {
         axum::serve(listener, app).await.unwrap();
     });
     common::wait_for_listener(addr).await;
-    (format!("http://{addr}"), store)
+    (format!("http://{addr}"), store, asked)
 }
 
 async fn setup(dir: &TempDir, api_url: &str) -> Arc<AppState> {
@@ -403,4 +466,89 @@ async fn a_golden_asked_on_the_apiserver_is_made_and_its_files_read() {
     assert_eq!((s.applied, s.refused), (0, 0), "a failure as it stands is not asked again: {s:?}");
     let goldens = stormblock::mgmt::goldens::load(&state);
     assert_eq!(goldens.len(), 1, "nothing else was made: {goldens:?}");
+}
+
+/// #886 (forge1: 6,926 Volume objects in pages of 500, 17 failed creates a
+/// second): what is past the first page is there. Nothing is created twice,
+/// a spec asked there is applied, a stale object there is deleted, and
+/// neither a replication nor a bench's scratch volume is taken for deleted.
+/// A list read in part changes nothing.
+#[tokio::test]
+async fn objects_past_the_first_page_are_there() {
+    let (api, store, asked) = apiserver_asked().await;
+    let dir = TempDir::new().unwrap();
+    let state = setup(&dir, &api).await;
+    // 1,150 of another node's before this node's in every list: `0-…` sorts
+    // before a uuid, and before `z…`.
+    for plural in ["volumes", "replications", "raidbenches"] {
+        for i in 0..1150 {
+            let name = format!("0-{i:04}");
+            put(&store, plural, &name, json!({ "metadata": { "name": name, "labels": { "storm.io/node": "server8" } }, "spec": {} }));
+        }
+    }
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(state.volume_manager.lock().await.create_volume_any(&format!("v{i}"), 4 << 20).await.unwrap());
+    }
+    // A bench at work, and its scratch volume here.
+    let scratch = state.volume_manager.lock().await.create_volume_any("raidbench-zz", 4 << 20).await.unwrap();
+    put(&store, "raidbenches", "zz", json!({ "metadata": { "name": "zz" }, "spec": { "set": "s" }, "status": { "phase": "Running" } }));
+    put(&store, "replications", "zz", json!({
+        "metadata": { "name": "zz", "labels": { "storm.io/node": "forge1" } },
+        "spec": { "from": { "engine": "http://127.0.0.1:1" }, "what": ["goldens"], "mode": "once" },
+    }));
+    let mut p = Publisher::new();
+    let s = pass(&state, &mut p).await.unwrap();
+    assert_eq!((s.created, s.applied), (5, 1), "four volumes and the slab; the replication: {s:?}");
+    assert_eq!(asked.count("GET", "/v1/volumes?"), 3, "three pages");
+    assert!(stormblock::mgmt::replication::get(&state, "zz").is_some());
+
+    // Again: everything is found where it is.
+    asked.clear();
+    let s = pass(&state, &mut p).await.unwrap();
+    assert_eq!((s.created, s.deleted), (0, 0), "{s:?}");
+    assert_eq!(asked.count("POST", "/v1/volumes"), 0, "no create to be refused");
+    assert_eq!(asked.count("GET", "/v1/volumes/"), 0, "and nothing read one by one");
+    assert!(stormblock::mgmt::replication::get(&state, "zz").is_some(), "past the page is not deleted");
+    assert!(state.volume_manager.lock().await.get_volume_handle(&scratch).is_some(), "the bench still writes to it");
+
+    // A size asked, and an object of a volume that is gone, both past the
+    // second page. First the list breaks off, then expires for good: an
+    // error, and nothing changed.
+    let name = ids[2].0.to_string();
+    let gone = "ffffffff-0000-4000-8000-000000000000";
+    let mut stale = obj(&store, "volumes", &name).unwrap();
+    stale["metadata"]["name"] = json!(gone);
+    put(&store, "volumes", gone, stale);
+    set_spec(&store, "volumes", &name, "sizeBytes", json!(64u64 << 20));
+    for (codes, why) in [(&[500][..], "500"), (&[410, 410, 410][..], "410")] {
+        asked.clear();
+        asked.refuse("volumes", codes);
+        let e = pass(&state, &mut p).await.unwrap_err();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(asked.count("POST", "/apis/") + asked.count("PATCH", "/apis/") + asked.count("DELETE", "/apis/"), 0, "a part of a list changes nothing");
+        assert!(obj(&store, "volumes", gone).is_some());
+    }
+    // A bench list that breaks off keeps the scratch volume too.
+    asked.refuse("raidbenches", &[500]);
+    let s = pass(&state, &mut p).await.unwrap();
+    assert!(asked.refuse.lock().unwrap().is_empty(), "it was asked");
+    assert!(state.volume_manager.lock().await.get_volume_handle(&scratch).is_some());
+    // That pass read the volumes whole and did the work.
+    assert_eq!((s.applied, s.deleted, s.created), (1, 1, 0), "{s:?}");
+    assert!(obj(&store, "volumes", gone).is_none(), "the stale object is gone");
+    let v = obj(&store, "volumes", &name).unwrap();
+    assert_eq!(v["status"]["capacityBytes"], 64u64 << 20, "{v}");
+    // Expired once: begun again.
+    asked.refuse("volumes", &[410]);
+    asked.clear();
+    let s = pass(&state, &mut p).await.unwrap();
+    assert_eq!((s.created, s.deleted, s.applied), (0, 0, 0), "{s:?}");
+    assert_eq!(asked.count("GET", "/v1/volumes?"), 5, "one page and the refusal, then the three");
+    assert_eq!(store.lock().unwrap().keys().filter(|(pl, n)| pl == "volumes" && n.starts_with("0-")).count(), 1150, "another node's are left");
+
+    // The bench ended: its scratch volume goes.
+    store.lock().unwrap().get_mut(&("raidbenches".to_string(), "zz".to_string())).unwrap()["status"]["phase"] = json!("Succeeded");
+    pass(&state, &mut p).await.unwrap();
+    assert!(state.volume_manager.lock().await.get_volume_handle(&scratch).is_none());
 }
