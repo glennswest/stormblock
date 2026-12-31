@@ -50,6 +50,7 @@ Owner: "remove the containers api from stormblock", and "All of this has been wo
 - [x] out: `src/oci.rs`, `mgmt/containers.rs`, `api/containers.rs`, `fs/freeze.rs`, `[containers]`, the request headers in `http.rs`, `CloneSpec.deferred`, `ruzstd`, their tests and docs
 - [x] kept: the Lite unit, config and package. `[containers] store` was also what made a Lite machine's slab: that is now `stormblock slab format` once and a `[[drives]]` entry
 - [x] `sh check.sh` ALL PASS at `4601c2bb` (1,971 tests, runtime tests)
+- #879, #882, #889 closed as not planned: each asked for more of the API. #889's need (original names, tags, sizes) is on stormblock-registry#321, and stormrun#6 names the interfaces to use.
 
 ## #869 per-block checksums (bit rot) — 2026-12-22
 
