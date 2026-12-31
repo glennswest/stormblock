@@ -2309,8 +2309,12 @@ the release is written, explicitly, and travels with the clone:
   clone/data/logs; compose-release.py's slab_volume() passes it; after forge's
   engine is ≥ 24.39.0 (compose/slab refuses unknown fields)
 - [x] stage: v24.39.0 (5b2c36fe), build 18591f1d6849
-- [ ] held `--after stormcos#1455` (registered 2026-11-20); then shipped with
+- [x] held `--after stormcos#1455` (registered 2026-11-20); then shipped with
   `api:/apis/storage.storm.io/v1/volumes ~ "storm.io/owner-kind":"Service"`
+- [x] 2026-12-30: stormcos#1455 on main (`00c64c4`), 73 volumes name their owner; all 73 meet
+  this engine's rules. The newest release, 14.30, was composed before it (`2fa3522`).
+- [ ] live proof, by `stormcentral shipped`: a pve install of the first release with it shows
+  a `Volume` labelled `storm.io/owner-kind=Service`
 - Owner's stormd#75 answer (A/B/C) still open; A and B need this, C is not harmed.
 - No uid: stage knows no Service object, and Owner's rule is absent, not guessed.
 
