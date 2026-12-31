@@ -48,7 +48,8 @@ fn not_found() -> (StatusCode, Json<Value>) {
 struct Asked {
     /// Every request: its method and path with the query.
     log: Mutex<Vec<String>>,
-    /// The next answers to a list's later pages of this plural: 410, 500.
+    /// The next answers to a list's later pages of this plural: 410, 403 (a
+    /// 5xx is asked again by the client and is no failure).
     refuse: Mutex<Vec<(String, u16)>>,
 }
 
@@ -521,7 +522,7 @@ async fn objects_past_the_first_page_are_there() {
     stale["metadata"]["name"] = json!(gone);
     put(&store, "volumes", gone, stale);
     set_spec(&store, "volumes", &name, "sizeBytes", json!(64u64 << 20));
-    for (codes, why) in [(&[500][..], "500"), (&[410, 410, 410][..], "410")] {
+    for (codes, why) in [(&[403][..], "403"), (&[410, 410, 410][..], "410")] {
         asked.clear();
         asked.refuse("volumes", codes);
         let e = pass(&state, &mut p).await.unwrap_err();
@@ -530,7 +531,7 @@ async fn objects_past_the_first_page_are_there() {
         assert!(obj(&store, "volumes", gone).is_some());
     }
     // A bench list that breaks off keeps the scratch volume too.
-    asked.refuse("raidbenches", &[500]);
+    asked.refuse("raidbenches", &[403]);
     let s = pass(&state, &mut p).await.unwrap();
     assert!(asked.refuse.lock().unwrap().is_empty(), "it was asked");
     assert!(state.volume_manager.lock().await.get_volume_handle(&scratch).is_some());
