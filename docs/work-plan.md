@@ -7,7 +7,8 @@ Cause: stormcentral makes a media golden with a plain `POST /volumes` (4096), wr
 - [x] a clone or copy of a sealed GPT disk goes by the record (`VolumeManager::present_as`, `Lba::authored`); a pull from a peer too. The golden itself is not changed: the target reads the size at each command.
 - [x] test `a_clone_of_a_sealed_disk_is_presented_at_the_block_its_gpt_was_laid_in`
 - [x] `sh check.sh` ALL PASS at `a1473b7d` (1,990 tests, runtime tests)
-- [ ] forge1 on an engine with it; server1 boots `golden-stormkernel-8c9d6940d1041855`
+- [x] golden `golden-stormblock-2d38772da28a` (main at `5b142ec`)
+- [ ] with the master (`wait-hardware`): forge1 on an engine with it; server1 boots `golden-stormkernel-8c9d6940d1041855`
 
 ## #873 NVMe/TCP under `crypto_profile = "fips"` — 2026-12-29
 
@@ -50,7 +51,7 @@ Owner: "remove the containers api from stormblock", and "All of this has been wo
 
 - [x] out: `src/oci.rs`, `mgmt/containers.rs`, `api/containers.rs`, `fs/freeze.rs`, `[containers]`, the request headers in `http.rs`, `CloneSpec.deferred`, `ruzstd`, their tests and docs
 - [x] kept: the Lite unit, config and package. `[containers] store` was also what made a Lite machine's slab: that is now `stormblock slab format` once and a `[[drives]]` entry
-- [ ] `sh check.sh`
+- [x] `sh check.sh` ALL PASS at `4601c2bb` (1,971 tests, runtime tests)
 
 ## #869 per-block checksums (bit rot) — 2026-12-22
 
