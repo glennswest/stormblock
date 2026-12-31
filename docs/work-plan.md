@@ -1,5 +1,15 @@
 # stormblock — work plan
 
+## #874 NVMe/TCP under `crypto_profile = "china-sm"` — 2026-12-30
+
+No decision needed: sqlair's ADR 0013 (named by #822) settled algorithms, crates (RustCrypto) and wording (not a certified product).
+
+- [x] `psk.rs`: `HASH_SM3`, `StormSM3TLSkey-1:` keys, the `StormSM3v1` identity; `auth.rs` untouched, so SM3 cannot be asked for by DH-HMAC-CHAP
+- [x] `sm.rs` (SM4-GCM, curveSM2), `tls.rs`: the PSK's hash decides suite and groups
+- [x] `access.rs`: TLS alone under the profile, each profile its own kind of key, no DH-HMAC-CHAP, no firmware boot; `refuses_nvme()` answers for `fips` only
+- [x] keys issued and enrolled by profile; docs, README, CHANGELOG
+- [ ] `sh check.sh` and `ci-nvme-sm-verify.sh` (Tongsuo)
+
 ## #890 a 512 boot golden served at 4096: not the engine's — 2026-12-30
 
 Owner, 2026-12-31: "stormcos has been working fine. I talked about the stormkernel driver change." No engine change. The stormkernel golden is laid at 4096 like every stormcos disk, and stormkernel's boot path accounts for a 512 device (stormkernel#1384); the VM side is stormcentral#2669.

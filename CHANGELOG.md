@@ -4,6 +4,10 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-30 (#874)
+- **feat:** #874 NVMe/TCP under `[management] crypto_profile = "china-sm"`: TLS 1.3 with `TLS_SM4_GCM_SM3` and curveSM2 (RFC 8998) for every connection, where it was refused. Between engines only: the TLS key is this engine's own format (`StormSM3TLSkey-1:`), NVMe/TCP having none for SM3. It is the host's only proof (DH-HMAC-CHAP is SHA-2 alone, so refused), and firmware boot is refused. The national algorithms, not a certified product.
+- **test:** #874 `ci-nvme-sm-verify.sh`: the handshake against Tongsuo's `openssl`, as client and as server.
+
 ### 2026-12-29 (#883)
 - **fix:** #883 a volume the node booted with is grown to its filesystem, by `spec.grow` and by `spec.sizeBytes`. The engine knew an adopted boot device by its path only, so the volume grew, every 5 minutes under a policy, and its ublk device and ext4 stayed as they were.
 - **fix:** #883 a volume whose device cannot be told the new size is not grown: `409`, reason `DeviceCannotFollow`, also in `status.growBlocked`. The REST resize tells the device too, which it never did, and a `/v1` expand no longer answers 200 over a device that stayed.
