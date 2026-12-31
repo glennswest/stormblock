@@ -8,7 +8,7 @@ No decision needed: sqlair's ADR 0013 (named by #822) settled algorithms, crates
 - [x] `sm.rs` (SM4-GCM, curveSM2), `tls.rs`: the PSK's hash decides suite and groups
 - [x] `access.rs`: TLS alone under the profile, each profile its own kind of key, no DH-HMAC-CHAP, no firmware boot; `refuses_nvme()` answers for `fips` only
 - [x] keys issued and enrolled by profile; docs, README, CHANGELOG
-- [ ] `sh check.sh` and `ci-nvme-sm-verify.sh` (Tongsuo)
+- [x] `sh check.sh` ALL PASS at `bf9e906e` (1,979 tests, runtime tests); `ci-nvme-sm-verify.sh` ALL PASS at `9cfe5292` (Tongsuo 8.5.0 as client, client after a retry, server); only that script changed between
 
 ## #890 a 512 boot golden served at 4096: not the engine's — 2026-12-30
 
