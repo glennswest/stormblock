@@ -2315,7 +2315,7 @@ the release is written, explicitly, and travels with the clone:
   this engine's rules. The newest release, 14.30, was composed before it (`2fa3522`).
 - [ ] live proof, by `stormcentral shipped`: a pve install of the first release with it shows
   a `Volume` labelled `storm.io/owner-kind=Service`
-- Owner's stormd#75 answer (A/B/C) still open; A and B need this, C is not harmed.
+- stormd#75: the owner answered B (2026-11-20): owner at creation is stormblock's, as built here.
 - No uid: stage knows no Service object, and Owner's rule is absent, not guessed.
 
 ## #664 — a way to mark an fstemplate broken (2026-11-20) — CLOSED, obsolete
