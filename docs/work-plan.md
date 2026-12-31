@@ -170,6 +170,11 @@ Owner: "remove the containers api from stormblock", and "All of this has been wo
   22/22 at `11ca3faa`; `ci-ublk-qd-verify.sh` 50/50 there. Not covered: the legs
   mend at forge1's scale (a unit test with 600 extents only).
 - [x] `sh check.sh` at `7f52bf5b`: 1,961/1,961 and the runtime tests.
+- [x] 2026-12-31: the mend at forge1's size, `ci-legs-mend-scale.sh` at `7a424ca6` (a build VM,
+  release build; 12,930 shared legs, maps of 982,680 extents): 9.5 s in all, the
+  longest wait 163 ms for the extent map, 1 ms for the slab registry. One sweep a
+  leg, as forge1's engine does it, would be about 697 s there. 64 KiB slots and
+  file-backed slabs, so the lock holds are measured and not the copying.
 - [ ] On forge1 or a test node: the mend with no `STUCK` lock line, a hand-over
   adopting post-boot devices, a second adopter refused; and what attached
   devices lose there without zero copy and batch I/O.

@@ -4,6 +4,9 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-31 (#866)
+- **test:** #866 `ci-legs-mend-scale.sh`: the legs mend at forge1's size (12,930 shared legs, about a million mapped extents) with a waiter on each engine-wide lock. The longest wait was 163 ms, where forge1's old engine held the extent map 342 s.
+
 ### 2026-12-30 (#874)
 - **feat:** #874 NVMe/TCP under `[management] crypto_profile = "china-sm"`: TLS 1.3 with `TLS_SM4_GCM_SM3` and curveSM2 (RFC 8998) for every connection, where it was refused. Between engines only: the TLS key is this engine's own format (`StormSM3TLSkey-1:`), NVMe/TCP having none for SM3. It is the host's only proof (DH-HMAC-CHAP is SHA-2 alone, so refused), and firmware boot is refused. The national algorithms, not a certified product.
 - **test:** #874 `ci-nvme-sm-verify.sh`: the handshake against Tongsuo's `openssl`, as client and as server.
