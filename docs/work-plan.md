@@ -8,7 +8,7 @@ Cause: stormcentral makes a media golden with a plain `POST /volumes` (4096), wr
 - [x] test `a_clone_of_a_sealed_disk_is_presented_at_the_block_its_gpt_was_laid_in`
 - [x] `sh check.sh` ALL PASS at `a1473b7d` (1,990 tests, runtime tests)
 - [x] golden `golden-stormblock-2d38772da28a` (main at `5b142ec`)
-- [ ] with the master (`wait-hardware`): forge1 on an engine with it; server1 boots `golden-stormkernel-8c9d6940d1041855`
+- Owner, 2026-12-31: stormcos disks are 4096 and match; the image was the odd one. stormkernel#169 lays its golden at 4096. This stays as a guard: no rollout or boot is asked for. It closes with the next release; no machine has booted through it.
 
 ## #873 NVMe/TCP under `crypto_profile = "fips"` — 2026-12-29
 
