@@ -528,11 +528,6 @@ golden is. A medium imported before this is still 4096: import it again.
 disk image, imported and cloned, mount over NVMe/TCP and read back, and the
 ISO at 4096 is refused.
 
-A golden made without an import (a plain volume, the image written into it,
-sealed) is recorded at 4096. The seal records what its GPT was laid at, and
-a clone of it is presented at 512 when that is 512 (#890), as is a copy
-pulled from a peer. The golden's own `lba` still says 4096.
-
 **What is inside is found and read** (#147). After the bytes are written and
 before the golden is sealed, the import finds every XFS and ext2/3/4
 filesystem the image carries: the volume itself, or each GPT partition. It

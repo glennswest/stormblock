@@ -4,10 +4,6 @@
 
 <!-- New unreleased changes go here -->
 
-### 2026-12-30 (#890)
-- **fix:** #890 a clone of a sealed disk image is presented at the block its GPT was laid in. A golden written into a plain volume and sealed is recorded at 4096, so a boot claim served a 512-byte-sector image at 4096: no GPT at LBA 1, and server1 fell through to its own disk. The seal already recorded what the GPT was laid at; clones, boot claims and pulls from a peer now go by it. Goldens already sealed need nothing done.
-- **fix:** #890 a clone copied into another role's slab keeps its source's 512; it came out at 4096.
-
 ### 2026-12-29 (#883)
 - **fix:** #883 a volume the node booted with is grown to its filesystem, by `spec.grow` and by `spec.sizeBytes`. The engine knew an adopted boot device by its path only, so the volume grew, every 5 minutes under a policy, and its ublk device and ext4 stayed as they were.
 - **fix:** #883 a volume whose device cannot be told the new size is not grown: `409`, reason `DeviceCannotFollow`, also in `status.growBlocked`. The REST resize tells the device too, which it never did, and a `/v1` expand no longer answers 200 over a device that stayed.
