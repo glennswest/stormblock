@@ -895,7 +895,9 @@ async fn attach_info(state: &Arc<AppState>, volume: VolumeId, to: AttachFor<'_>)
                 crate::mgmt::nvme_creds::check_host_nqn(nqn)?;
                 state.nvme_creds.issue(nqn, w, (w != Default::default()).then_some(volume.0))
             }
-            _ => Ok(Default::default()),
+            AttachFor::Boothost { .. } => crate::mgmt::nvme_creds::firmware(state).map(|()| Default::default()),
+            // A host enrolled here opens it with the key it has.
+            AttachFor::Unnamed => Ok(Default::default()),
         });
         let keys = match keys {
             Ok(k) => k,

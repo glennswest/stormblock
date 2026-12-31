@@ -208,7 +208,13 @@ impl NvmeCreds {
             let s = self.store.lock().unwrap_or_else(|e| e.into_inner());
             s.hosts.get(host).cloned()
         };
-        let missing = |r: &Record| (want.dhchap && r.dhchap_secret.is_none()) || (want.tls && r.tls_psk.is_none());
+        let profile = self.live.rules().profile;
+        // A key of a kind the profile does not use is no key: a host from
+        // before the profile changed is given another.
+        let usable = |r: &Record| {
+            r.tls_psk.as_deref().is_some_and(|s| TlsKey::parse(s).is_ok_and(|k| profile.takes(&k)))
+        };
+        let missing = |r: &Record| (want.dhchap && r.dhchap_secret.is_none()) || (want.tls && !usable(r));
         let settled = match &have {
             None => want == Want::default(),
             Some(r) if r.enrolled => {
@@ -230,8 +236,8 @@ impl NvmeCreds {
                 if want.dhchap && r.dhchap_secret.is_none() {
                     r.dhchap_secret = Some(DhchapKey::generate().to_secret());
                 }
-                if want.tls && r.tls_psk.is_none() {
-                    r.tls_psk = Some(TlsKey::generate().to_secret());
+                if want.tls && !usable(r) {
+                    r.tls_psk = Some(profile.new_tls_key().to_secret());
                 }
                 r.exports.extend(export);
                 self.live.set(host, r.credential(host));
@@ -241,7 +247,9 @@ impl NvmeCreds {
         if rec.enrolled {
             return Ok(Keys::default());
         }
-        Ok(Keys { dhchap_secret: rec.dhchap_secret, tls_psk: rec.tls_psk })
+        // Nor is a secret the profile has no use for handed out.
+        let dhchap_secret = rec.dhchap_secret.filter(|_| profile.refuses_dhchap().is_none());
+        Ok(Keys { dhchap_secret, tls_psk: rec.tls_psk })
     }
 
     /// An export or a claim is gone, or (`None`) the host table serves this
@@ -276,7 +284,7 @@ impl NvmeCreds {
         self.change(|s| {
             let r = s.hosts.entry(host.to_string()).or_default();
             r.dhchap_secret = want.dhchap.then(|| DhchapKey::generate().to_secret());
-            r.tls_psk = want.tls.then(|| TlsKey::generate().to_secret());
+            r.tls_psk = want.tls.then(|| self.live.rules().profile.new_tls_key().to_secret());
             (r.enrolled, r.created_at) = (true, now());
             self.live.set(host, r.credential(host));
             Ok(Keys { dhchap_secret: r.dhchap_secret.clone(), tls_psk: r.tls_psk.clone() })
@@ -368,7 +376,19 @@ pub fn wanted(state: &AppState, want: Want) -> Result<Want, String> {
     if let Some(why) = r.profile.refuses_nvme() {
         return Err(why.to_string());
     }
-    Ok(Want { dhchap: want.dhchap || r.require_dhchap, tls: want.tls || r.require_tls })
+    let dhchap = want.dhchap || r.require_dhchap;
+    if let Some(why) = r.profile.refuses_dhchap().filter(|_| dhchap) {
+        return Err(why.to_string());
+    }
+    Ok(Want { dhchap, tls: want.tls || r.require_tls || r.profile.tls_only() })
+}
+
+/// Whether a volume may be served to a machine's firmware, which has no key.
+pub fn firmware(state: &AppState) -> Result<(), String> {
+    match state.nvme_creds.live().rules().profile.refuses_firmware() {
+        Some(why) => Err(why.to_string()),
+        None => Ok(()),
+    }
 }
 
 /// Whether `s` is an NQN a host may present.
@@ -390,8 +410,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 #[serde(deny_unknown_fields)]
 struct EnrolRequest {
     host_nqn: String,
-    #[serde(default = "yes")]
-    dhchap: bool,
+    /// Unset: yes, where the crypto profile has it.
+    dhchap: Option<bool>,
     #[serde(default = "yes")]
     tls: bool,
 }
@@ -439,13 +459,18 @@ async fn enrol(State(state): State<Arc<AppState>>, Json(req): Json<EnrolRequest>
     if let Err(e) = check_host_nqn(host) {
         return ApiError::bad_request(e);
     }
-    if !req.dhchap && !req.tls {
+    let no_dhchap = state.nvme_creds.live().rules().profile.refuses_dhchap();
+    if let (Some(true), Some(why)) = (req.dhchap, no_dhchap) {
+        return ApiError::bad_request(why.to_string());
+    }
+    let dhchap = req.dhchap.unwrap_or(no_dhchap.is_none());
+    if !dhchap && !req.tls {
         return ApiError::bad_request("an enrolment makes a dhchap secret, a tls key, or both".to_string());
     }
-    match state.nvme_creds.enrol(host, Want { dhchap: req.dhchap, tls: req.tls }) {
+    match state.nvme_creds.enrol(host, Want { dhchap, tls: req.tls }) {
         Ok(k) => {
             super::nvme_hosts::rekey(&state, host, k.dhchap_secret.as_deref()).await;
-            tracing::info!("nvme host {host} enrolled (dhchap {}, tls {})", req.dhchap, req.tls);
+            tracing::info!("nvme host {host} enrolled (dhchap {dhchap}, tls {})", req.tls);
             (
                 StatusCode::CREATED,
                 Json(json!({ "host_nqn": host, "dhchap_secret": k.dhchap_secret, "tls_psk": k.tls_psk })),
@@ -504,6 +529,23 @@ mod tests {
         c.enrol(H, Want { dhchap: true, tls: false }).unwrap();
         assert!(c.issue(H, BOTH, None).is_err(), "a key it was never given is not made behind its back");
         assert!(c.forget(H).unwrap() && c.live().get(H).is_none());
+    }
+
+    #[test]
+    fn a_host_from_before_china_sm_is_given_a_key_of_its_kind() {
+        let c = NvmeCreds::load(None);
+        let old = c.issue(H, BOTH, None).unwrap();
+        c.set_rules(Rules { profile: CryptoProfile::ChinaSm, ..Default::default() });
+        let tls = Want { dhchap: false, tls: true };
+        let new = c.issue(H, tls, None).unwrap();
+        assert!(TlsKey::parse(new.tls_psk.as_deref().unwrap()).unwrap().is_sm());
+        assert!(new.tls_psk != old.tls_psk && new.dhchap_secret.is_none());
+        assert_eq!(c.issue(H, tls, None).unwrap(), new, "and keeps it");
+        let e = c.enrol(H, tls).unwrap();
+        assert!(e.tls_psk.unwrap().starts_with("StormSM3TLSkey-1:"));
+        // Back under the default, an enrolled host's is not made behind its back.
+        c.set_rules(Rules::default());
+        assert!(c.issue(H, tls, None).is_err());
     }
 
     #[test]

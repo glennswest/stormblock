@@ -53,6 +53,13 @@ sha2 = "0.10"
 # Ed25519 pallet signatures, signed and verified on the host (#378). Already
 # compiled for rustls; a direct dependency adds no crate.
 ring = "0.17"
+# NVMe/TCP's TLS under `crypto_profile = "china-sm"` (#874): SM4-GCM and the
+# curveSM2 exchange, which `ring` has not. Pure Rust. SM3 is
+# stormblock-nvmeof's. aes-gcm is its GCM alone: no AES comes with it.
+sm2 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+sm4 = "0.6"
+aes-gcm = { version = "0.11", default-features = false }
+elliptic-curve = { version = "0.14", default-features = false, features = ["ecdh", "getrandom", "sec1"] }
 hex = "0.4"
 hyper = "1"
 tower = "0.5"

@@ -21,6 +21,8 @@ cli = ["dep:clap", "dep:tracing-subscriber"]
 tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
 tracing = "0.1"
 sha2 = "0.10"
+# `crypto_profile = "china-sm"` (#874).
+sm3 = { version = "0.5", default-features = false }
 rand = "0.8"
 base64 = "0.22"
 crc32fast = "1"

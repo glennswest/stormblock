@@ -527,10 +527,10 @@ impl Conn {
     ) -> io::Result<Self> {
         let (nqn, host_nqn) = (spec.nqn.as_str(), spec.effective_host_nqn());
         let refused = |why: String| io::Error::new(io::ErrorKind::PermissionDenied, why);
-        if let Some(why) = crate::target::nvmeof::access::initiator_profile().refuses_nvme() {
-            return Err(refused(why.to_string()));
-        }
-        let psk = match spec.effective_tls().map_err(refused)? {
+        let profile = crate::target::nvmeof::access::initiator_profile();
+        let tls_key = spec.effective_tls().map_err(refused)?;
+        profile.check_initiator(tls_key.as_ref()).map_err(refused)?;
+        let psk = match tls_key {
             Some(k) => Some(
                 k.psk(host_nqn, nqn).ok_or_else(|| refused(format!("{host_nqn} and {nqn} are too long for a TLS PSK")))?,
             ),
@@ -569,6 +569,9 @@ impl Conn {
         bounded("handshake", conn.ic_handshake()).await?;
         let dw0 = bounded("connect command", conn.fabric_connect_as(nqn, host_nqn, qid)).await?;
         if dw0 & crate::target::nvmeof::CONNECT_AUTHREQ_ATR != 0 {
+            if let Some(why) = profile.refuses_dhchap() {
+                return Err(refused(format!("{nqn} asks for DH-HMAC-CHAP: {why}")));
+            }
             let key = spec.effective_dhchap().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,

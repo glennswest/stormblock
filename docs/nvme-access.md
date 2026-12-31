@@ -278,13 +278,52 @@ curl -X POST http://node:9090/api/v1/nvme-hosts -d '{"host_nqn":"nqn.2014-08…"
 | profile | NVMe/TCP |
 |---|---|
 | `default` | as above |
+| `china-sm` | TLS 1.3 with `TLS_SM4_GCM_SM3` for every connection, between engines only (#874) |
 | `fips` | refused: `ring` is not a validated module (#873) |
-| `china-sm` | refused: there is no SM2/SM3/SM4 suite here (#874) |
 
 Refused means every NVMe/TCP attach, claim and connection, as target and as
 initiator, firmware's boot included (the owner's decision on #822). A
-deployment under either profile uses local volumes until its transport is
-built.
+deployment under `fips` uses local volumes until its transport is built.
+
+### `china-sm`
+
+**`china-sm` uses the national algorithms. It is not a certified product**, and
+nothing should call it one: certification is of a product, by a test centre.
+RFC 8998 is informational; TLCP (GB/T 38636) is another protocol and is not
+spoken here.
+
+- **On the wire:** TLS 1.3, `TLS_SM4_GCM_SM3` (0x00C6), a PSK with an ephemeral
+  curveSM2 exchange, HKDF and HMAC on SM3. No other suite or group is offered
+  or taken, and nothing is in the clear: discovery and firmware's subsystems
+  included. There is no certificate, so no SM2 signature.
+- **The key** is a format of this engine's, because NVMe/TCP defines its PSKs
+  for SHA-256 and SHA-384 alone: `StormSM3TLSkey-1:<base64(key ‖ crc32)>:`, 32
+  random bytes. The PSK is derived as NVMe's is, with SM3, and its identity
+  reads `StormSM3v1 <host NQN> <subsystem NQN> <digest>`. **Only this engine
+  speaks it, as target and as initiator**: no Linux host, VMM or firmware
+  attaches over NVMe/TCP under this profile.
+- **The TLS key is the host's only proof.** DH-HMAC-CHAP is defined for SHA-2
+  alone, so it is neither asked nor answered: `"dhchap": true` on an attach
+  or an enrolment is refused, `[nvmeof] require_dhchap = true` stops the
+  engine from starting, and an enrolment leaves the secret out. Every attach
+  for a host is given a TLS key without asking.
+- **Firmware boot is refused.** Firmware can hold no key, so a boot claim is
+  answered with no address. Machines boot from a local disk.
+- **Both ends run the profile.** The key's kind decides the cryptography, and
+  each profile takes its own kind alone, so engines of different profiles do
+  not connect. An initiator with no configuration of its own takes it from
+  `STORMBLOCK_CRYPTO_PROFILE`.
+- **Changing a node's profile:** connections already made go on until they
+  close; restart the engine. A host whose key is of the other kind gets a new
+  one at its next attach; an enrolled host is enrolled again.
+- **SM4 is slower than AES here**: it is a table in software (RustCrypto's
+  `sm4`), with no use of the CPU's SM4 instructions, and its timing depends on
+  the data to whoever shares the CPU's cache.
+
+SM4-GCM is checked against RFC 8998's vector, SM3 against GB/T 32905's, the
+key's derivation against the `openssl` command's HMAC-SM3, and the handshake
+against Tongsuo's `openssl`, as client and as server
+(`ci-nvme-sm-verify.sh`).
 
 ## Checked with the Linux kernel as initiator
 

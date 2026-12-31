@@ -1073,11 +1073,85 @@ async fn a_profile_without_a_transport_refuses_every_attach() {
     let dir = TempDir::new().unwrap();
     let n = node(&dir, false).await;
     let (_, a) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1, "tls": true})).await;
-    for profile in [CryptoProfile::Fips, CryptoProfile::ChinaSm] {
+    {
+        let profile = CryptoProfile::Fips;
         n.state.nvme_creds.set_rules(Rules { profile, ..Default::default() });
         assert!(NvmeofDevice::connect(&spec_of(n.nvme, &a)).await.is_err());
         let (st, e) = attach(&n, n.clone_b, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1, "tls": true})).await;
         assert!(st >= 400 && e.to_string().contains(profile.as_str()), "{st} {e}");
         assert!(stormblock::mgmt::nvme_hosts::attach_for_boothost(&n.state, "b", &[], n.clone_b).await.is_err());
     }
+}
+
+/// `china-sm` (#874): an attach and a block read between two engines over
+/// TLS_SM4_GCM_SM3, and nothing by any other way in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn china_sm_attaches_and_reads_over_an_sm_suite_alone() {
+    use stormblock::target::nvmeof::access::{set_initiator_profile, CryptoProfile, Rules};
+    use stormblock::target::nvmeof::psk::TlsKey;
+    let dir = TempDir::new().unwrap();
+    let n = node(&dir, true).await;
+    // From before: a host with keys of the default profile.
+    let (_, before) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1, "dhchap": true, "tls": true})).await;
+    let old = spec_of(n.nvme, &before);
+    NvmeofDevice::connect(&old).await.expect("under the default profile");
+
+    n.state.nvme_creds.set_rules(Rules { profile: CryptoProfile::ChinaSm, ..Default::default() });
+    // This process's initiator is the other engine's: still the default's.
+    assert!(NvmeofDevice::connect(&old).await.is_err(), "the target takes AES no more");
+    set_initiator_profile(CryptoProfile::ChinaSm);
+    let e = NvmeofDevice::connect(&old).await.err().unwrap().to_string();
+    assert!(e.contains("china-sm"), "the initiator does not offer it either: {e}");
+
+    // Every attach for a host is given an SM key, asked for or not.
+    let (st, a) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1})).await;
+    assert_eq!(st, 200, "{a}");
+    assert!(a["tls_psk"].as_str().unwrap().starts_with("StormSM3TLSkey-1:"), "{a}");
+    assert!(a["dhchap_secret"].is_null(), "{a}");
+    let words = b"the volume's own words";
+    let mut block = words.repeat(187);
+    block.resize(4096, b'.');
+    let (at, seen) = tap(n.nvme).await;
+    let dev = NvmeofDevice::connect(&spec_of(at, &a)).await.unwrap();
+    dev.write(0, &block).await.unwrap();
+    let mut got = vec![0u8; 4096];
+    dev.read(0, &mut got).await.unwrap();
+    assert!(got == block);
+    let seen = seen.lock().unwrap().clone();
+    assert!(!holds(&seen, words), "the wire shows the block");
+    // The ServerHello's suite, 0x00C6, after its version, random and empty
+    // session id, and curveSM2 (41) with a 65-byte share.
+    let hello = seen.windows(6).position(|w| w[0] == 2 && w[1] == 0 && w[4..6] == [3, 3]).expect("a ServerHello");
+    assert_eq!(seen[hello + 39..hello + 41], [0x00, 0xC6]);
+    assert!(holds(&seen, &[0, 51, 0, 69, 0, 41, 0, 65, 4]));
+
+    // No way round it: in the clear, another key, DH-HMAC-CHAP, firmware.
+    let mut s = spec_of(n.nvme, &a);
+    s.tls = None;
+    assert!(NvmeofDevice::connect(&s).await.is_err());
+    s.tls = Some(TlsKey::generate_sm());
+    assert!(NvmeofDevice::connect(&s).await.is_err());
+    for sub in [a["nqn"].as_str().unwrap(), SHARED, "nqn.2014-08.org.nvmexpress.discovery"] {
+        let mut i = NvmeofInitiator::connect(n.nvme).await.unwrap();
+        i.ic_handshake().await.unwrap();
+        if let Ok((_, status)) = i.fabric_connect_raw(sub, H1, 0).await {
+            assert_ne!(status, 0, "{sub} in the clear");
+        }
+    }
+    let (st, e) = attach(&n, n.clone_b, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H2, "dhchap": true})).await;
+    assert!(st >= 400 && e.to_string().contains("china-sm"), "{st} {e}");
+    let e = stormblock::mgmt::nvme_hosts::attach_for_boothost(&n.state, "b", &[], n.clone_b).await.unwrap_err();
+    assert!(e.contains("firmware"), "{e}");
+
+    // Enrolment makes what the profile has.
+    let c = reqwest::Client::new();
+    let url = format!("{}/api/v1/nvme-hosts", n.api);
+    let r = c.post(&url).json(&serde_json::json!({"host_nqn": H2})).send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let k: serde_json::Value = r.json().await.unwrap();
+    assert!(k["dhchap_secret"].is_null() && k["tls_psk"].as_str().unwrap().starts_with("StormSM3TLSkey-1:"), "{k}");
+    let r = c.post(&url).json(&serde_json::json!({"host_nqn": H2, "dhchap": true})).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    let v: serde_json::Value = c.get(&url).send().await.unwrap().json().await.unwrap();
+    assert!(v["refused"].is_null() && v["crypto_profile"] == "china-sm", "{v}");
 }

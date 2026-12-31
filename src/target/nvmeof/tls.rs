@@ -3,12 +3,16 @@
 //!
 //! NVMe/TCP authenticates TLS with a PSK, never a certificate, and rustls
 //! has no external PSK. So the part of TLS 1.3 this transport uses is here,
-//! on `ring`'s primitives, and nothing more:
+//! on `ring`'s primitives (and [`super::sm`]'s for the last suite), and
+//! nothing more:
 //!
 //! - `psk_dhe_ke` only: a PSK with an ephemeral X25519, P-256 or P-384
 //!   exchange. A key that leaks later does not open what was captured.
 //! - `TLS_AES_128_GCM_SHA256` or `TLS_AES_256_GCM_SHA384`, whichever the
 //!   PSK's hash says.
+//! - `TLS_SM4_GCM_SM3` with curveSM2, and nothing else, for an SM key (#874,
+//!   RFC 8998): the PSK's hash decides the suite and the groups, so neither
+//!   kind of key can be talked into the other's cryptography.
 //! - No certificates, no TLS 1.2, no 0-RTT, no tickets, no resumption.
 //!
 //! The identity the client sends names the host and the subsystem
@@ -26,12 +30,12 @@ use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
 use ring::{aead, agreement, rand::SecureRandom, rand::SystemRandom};
-use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
-use super::auth::{ct_eq, hash_len, hmac, HASH_SHA384};
-use super::psk::TlsPsk;
+use super::auth::{ct_eq, HASH_SHA384};
+use super::psk::{tls_digest, tls_hash_len, tls_hmac, TlsPsk, HASH_SM3};
+use super::sm;
 
 /// How long a handshake may take.
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -159,19 +163,15 @@ fn peer_alert(body: &[u8]) -> io::Error {
 // ---------------------------------------------------------------- key schedule
 
 fn mac(hash: u8, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-    hmac(hash, key, parts).expect("a TLS PSK's hash is SHA-256 or SHA-384")
+    tls_hmac(hash, key, parts).expect("a TLS PSK's hash is one of TLS's")
 }
 
 fn digest_len(hash: u8) -> usize {
-    hash_len(hash).expect("a TLS PSK's hash is SHA-256 or SHA-384")
+    tls_hash_len(hash).expect("a TLS PSK's hash is one of TLS's")
 }
 
 fn digest(hash: u8, data: &[u8]) -> Vec<u8> {
-    if hash == HASH_SHA384 {
-        sha2::Sha384::digest(data).to_vec()
-    } else {
-        sha2::Sha256::digest(data).to_vec()
-    }
+    tls_digest(hash, data).expect("a TLS PSK's hash is one of TLS's")
 }
 
 /// HKDF-Expand-Label (RFC 8446 §7.1). Every output here fits the hash's
@@ -243,20 +243,39 @@ impl Schedule {
 
 // ---------------------------------------------------------------- records
 
+/// A record cipher.
+// The default's key stays inline: boxing it would cost every record a hop.
+#[allow(clippy::large_enum_variant)]
+enum Cipher {
+    Aes(aead::LessSafeKey),
+    Sm4(Box<sm::Sm4Gcm>),
+}
+
+/// Every suite here has a 16-byte tag.
+const TAG_LEN: usize = sm::TAG_LEN;
+
 /// One direction's keys.
 struct Traffic {
     hash: u8,
     secret: Vec<u8>,
-    key: aead::LessSafeKey,
+    key: Cipher,
     iv: [u8; 12],
     seq: u64,
 }
 
 impl Traffic {
     fn new(hash: u8, secret: Vec<u8>) -> Self {
-        let alg = if hash == HASH_SHA384 { &aead::AES_256_GCM } else { &aead::AES_128_GCM };
-        let key = expand_label(hash, &secret, "key", &[], alg.key_len());
-        let key = aead::LessSafeKey::new(aead::UnboundKey::new(alg, &key).expect("the key is the cipher's length"));
+        let key = if hash == HASH_SM3 {
+            let mut key = [0u8; sm::KEY_LEN];
+            key.copy_from_slice(&expand_label(hash, &secret, "key", &[], sm::KEY_LEN));
+            Cipher::Sm4(Box::new(sm::Sm4Gcm::new(&key)))
+        } else {
+            let alg = if hash == HASH_SHA384 { &aead::AES_256_GCM } else { &aead::AES_128_GCM };
+            let key = expand_label(hash, &secret, "key", &[], alg.key_len());
+            Cipher::Aes(aead::LessSafeKey::new(
+                aead::UnboundKey::new(alg, &key).expect("the key is the cipher's length"),
+            ))
+        };
         let mut iv = [0u8; 12];
         iv.copy_from_slice(&expand_label(hash, &secret, "iv", &[], 12));
         Traffic { hash, secret, key, iv, seq: 0 }
@@ -268,7 +287,7 @@ impl Traffic {
         *self = Traffic::new(self.hash, next);
     }
 
-    fn nonce(&mut self) -> aead::Nonce {
+    fn nonce(&mut self) -> [u8; 12] {
         let mut n = self.iv;
         for (b, s) in n[4..].iter_mut().zip(self.seq.to_be_bytes()) {
             *b ^= s;
@@ -276,7 +295,7 @@ impl Traffic {
         // Never wraps: a sender rekeys at 2^24, and 2^64 records of a peer
         // that does not is more than any connection carries.
         self.seq += 1;
-        aead::Nonce::assume_unique_for_key(n)
+        n
     }
 
     /// Append one record to `out`: `fill` appends its content.
@@ -285,25 +304,37 @@ impl Traffic {
         out.extend_from_slice(&[0; RECORD_HEADER]);
         fill(out);
         out.push(kind);
-        let len = out.len() - at - RECORD_HEADER + self.key.algorithm().tag_len();
+        let len = out.len() - at - RECORD_HEADER + TAG_LEN;
         let header = [CT_DATA, 3, 3, (len >> 8) as u8, len as u8];
         out[at..at + RECORD_HEADER].copy_from_slice(&header);
         let nonce = self.nonce();
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce, aead::Aad::from(header), &mut out[at + RECORD_HEADER..])
-            .map_err(|_| io::Error::other("TLS: a record did not encrypt"))?;
-        out.extend_from_slice(tag.as_ref());
+        let body = &mut out[at + RECORD_HEADER..];
+        let failed = || io::Error::other("TLS: a record did not encrypt");
+        match &self.key {
+            Cipher::Aes(k) => {
+                let nonce = aead::Nonce::assume_unique_for_key(nonce);
+                let tag =
+                    k.seal_in_place_separate_tag(nonce, aead::Aad::from(header), body).map_err(|_| failed())?;
+                out.extend_from_slice(tag.as_ref());
+            }
+            Cipher::Sm4(k) => {
+                let tag = k.seal(nonce, &header, body).ok_or_else(failed)?;
+                out.extend_from_slice(&tag);
+            }
+        }
         Ok(())
     }
 
     /// Decrypt one record in place; its content type and length.
     fn open(&mut self, header: [u8; RECORD_HEADER], body: &mut [u8]) -> Result<(u8, usize), Stop> {
         let nonce = self.nonce();
-        let plain = self
-            .key
-            .open_in_place(nonce, aead::Aad::from(header), body)
-            .map_err(|_| Stop::new(Alert::BadRecordMac, "a record failed its authentication"))?;
+        let plain = match &self.key {
+            Cipher::Aes(k) => {
+                k.open_in_place(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(header), body).ok()
+            }
+            Cipher::Sm4(k) => k.open(nonce, &header, body),
+        };
+        let plain = plain.ok_or_else(|| Stop::new(Alert::BadRecordMac, "a record failed its authentication"))?;
         // The content type is the last byte that is not padding.
         let Some(end) = plain.iter().rposition(|b| *b != 0) else {
             return Err(Stop::new(Alert::UnexpectedMessage, "a record with no content type"));
@@ -495,12 +526,42 @@ fn handshake_message(kind: u8, body: &[u8]) -> Vec<u8> {
 }
 
 fn suite_of(hash: u8) -> u16 {
-    if hash == HASH_SHA384 { 0x1302 } else { 0x1301 }
+    match hash {
+        HASH_SM3 => 0x00C6,
+        HASH_SHA384 => 0x1302,
+        _ => 0x1301,
+    }
 }
 
-/// The groups this side takes, the first preferred.
-static GROUPS: [(u16, &agreement::Algorithm); 3] =
-    [(0x001D, &agreement::X25519), (0x0017, &agreement::ECDH_P256), (0x0018, &agreement::ECDH_P384)];
+/// A key exchange group.
+#[derive(Clone, Copy)]
+enum Group {
+    Ring(&'static agreement::Algorithm),
+    Sm2,
+}
+
+/// This side's half of an exchange.
+enum Ephemeral {
+    Ring(agreement::EphemeralPrivateKey, &'static agreement::Algorithm),
+    Sm2(sm::Exchange),
+}
+
+static GROUPS: [(u16, Group); 3] = [
+    (0x001D, Group::Ring(&agreement::X25519)),
+    (0x0017, Group::Ring(&agreement::ECDH_P256)),
+    (0x0018, Group::Ring(&agreement::ECDH_P384)),
+];
+/// curveSM2.
+static SM_GROUPS: [(u16, Group); 1] = [(0x0029, Group::Sm2)];
+
+/// The groups this side takes with a PSK of `hash`, the first preferred.
+fn groups(hash: u8) -> &'static [(u16, Group)] {
+    if hash == HASH_SM3 { &SM_GROUPS } else { &GROUPS }
+}
+
+fn group_names(hash: u8) -> &'static str {
+    if hash == HASH_SM3 { "no curveSM2" } else { "none of X25519, P-256 and P-384" }
+}
 
 fn random32() -> io::Result<[u8; 32]> {
     let mut r = [0u8; 32];
@@ -508,17 +569,30 @@ fn random32() -> io::Result<[u8; 32]> {
     Ok(r)
 }
 
-/// An ephemeral key of `alg`, and the public half to send.
-fn ephemeral(alg: &'static agreement::Algorithm) -> io::Result<(agreement::EphemeralPrivateKey, Vec<u8>)> {
+/// An ephemeral key of `group`, and the public half to send.
+fn ephemeral(group: Group) -> io::Result<(Ephemeral, Vec<u8>)> {
+    let alg = match group {
+        Group::Ring(alg) => alg,
+        Group::Sm2 => {
+            let key = sm::Exchange::generate()?;
+            let public = key.public();
+            return Ok((Ephemeral::Sm2(key), public));
+        }
+    };
     let key = agreement::EphemeralPrivateKey::generate(alg, &SystemRandom::new())
         .map_err(|_| io::Error::other("no ephemeral key"))?;
     let public = key.compute_public_key().map_err(|_| io::Error::other("no ephemeral key"))?.as_ref().to_vec();
-    Ok((key, public))
+    Ok((Ephemeral::Ring(key, alg), public))
 }
 
-fn agree(key: agreement::EphemeralPrivateKey, alg: &'static agreement::Algorithm, peer: &[u8]) -> Hs<Vec<u8>> {
-    agreement::agree_ephemeral(key, &agreement::UnparsedPublicKey::new(alg, peer), |s| s.to_vec())
-        .map_err(|_| Stop::new(Alert::IllegalParameter, "the peer's key share is not a valid public key"))
+fn agree(key: Ephemeral, peer: &[u8]) -> Hs<Vec<u8>> {
+    let shared = match key {
+        Ephemeral::Ring(key, alg) => {
+            agreement::agree_ephemeral(key, &agreement::UnparsedPublicKey::new(alg, peer), |s| s.to_vec()).ok()
+        }
+        Ephemeral::Sm2(key) => key.agree(peer),
+    };
+    shared.ok_or_else(|| Stop::new(Alert::IllegalParameter, "the peer's key share is not a valid public key"))
 }
 
 /// What a server reads in a ClientHello.
@@ -690,11 +764,12 @@ where
     let (mut index, mut who, mut psk) = choose_psk(&hello, &msg, |_| Vec::new(), lookup)?;
     let mut transcript = Vec::new();
 
-    let shared_group = |h: &ClientHello<'_>| GROUPS.iter().find(|(g, _)| h.shares.iter().any(|(s, _)| s == g));
+    let ours = groups(psk.hash);
+    let shared_group = |h: &ClientHello<'_>| ours.iter().find(|(g, _)| h.shares.iter().any(|(s, _)| s == g));
     if shared_group(&hello).is_none() {
         // No share of a group we take: ask for one, once.
-        let Some((group, _)) = GROUPS.iter().find(|(g, _)| hello.groups.contains(g)) else {
-            return Err(Stop::new(Alert::HandshakeFailure, "the client takes none of X25519, P-256 and P-384"));
+        let Some((group, _)) = ours.iter().find(|(g, _)| hello.groups.contains(g)) else {
+            return Err(Stop::new(Alert::HandshakeFailure, format!("the client takes {}", group_names(psk.hash))));
         };
         let retry = server_hello(&HRR_RANDOM, hello.session_id, psk.hash, *group, &[], 0);
         transcript = message_hash(psk.hash, &msg);
@@ -708,12 +783,12 @@ where
             return Err(Stop::new(Alert::IllegalParameter, "the second ClientHello is not the one asked for"));
         }
     }
-    let Some((group, alg)) = shared_group(&hello) else {
+    let Some((group, kind)) = shared_group(&hello) else {
         return Err(Stop::new(Alert::IllegalParameter, "no key share"));
     };
     let peer = hello.shares.iter().find(|(g, _)| g == group).map(|(_, s)| *s).unwrap_or_default();
-    let (key, public) = ephemeral(alg)?;
-    let shared = agree(key, alg, peer)?;
+    let (key, public) = ephemeral(*kind)?;
+    let shared = agree(key, peer)?;
     let answer = server_hello(&random32()?, hello.session_id, psk.hash, *group, &public, index as u16);
     transcript.extend_from_slice(&msg);
     transcript.extend_from_slice(&answer);
@@ -806,9 +881,9 @@ where
 {
     let mut keys = Vec::new();
     let mut shares = Vec::new();
-    for (group, alg) in GROUPS {
-        let (key, public) = ephemeral(alg)?;
-        keys.push((group, alg, key));
+    for (group, kind) in groups(psk.hash).iter().copied() {
+        let (key, public) = ephemeral(kind)?;
+        keys.push((group, key));
         shares.push((group, public));
     }
     let mut transcript = client_hello(psk, &random32()?, &shares);
@@ -819,7 +894,7 @@ where
     let mut c = Cur(&msg[4..]);
     c.u16()?;
     if c.take(32)? == HRR_RANDOM {
-        return Err(Stop::new(Alert::HandshakeFailure, "the target takes none of X25519, P-256 and P-384"));
+        return Err(Stop::new(Alert::HandshakeFailure, format!("the target takes {}", group_names(psk.hash))));
     }
     c.vec8()?;
     let suite = c.u16()?;
@@ -846,11 +921,11 @@ where
         return Err(Stop::new(Alert::IllegalParameter, "the target chose a cipher that was not offered"));
     }
     let (group, peer) = share.ok_or_else(|| Stop::new(Alert::MissingExtension, "the ServerHello has no key_share"))?;
-    let Some(i) = keys.iter().position(|(g, _, _)| *g == group) else {
+    let Some(i) = keys.iter().position(|(g, _)| *g == group) else {
         return Err(Stop::new(Alert::IllegalParameter, "the target chose a group that was not offered"));
     };
-    let (_, alg, key) = keys.swap_remove(i);
-    let shared = agree(key, alg, peer)?;
+    let (_, key) = keys.swap_remove(i);
+    let shared = agree(key, peer)?;
     transcript.extend_from_slice(&msg);
 
     let keys = Schedule::new(psk, &shared, &transcript);
@@ -1204,10 +1279,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_suites_carry_data_both_ways() {
+    async fn every_suite_carries_data_both_ways() {
         // 48 bytes of key: SHA-384 and AES-256.
         let long = "NVMeTLSkey-1:02:VRLbtnN9AQb2WXW3c9+wEf/DRLz0QuLdbYvEhwtdWwP/w0S89ELi3W2LxIcLXVsDn8kXZQ==:";
-        for key in [TlsKey::generate(), TlsKey::parse(long).unwrap()] {
+        for key in [TlsKey::generate(), TlsKey::parse(long).unwrap(), TlsKey::generate_sm()] {
             let (c, s) = pair(key.psk(HOST, SUB).unwrap(), key.clone()).await;
             let ((mut cr, mut cw), (who, mut sr, mut sw)) = (c.unwrap(), s.unwrap());
             assert_eq!(who, HOST);
@@ -1247,9 +1322,39 @@ mod tests {
         assert!(c.err().unwrap().to_string().contains("unknown_psk_identity"));
     }
 
+    /// A key of one kind opens nothing with the other's cryptography, even
+    /// from a client that gives the right identity and key for it.
+    #[tokio::test]
+    async fn neither_kind_of_key_takes_the_others_suite() {
+        for (key, other) in [(TlsKey::generate_sm(), HASH_SHA256), (TlsKey::generate(), HASH_SM3)] {
+            let mut psk = key.psk(HOST, SUB).unwrap();
+            psk.hash = other;
+            let (c, s) = pair(psk, key).await;
+            assert!(c.is_err() && s.is_err());
+        }
+        // The suite right and the group not: refused, not negotiated.
+        let key = TlsKey::generate_sm();
+        let psk = key.psk(HOST, SUB).unwrap();
+        let (_, x25519) = ephemeral(GROUPS[0].1).unwrap();
+        let hello = client_hello(&psk, &[7; 32], &[(GROUPS[0].0, x25519)]);
+        let (a, b) = tokio::io::duplex(64 << 10);
+        let (br, bw) = tokio::io::split(b);
+        let (_ar, mut aw) = tokio::io::split(a);
+        let mut record = vec![CT_HANDSHAKE, 3, 3];
+        push_vec16(&mut record, &hello);
+        aw.write_all(&record).await.unwrap();
+        let e = accept(br, bw, keys(&key)).await.err().unwrap();
+        assert!(e.to_string().contains("curveSM2"), "{e}");
+    }
+
     #[tokio::test]
     async fn keys_change_under_way() {
-        let key = TlsKey::generate();
+        for key in [TlsKey::generate(), TlsKey::generate_sm()] {
+            keys_change(key).await;
+        }
+    }
+
+    async fn keys_change(key: TlsKey) {
         let (c, s) = pair(key.psk(HOST, SUB).unwrap(), key).await;
         let ((mut cr, mut cw), (_, mut sr, mut sw)) = (c.unwrap(), s.unwrap());
         let mut b = [0u8; 4];
@@ -1278,14 +1383,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_changed_record_is_refused() {
-        let key = TlsKey::generate();
-        let (c, s) = pair(key.psk(HOST, SUB).unwrap(), key).await;
-        let ((_cr, mut cw), (_, mut sr, _sw)) = (c.unwrap(), s.unwrap());
-        cw.encrypt(&[io::IoSlice::new(b"data")]).unwrap();
-        let n = cw.out.len();
-        cw.out[n - 1] ^= 1;
-        cw.flush().await.unwrap();
-        assert_eq!(sr.read(&mut [0u8; 8]).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        for key in [TlsKey::generate(), TlsKey::generate_sm()] {
+            let (c, s) = pair(key.psk(HOST, SUB).unwrap(), key).await;
+            let ((_cr, mut cw), (_, mut sr, _sw)) = (c.unwrap(), s.unwrap());
+            cw.encrypt(&[io::IoSlice::new(b"data")]).unwrap();
+            let n = cw.out.len();
+            cw.out[n - 1] ^= 1;
+            cw.flush().await.unwrap();
+            assert_eq!(sr.read(&mut [0u8; 8]).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     /// Any bytes at all: an error, never a panic.
@@ -1295,7 +1401,7 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(822);
         let key = TlsKey::generate();
         let psk = key.psk(HOST, SUB).unwrap();
-        let shares: Vec<(u16, Vec<u8>)> = GROUPS.iter().map(|(g, a)| (*g, ephemeral(a).unwrap().1)).collect();
+        let shares: Vec<(u16, Vec<u8>)> = GROUPS.iter().map(|(g, a)| (*g, ephemeral(*a).unwrap().1)).collect();
         let good = client_hello(&psk, &[7; 32], &shares);
         assert!(parse_client_hello(&good).is_ok());
         for n in 4..good.len() {
@@ -1386,5 +1492,88 @@ mod tests {
         let mut got = [0u8; 13];
         r.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"from openssl\n");
+    }
+
+    /// `psk` as the session file OpenSSL's `-psk_session` reads: the only way
+    /// to give its command line an external PSK that is not SHA-256's.
+    fn session_file(psk: &TlsPsk) -> String {
+        use base64::Engine;
+        let mut body = vec![2, 1, 1, 2, 2, 3, 4, 4, 2]; // version 1, TLS 1.3, the cipher
+        body.extend_from_slice(&suite_of(psk.hash).to_be_bytes());
+        body.extend_from_slice(&[4, 0, 4, psk.psk.len() as u8]); // no session id, the PSK
+        body.extend_from_slice(&psk.psk);
+        let mut der = vec![0x30, body.len() as u8];
+        der.extend_from_slice(&body);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect();
+        format!("-----BEGIN SSL SESSION PARAMETERS-----\n{}\n-----END SSL SESSION PARAMETERS-----\n", lines.join("\n"))
+    }
+
+    /// The other implementation of RFC 8998: Tongsuo's `openssl` command
+    /// (`STORMBLOCK_TONGSUO`, its path; `ci-nvme-sm-verify.sh` builds it), as
+    /// the client, by its own share and by a HelloRetryRequest, and as the
+    /// server.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tongsuo_agrees() {
+        use std::process::Stdio;
+        let Some(tool) = std::env::var_os("STORMBLOCK_TONGSUO") else {
+            eprintln!("SKIPPED: no STORMBLOCK_TONGSUO");
+            return;
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("psk.pem");
+        let key = TlsKey::generate_sm();
+        let psk = key.psk(HOST, SUB).unwrap();
+        std::fs::write(&file, session_file(&psk)).unwrap();
+        let command = |args: &[&str]| {
+            let mut c = tokio::process::Command::new(&tool);
+            c.args(args)
+                .args(["-quiet", "-tls1_3", "-ciphersuites", "TLS_SM4_GCM_SM3", "-psk_identity", &psk.identity])
+                .arg("-psk_session")
+                .arg(&file)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true);
+            c.spawn().unwrap()
+        };
+        for groups in ["curveSM2", "X25519:curveSM2"] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = l.local_addr().unwrap().to_string();
+            let mut child = command(&["s_client", "-connect", &at, "-groups", groups]);
+            let (r, w) = l.accept().await.unwrap().0.into_split();
+            let (_, mut r, mut w) = accept(r, w, keys(&key)).await.unwrap_or_else(|e| panic!("{groups}: {e}"));
+            w.write_all(b"from the target\n").await.unwrap();
+            w.flush().await.unwrap();
+            child.stdin.as_mut().unwrap().write_all(b"from tongsuo\n").await.unwrap();
+            let mut got = [0u8; 13];
+            r.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"from tongsuo\n");
+            let mut got = [0u8; 16];
+            child.stdout.as_mut().unwrap().read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"from the target\n");
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let mut child = command(&["s_server", "-nocert", "-accept", &port, "-groups", "curveSM2"]);
+        let mut stream = None;
+        for _ in 0..100 {
+            match tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+        let (r, w) = stream.expect("s_server listens").into_split();
+        let (mut r, mut w) = connect(r, w, &psk).await.unwrap();
+        w.write_all(b"from the host\n").await.unwrap();
+        w.flush().await.unwrap();
+        let mut got = [0u8; 14];
+        child.stdout.as_mut().unwrap().read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"from the host\n");
+        child.stdin.as_mut().unwrap().write_all(b"from tongsuo\n").await.unwrap();
+        let mut got = [0u8; 13];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"from tongsuo\n");
     }
 }

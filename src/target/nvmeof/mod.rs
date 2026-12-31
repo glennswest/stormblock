@@ -10,6 +10,7 @@ pub mod admin;
 pub mod io;
 pub mod ana;
 pub mod nsid;
+pub mod sm;
 pub mod tls;
 
 use std::collections::HashMap;

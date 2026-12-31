@@ -669,8 +669,10 @@ pub struct ManagementConfig {
     /// only: remove it when that count stops.
     pub tls_mode: Option<String>,
     /// The cryptography this deployment may use (#822): `default`, `fips` or
-    /// `china-sm`. NVMe/TCP runs under `default` alone; under the others this
-    /// engine's targets and initiators refuse every connection.
+    /// `china-sm`. Under `china-sm` NVMe/TCP is TLS 1.3 with
+    /// `TLS_SM4_GCM_SM3` alone, between engines (#874): the national
+    /// algorithms, not a certified product. Under `fips` this engine's targets
+    /// and initiators refuse every connection (#873).
     #[serde(default)]
     pub crypto_profile: crate::target::nvmeof::access::CryptoProfile,
     /// The node CA (PEM) a client certificate is verified against (#203).
@@ -1358,6 +1360,12 @@ impl StormBlockConfig {
             );
             crate::target::nvmeof::set_default_cntlid_range(lo, hi);
             tracing::info!("NVMe controller IDs {lo}..={hi}");
+        }
+        if let Some(why) = config.management.crypto_profile.refuses_dhchap() {
+            anyhow::ensure!(
+                !config.nvmeof.as_ref().is_some_and(|n| n.require_dhchap),
+                "{path}: [nvmeof] require_dhchap = true, and {why}"
+            );
         }
         crate::mgmt::nvme_creds::set_profile(config.management.crypto_profile);
         Ok(config)

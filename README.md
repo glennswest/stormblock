@@ -425,7 +425,7 @@ set only in the file ran a target with no authentication. Now:
 | `STORMBLOCK_STORAGE_INTERFACE` | the storage network's interfaces, comma-separated, before `[storage] interface(s)` (#85, #90). A process with no configuration (a CLI command, `boot-local` in the initramfs) binds its NVMe/TCP paths to them | one network |
 | `STORMBLOCK_CLAIM_GRACE_SECS` | how long a superseded boot clone is kept | `600` |
 | `STORMBLOCK_DHCHAP_SECRET` | the DH-HMAC-CHAP secret (`DHHC-1:…`) the engine's NVMe/TCP initiator answers with when a target asks and the drive was given none (`dhchap_secret`, #213) (#210) | no secret: a target that requires one refuses |
-| `STORMBLOCK_NVME_TLS_KEY` | the TLS PSK (`NVMeTLSkey-1:…`) the engine's NVMe/TCP initiator opens every connection with when the drive was given none (`tls_psk`, #822); one that does not parse is an error | in the clear |
+| `STORMBLOCK_NVME_TLS_KEY` | the TLS PSK (`NVMeTLSkey-1:…`, under `china-sm` `StormSM3TLSkey-1:…`) the engine's NVMe/TCP initiator opens every connection with when the drive was given none (`tls_psk`, #822); one that does not parse is an error | in the clear |
 | `STORMBLOCK_CRYPTO_PROFILE` | the initiator's `[management] crypto_profile` where there is no configuration (#822); a word that is not a profile refuses NVMe/TCP | `default` |
 | `STORMBLOCK_NVME_TCP_IO_TIMEOUT_SECS` | how long one NVMe/TCP command (or connect) of the engine's initiator may take before the connection is dropped and the command fails (#358) | `30`, like Linux's `nvme_core.io_timeout` |
 | `STORMBLOCK_HOST_NQN` | host NQN the NVMe/TCP initiator connects as | `nqn.2024.io.stormblock:initiator`; when `boot-local` claims a fresh clone to resume a flow-over, `nqn.2026-09.lo.storm:host-<tag>` |
@@ -539,7 +539,8 @@ where the drives are the engine's pool). Who may connect
 `require_dhchap` (`false`) and `require_tls` (`false`): a host without the key
 is refused, firmware's boot excepted (#822); `boothost_host_nqn`
 (`nqn.2026-09.lo.storm:host-{name}`). `[management] crypto_profile`
-(`default`; `fips` and `china-sm` refuse NVMe/TCP).
+(`default`; `china-sm`: TLS with `TLS_SM4_GCM_SM3` alone, between engines, no
+firmware boot, not a certified product, #874; `fips` refuses NVMe/TCP).
 
 **`[[luns]]`** (`iscsi`) — `id`, `path`, `size` (creates or extends a file),
 `readonly` (`false`): LUNs on the shared target at startup.
@@ -4064,8 +4065,8 @@ What earlier docs described and the code does not do, each with its issue:
 
 - **NVMe/TCP proof and TLS required of every host by default** (#822): built,
   enforced for each host that has a key, and off as a node's rule until every
-  caller uses its keys. Under `crypto_profile` `fips` (#873) and `china-sm`
-  (#874) there is no NVMe/TCP at all.
+  caller uses its keys. Under `crypto_profile` `fips` (#873) there is no
+  NVMe/TCP at all.
 - **The engine as one machine's service** (StormCOS Lite): a restart of it
   takes its ublk devices with it (#878). Container images and roots are not the
   engine's: sbregistry makes them goldens, and a runtime clones and attaches

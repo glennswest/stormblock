@@ -317,6 +317,7 @@ async fn attach_into(
     // claims too.
     let mut want = nvme_creds::wanted(state, want)?;
     if boothost.is_some() {
+        nvme_creds::firmware(state)?;
         want = Want::default();
     }
     let device = state

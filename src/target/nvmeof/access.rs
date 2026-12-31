@@ -28,7 +28,9 @@ pub enum CryptoProfile {
     Default,
     /// Validated modules only.
     Fips,
-    /// SM2/SM3/SM4 only.
+    /// SM2/SM3/SM4 only: TLS 1.3 with `TLS_SM4_GCM_SM3` (#874), by a key only
+    /// this engine's kind of host holds. The national algorithms, not a
+    /// certified product.
     ChinaSm,
 }
 
@@ -54,10 +56,60 @@ impl CryptoProfile {
                 "crypto_profile \"fips\": this engine's NVMe/TCP TLS is not a validated module, \
                  so NVMe/TCP is refused (#822)",
             ),
-            CryptoProfile::ChinaSm => Some(
-                "crypto_profile \"china-sm\": NVMe/TCP TLS has no SM2/SM3/SM4 suite here, \
-                 so NVMe/TCP is refused (#822)",
-            ),
+            CryptoProfile::ChinaSm => None,
+        }
+    }
+
+    /// Whether every connection is TLS whatever the node's settings say, a
+    /// machine's firmware included, and TLS is all the proof there is:
+    /// DH-HMAC-CHAP has no hash this profile may use.
+    pub fn tls_only(&self) -> bool {
+        matches!(self, CryptoProfile::ChinaSm)
+    }
+
+    /// Why DH-HMAC-CHAP may not be used; `None` when it may.
+    pub fn refuses_dhchap(&self) -> Option<&'static str> {
+        self.tls_only().then_some(
+            "crypto_profile \"china-sm\": DH-HMAC-CHAP is defined for SHA-2 alone; \
+             a host proves itself with its TLS key (#874)",
+        )
+    }
+
+    /// Why a volume may not be served to a machine's firmware; `None` when it
+    /// may.
+    pub fn refuses_firmware(&self) -> Option<&'static str> {
+        self.tls_only().then_some(
+            "crypto_profile \"china-sm\": every host needs a TLS key, and firmware can hold none, \
+             so nothing boots over NVMe/TCP (#874)",
+        )
+    }
+
+    /// A fresh TLS key of the kind this profile uses.
+    pub fn new_tls_key(&self) -> TlsKey {
+        if self.tls_only() { TlsKey::generate_sm() } else { TlsKey::generate() }
+    }
+
+    /// Whether this profile uses keys of `key`'s kind.
+    pub fn takes(&self, key: &TlsKey) -> bool {
+        key.is_sm() == self.tls_only()
+    }
+
+    /// Whether this side may open a connection with `tls`.
+    pub fn check_initiator(&self, tls: Option<&TlsKey>) -> Result<(), String> {
+        if let Some(why) = self.refuses_nvme() {
+            return Err(why.to_string());
+        }
+        match tls {
+            None if self.tls_only() => Err(format!(
+                "crypto_profile \"{}\": NVMe/TCP needs a TLS key, and none was given (#874)",
+                self.as_str()
+            )),
+            Some(k) if !self.takes(k) => Err(format!(
+                "crypto_profile \"{}\": the TLS key given is for {} (#874)",
+                self.as_str(),
+                if k.is_sm() { "china-sm alone" } else { "AES-GCM" }
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -144,13 +196,16 @@ impl Credentials {
 
     /// Whether this host may not connect in the clear.
     pub fn needs_tls(&self, host_nqn: &str) -> bool {
-        self.rules().require_tls || self.get(host_nqn).is_some_and(|c| c.tls.is_some())
+        let r = self.rules();
+        r.require_tls || r.profile.tls_only() || self.get(host_nqn).is_some_and(|c| c.tls.is_some())
     }
 
     /// The PSK an identity names, and the (host, subsystem) it is for.
     pub fn psk(&self, identity: &str) -> Option<((String, String), TlsPsk)> {
         let (host, sub) = parse_identity(identity)?;
-        let psk = self.get(host)?.tls?.psk_named(identity, host, sub)?;
+        // A key kept from before the profile changed is not one of its.
+        let key = self.get(host)?.tls.filter(|k| self.rules().profile.takes(k))?;
+        let psk = key.psk_named(identity, host, sub)?;
         Some(((host.to_string(), sub.to_string()), psk))
     }
 
@@ -164,12 +219,28 @@ impl Credentials {
         given: Option<DhchapKey>,
         over_tls: bool,
     ) -> Result<Option<DhchapKey>, Refused> {
+        let rules = self.rules();
+        // TLS or nothing, firmware's subsystem and discovery too, and the
+        // PSK is the whole proof.
+        if rules.profile.tls_only() {
+            if !over_tls {
+                return Err(format!(
+                    "host '{host_nqn}' connected in the clear, and crypto_profile \"{}\" takes TLS alone",
+                    rules.profile.as_str()
+                ));
+            }
+            return match rules.profile.refuses_dhchap() {
+                Some(why) if rules.require_dhchap && sub.is_some() => {
+                    Err(format!("this node requires DH-HMAC-CHAP, which it may not use: {why}"))
+                }
+                _ => Ok(None),
+            };
+        }
         // Firmware holds no secret: its boot subsystem goes by its NQN, and
         // this is the one place that does.
         if sub.is_some_and(|s| s.is_boot()) {
             return Ok(None);
         }
-        let rules = self.rules();
         let cred = self.get(host_nqn).unwrap_or_default();
         if !over_tls && (rules.require_tls || cred.tls.is_some()) {
             return Err(format!(
@@ -248,12 +319,48 @@ mod tests {
 
     #[test]
     fn a_profile_with_no_conforming_transport_refuses() {
-        assert!(CryptoProfile::Default.refuses_nvme().is_none());
-        for p in [CryptoProfile::Fips, CryptoProfile::ChinaSm] {
-            assert!(p.refuses_nvme().unwrap().contains(p.as_str()));
+        assert!(CryptoProfile::Fips.refuses_nvme().unwrap().contains("fips"));
+        for p in [CryptoProfile::Default, CryptoProfile::ChinaSm] {
+            assert!(p.refuses_nvme().is_none());
+        }
+        for p in [CryptoProfile::Default, CryptoProfile::Fips, CryptoProfile::ChinaSm] {
             assert_eq!(CryptoProfile::parse(p.as_str()), Some(p));
         }
         assert_eq!(CryptoProfile::parse("none"), None);
+    }
+
+    #[test]
+    fn china_sm_is_its_own_keys_over_tls_and_nothing_else() {
+        let (p, sm, aes) = (CryptoProfile::ChinaSm, TlsKey::generate_sm(), TlsKey::generate());
+        assert!(p.check_initiator(Some(&sm)).is_ok());
+        assert!(p.check_initiator(Some(&aes)).is_err() && p.check_initiator(None).is_err());
+        let d = CryptoProfile::Default;
+        assert!(d.check_initiator(Some(&aes)).is_ok() && d.check_initiator(None).is_ok());
+        assert!(d.check_initiator(Some(&sm)).is_err());
+        assert!(CryptoProfile::Fips.check_initiator(Some(&aes)).is_err());
+        assert!(p.new_tls_key().is_sm() && !d.new_tls_key().is_sm());
+
+        let c = Credentials::default();
+        let sub = Subsystem::new("nqn.s".into(), HostAccess::none());
+        let boot = Subsystem::new("nqn.b".into(), HostAccess::none());
+        boot.set_boot(true);
+        c.set("nqn.h", Credential { dhchap: Some(DhchapKey::generate()), tls: Some(sm.clone()) });
+        let id = |k: &TlsKey| k.psk("nqn.h", "nqn.s").unwrap().identity;
+        assert!(c.psk(&id(&sm)).is_none(), "not under the default profile");
+        c.set_rules(Rules { profile: p, ..Default::default() });
+        assert!(c.psk(&id(&sm)).is_some());
+        assert!(c.needs_tls("nqn.other"));
+        // In the clear: nobody, firmware and discovery included.
+        for s in [Some(&sub), Some(&boot), None] {
+            assert!(c.admit(s, "nqn.h", None, false).is_err());
+            assert_eq!(c.admit(s, "nqn.h", Some(DhchapKey::generate()), true).unwrap(), None, "no SHA-2 proof");
+        }
+        // A key from before the profile changed opens nothing.
+        c.set("nqn.h", Credential { dhchap: None, tls: Some(aes.clone()) });
+        assert!(c.psk(&id(&aes)).is_none());
+        // A rule that cannot be met lets nobody in.
+        c.set_rules(Rules { profile: p, require_dhchap: true, require_tls: true });
+        assert!(c.admit(Some(&sub), "nqn.h", None, true).is_err());
     }
 
     #[test]
