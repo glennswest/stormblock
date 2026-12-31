@@ -1094,11 +1094,16 @@ async fn china_sm_attaches_and_reads_over_an_sm_suite_alone() {
     // From before: a host with keys of the default profile.
     let (_, before) = attach(&n, n.clone_a, serde_json::json!({"transport": "nvme-tcp", "host_nqn": H1, "dhchap": true, "tls": true})).await;
     let old = spec_of(n.nvme, &before);
-    NvmeofDevice::connect(&old).await.expect("under the default profile");
-
+    let old_psk = TlsKey::parse(before["tls_psk"].as_str().unwrap()).unwrap().psk(H1, before["nqn"].as_str().unwrap()).unwrap();
+    // The TLS alone, as an initiator of the default profile opens it: this
+    // process's own has one profile for its life.
+    let aes = || async {
+        let (r, w) = tokio::net::TcpStream::connect(n.nvme).await.unwrap().into_split();
+        stormblock::target::nvmeof::tls::connect(r, w, &old_psk).await.map(|_| ())
+    };
+    aes().await.expect("under the default profile");
     n.state.nvme_creds.set_rules(Rules { profile: CryptoProfile::ChinaSm, ..Default::default() });
-    // This process's initiator is the other engine's: still the default's.
-    assert!(NvmeofDevice::connect(&old).await.is_err(), "the target takes AES no more");
+    assert!(aes().await.is_err(), "the target takes AES no more");
     set_initiator_profile(CryptoProfile::ChinaSm);
     let e = NvmeofDevice::connect(&old).await.err().unwrap().to_string();
     assert!(e.contains("china-sm"), "the initiator does not offer it either: {e}");

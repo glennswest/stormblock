@@ -115,7 +115,7 @@ impl CryptoProfile {
 }
 
 /// The profile this process's initiators follow, set once from the
-/// configuration; `STORMBLOCK_CRYPTO_PROFILE` where there is none (the
+/// configuration, before the first of them connects (a later one is ignored); `STORMBLOCK_CRYPTO_PROFILE` where there is none (the
 /// initramfs).
 static INITIATOR_PROFILE: std::sync::OnceLock<CryptoProfile> = std::sync::OnceLock::new();
 

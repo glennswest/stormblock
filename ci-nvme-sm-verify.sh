@@ -21,7 +21,7 @@ git clone -q --depth 1 -b "$TAG" https://github.com/Tongsuo-Project/Tongsuo "$W/
 [ "$(git -C "$W/tongsuo" rev-parse HEAD)" = "$COMMIT" ] || { echo "FAIL: Tongsuo $TAG is not $COMMIT"; exit 1; }
 (
     cd "$W/tongsuo"
-    ./config no-shared no-tests no-docs no-module >"$W/build.log" 2>&1 &&
+    ./config no-shared no-tests no-module >"$W/build.log" 2>&1 &&
         make -j"$(nproc)" build_programs >>"$W/build.log" 2>&1
 ) || { tail -30 "$W/build.log"; echo "FAIL: Tongsuo did not build"; exit 1; }
 export STORMBLOCK_TONGSUO="$W/tongsuo/apps/openssl"
