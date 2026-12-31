@@ -1507,12 +1507,10 @@ async fn copy_into(
                         .map_err(|e| e.to_string())?,
                     Err(e) => return Err(e.to_string()),
                 };
-                // The peer may record 4096 for a disk laid at 512 (#890).
-                let lba = crate::volume::Lba::authored(v.lba, v.fs.as_ref());
-                if lba != 4096 {
+                if v.lba != 4096 {
                     // On the handle: `set_lba` would persist under the lock.
                     if let Some(h) = vm.get_volume_handle(&id) {
-                        let _ = h.set_lba(lba);
+                        let _ = h.set_lba(v.lba);
                     }
                 }
                 id

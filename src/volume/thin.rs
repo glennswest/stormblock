@@ -676,17 +676,6 @@ impl Lba {
     pub fn valid(bs: u32) -> bool {
         bs == Self::DEFAULT || bs == Self::BOOT
     }
-
-    /// The size to present a finished disk at, recorded at `bs`: 512 when
-    /// what is on it is a GPT laid at 512 (#890). Whoever writes a disk image
-    /// into a plain volume leaves it at 4096, where its GPT header is not at
-    /// LBA 1 and neither firmware nor a kernel finds a partition.
-    pub fn authored(bs: u32, fs: Option<&super::metadata::FsInfo>) -> u32 {
-        match fs {
-            Some(f) if f.kind == "gpt" && f.features.as_deref() == Some("lba=512") => Self::BOOT,
-            _ => bs,
-        }
-    }
 }
 
 /// One grid for a volume over slabs of `slot_size` (#682): each slab's

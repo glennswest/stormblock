@@ -1,15 +1,11 @@
 # stormblock — work plan
 
-## #890 a 512 boot golden served at 4096 — 2026-12-30
+## #890 a 512 boot golden served at 4096: not the engine's — 2026-12-30
 
-Cause: stormcentral makes a media golden with a plain `POST /volumes` (4096), writes the image, seals it. The seal records `gpt`, `lba=512`; the volume stays 4096 and every clone took that. An import sets it (#110); this path is none.
+Owner, 2026-12-31: "stormcos has been working fine. I talked about the stormkernel driver change." No engine change. The stormkernel golden is laid at 4096 like every stormcos disk, and stormkernel's boot path accounts for a 512 device (stormkernel#1384); the VM side is stormcentral#2669.
 
-- [x] a clone or copy of a sealed GPT disk goes by the record (`VolumeManager::present_as`, `Lba::authored`); a pull from a peer too. The golden itself is not changed: the target reads the size at each command.
-- [x] test `a_clone_of_a_sealed_disk_is_presented_at_the_block_its_gpt_was_laid_in`
-- [x] `sh check.sh` ALL PASS at `a1473b7d` (1,990 tests, runtime tests)
-- [x] golden `golden-stormblock-2d38772da28a` (main at `5b142ec`)
-- Owner, 2026-12-31: "keep it, cancel the revert." 512 and 4096 goldens both boot on a blade; the VM side is stormcentral#2669. (A revert was pushed on `wip/869` and taken back; main never had it.)
-- [ ] forge1 on a release with `golden-stormblock-2d38772da28a` or newer, then server1 with `--registry-image` shows the 512 golden at 512 (the master boots it)
+- [x] `a1473b7d` (clones presented at the block their GPT was laid in) reverted. An earlier revert on `wip/869` was taken back on a misread "keep it"; this one is final.
+- [ ] a golden without it: `golden-stormblock-2d38772da28a` (main at `5b142ec`) has it, and the container API #891 removed
 
 ## #873 NVMe/TCP under `crypto_profile = "fips"` — 2026-12-29
 
