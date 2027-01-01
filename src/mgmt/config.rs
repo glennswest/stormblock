@@ -1916,7 +1916,9 @@ mod tests {
         let c: StormBlockConfig = toml::from_str(include_str!("../../deploy/lite/stormblock.toml")).unwrap();
         c.validate().unwrap();
         assert_eq!(c.management.listen_addr.to_string(), "127.0.0.1:9090");
-        assert!(c.drives.is_empty(), "the machine's installer names its drive");
+        // The one partition beside root (#894), by name, never a disk's path.
+        let drives: Vec<&str> = c.drives.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(drives, ["PARTLABEL=stormblock"]);
     }
 
     fn mgmt_with(advertised: Option<&str>, listen: &str) -> ManagementConfig {
