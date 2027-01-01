@@ -2005,6 +2005,9 @@ pub async fn run() -> anyhow::Result<()> {
 
         // Drives that carry a slab: never formatted into an array (#165).
         let mut holding_slabs: Vec<Arc<dyn BlockDevice>> = Vec::new();
+        // Partitions that carry a slab, one that does not open too: never
+        // served raw (#894), since whoever wrote there would write into it.
+        let mut slab_partitions: Vec<Arc<dyn BlockDevice>> = Vec::new();
         // Take on the storage that is already on them. For an appliance whose
         // drives *are* its storage pool this is the difference between coming
         // back up holding what it held and coming back up empty: slabs were
@@ -2053,10 +2056,13 @@ pub async fn run() -> anyhow::Result<()> {
                         }
                         tracing::info!("{}: slab {} on partition {} ({}) of {}", dev.id().path, f.slab.slab_id(), m.number, m.name, m.disk);
                     }
-                    if on.is_empty() {
-                        match Slab::open(dev.clone()).await {
-                            Ok(_) => {}
-                            Err(e) => tracing::error!("{}: partition {} ({}) of {} is not served: {e}", dev.id().path, m.number, m.name, m.disk),
+                    // Unreadable counts as one.
+                    if !on.is_empty() || crate::image::local::slab_magic_at(dev, 0).await.unwrap_or(true) {
+                        slab_partitions.push(dev.clone());
+                        if on.is_empty() {
+                            if let Err(e) = Slab::open(dev.clone()).await {
+                                tracing::error!("{}: partition {} ({}) of {} is not served: {e}", dev.id().path, m.number, m.name, m.disk);
+                            }
                         }
                     }
                 }
@@ -2098,14 +2104,8 @@ pub async fn run() -> anyhow::Result<()> {
             // here used to mean a second drive was exported as nothing at
             // all — invisible to every initiator, with no way to write it
             // except copying a finished file onto the machine.
-            // A partition with a slab is not served raw (#894): whoever wrote
-            // to it would write under the engine.
-            raw_drive_namespaces = drives
-                .into_iter()
-                .filter(|d| {
-                    !(holding_slabs.iter().any(|h| Arc::ptr_eq(h, d)) && crate::drive::member::info(&d.id().path).is_some())
-                })
-                .collect();
+            raw_drive_namespaces =
+                drives.into_iter().filter(|d| !slab_partitions.iter().any(|p| Arc::ptr_eq(p, d))).collect();
             export_device = raw_drive_namespaces.first().cloned();
         }
     } else {

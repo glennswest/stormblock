@@ -175,6 +175,7 @@ case $B in
     no smaller-format 'does not open' stormblock slab format PARTLABEL=stormblock --role data
     up || poweroff -f
     [ -z "$(slots)" ] && grep -q 'not served: .*made smaller' /run/engine.log && r not-served PASS || r not-served FAIL
+    grep -q 'No device to export' /run/engine.log && r not-raw PASS || r not-raw FAIL
     down ;;
 4)  up || poweroff -f
     reads back; letgo; down ;;
@@ -206,7 +207,7 @@ boot 2 grown-at-start kept grown-online still-writes grow-offline
 same "the other partitions after boot 2" "$O" "$(others)"
 echo ', 600M' | sfdisk -q -N 4 "$D" || fail "sfdisk: shorter"
 X=$(outside); S=$(ours)
-boot 3 smaller smaller-grow smaller-format not-served
+boot 3 smaller smaller-grow smaller-format not-served not-raw
 same "the partition too short for its slab" "$S" "$(ours)"
 same "every byte outside it after boot 3" "$X" "$(outside)"
 echo ', 1800M' | sfdisk -q -N 4 "$D" || fail "sfdisk: its length back"
