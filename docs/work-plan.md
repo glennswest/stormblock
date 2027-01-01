@@ -10,7 +10,7 @@ The owner: Lite's installer makes one partition and calls our tool. No formatter
 - [x] grow online (`POST /api/v1/slabs/{id}/grow`) and offline (`slab grow`); smaller is refused at open
 - [x] `deploy/lite/stormblock.toml` names `PARTLABEL=stormblock`
 - [x] tests: units; `ci-partition-verify.sh` (EFI, /boot, root and the partition in a guest with no udev)
-- [ ] `sh check.sh`, `ci-partition-verify.sh`
+- [x] `sh check.sh` ALL PASS at `4471bbff` (1,986 tests, runtime tests); `ci-partition-verify.sh` ALL PASS at `4a577834`; only that script changed between
 - [ ] lite-install lays it, Lite boots, stormpod runs a container from it (stormcos-lite#65, #110)
 
 ## #886 the apiserver's lists read whole — 2026-12-31
