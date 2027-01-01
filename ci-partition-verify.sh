@@ -146,7 +146,7 @@ case $B in
     sed 's/^/LOG info: /' /tmp/o
     up || poweroff -f
     grep -q 'No device to export' /run/engine.log && r not-raw PASS || r not-raw FAIL
-    api $A/drives | tee /tmp/o | grep -q '"partition":{"disk":"/dev/vda"' && r drives PASS || r drives FAIL
+    api $A/drives > /tmp/o && grep -q '"partition":{"disk":"/dev/vda"' /tmp/o && grep -q '"number":4,"name":"stormblock"' /tmp/o && r drives PASS || r drives FAIL
     sed 's/^/LOG drives: /' /tmp/o; echo
     no engine-has-it 'open' stormblock slab format PARTLABEL=stormblock --role data --force
     no engine-grows 'ask that engine' stormblock slab grow PARTLABEL=stormblock
