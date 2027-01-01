@@ -3215,10 +3215,13 @@ pub async fn run() -> anyhow::Result<()> {
                 // written to a 4Kn drive puts the header where firmware will not
                 // look, and the symptom is a disk that simply does not boot — so
                 // say which one was written whenever the image is meant to.
-                if report.block_size == 512 && report.partitions.iter().any(|p| p.kind == "esp") {
+                if report.partitions.iter().any(|p| p.kind == "esp") {
+                    let (target, other) =
+                        if report.block_size == 512 { ("4Kn target", 4096) } else { ("target with 512-byte sectors", 512) };
                     println!(
-                        "  note: bootable image at 512-byte LBAs. A 4Kn target needs \
-                         `block_size = 4096` in the spec, or firmware will not find the GPT."
+                        "  note: bootable image at {}-byte LBAs. A {target} needs \
+                         `block_size = {other}` in the spec, or firmware will not find the GPT.",
+                        report.block_size
                     );
                 }
                 for p in &report.partitions {

@@ -119,8 +119,8 @@ pub struct ImageSpec {
     /// Total image size. Omit and the builder sizes it from the contents.
     #[serde(default)]
     pub size: Option<String>,
-    /// LBA size for the partition table. 512 unless something needs otherwise
-    /// — it is what every tool and every firmware assumes of an image.
+    /// LBA size for the partition table. Unset, it is the block of what is
+    /// written to: 4096 for a file. A disk with 512-byte sectors needs 512.
     #[serde(default)]
     pub block_size: Option<u32>,
     #[serde(default)]

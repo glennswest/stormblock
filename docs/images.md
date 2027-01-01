@@ -93,15 +93,14 @@ before the system slab deliberately: the system slab is the half that says
 across a release does not move the partition holding the node's identity. An image is often read by
 something that was told where to look, so being predictable matters.
 
-**Block size, on a 4Kn target.** Images are written with 512-byte LBAs,
-because that is what every tool and every firmware assumes of an image file
-(see [docs/pallets.md](pallets.md) §2.4). stormblock discovers the LBA size on
+**Block size.** With no `block_size` the table is laid in the block of what is
+written to: a drive's own, and 4096 for an image file. stormblock discovers the LBA size on
 read by probing where each candidate puts the header; **firmware does not** —
-UEFI parses the GPT using the media's own block size. So a 512-LBA image
-written to a 4Kn drive puts the header at byte 512, firmware looks at byte
-4096, and the disk does not boot. Set `block_size = 4096` in the spec when the
-target drive is 4Kn. `image build` prints which one it wrote, and says so
-whenever a bootable image is built at 512.
+UEFI parses the GPT using the media's own block size. So an image in the wrong one does not boot: a 4096
+header is at byte 4096, where firmware on a 512-byte disk does not look, and
+the other way round. Set `block_size = 512` for a drive or a VM disk with
+512-byte sectors, 4096 for a 4Kn one. `image build` prints which one it wrote,
+and for a bootable image which disks that does not boot on.
 
 **Sizing.** Omit the image's `size` and it is computed from the contents; every
 estimate is an upper bound, because an image that turns out roomier than it

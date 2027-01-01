@@ -48,7 +48,7 @@ label: gpt
 size=64M,  type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI"
 size=128M, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="boot"
 size=256M, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"
-size=1000M, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="stormblock"
+size=1000M, type=7D3E5A91-6C24-4B8F-A05D-2E9147BC6F38, name="stormblock"
 EOF
 start() { sfdisk -d "$D" | sed -n "s/.*img$1 : start= *\([0-9]*\), size= *\([0-9]*\).*/\1/p"; }
 size()  { sfdisk -d "$D" | sed -n "s/.*img$1 : start= *\([0-9]*\), size= *\([0-9]*\).*/\2/p"; }
@@ -109,7 +109,7 @@ listen_addr = "127.0.0.1:9091"
 data_dir = "/run/sb"
 discovery_disabled = true
 [[drives]]
-path = "PARTLABEL=stormblock"
+path = "PARTTYPE=7d3e5a91-6c24-4b8f-a05d-2e9147bc6f38"
 EOT
 STORMBLOCK_ADMIN_GATE=audit; export STORMBLOCK_ADMIN_GATE
 up() {

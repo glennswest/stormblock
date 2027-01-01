@@ -3109,14 +3109,16 @@ engine takes one partition of it. The installer makes the partition (on
 1 MiB) and calls the engine's own tool; no other code writes our format:
 
 ```
-stormblock slab format PARTLABEL=stormblock --role data
+stormblock slab format PARTTYPE=7d3e5a91-6c24-4b8f-a05d-2e9147bc6f38 --role data
 ```
 
 ```toml
 [[drives]]
-path = "PARTLABEL=stormblock"
+path = "PARTTYPE=7d3e5a91-6c24-4b8f-a05d-2e9147bc6f38"
 ```
 
+- **That type** is StormBlock's data slab, which Lite's installer and `image
+  build` both give the partition. What it is named does not matter.
 - **Names.** `PARTLABEL=`, `PARTUUID=` and `PARTTYPE=` are taken wherever a
   device path is. They are read from the disks' own tables (`drive::member`),
   so no udev is needed; a `/dev/disk/by-partlabel/…` or `by-partuuid/…` link
