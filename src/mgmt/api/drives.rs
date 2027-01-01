@@ -375,6 +375,7 @@ async fn open_drive(State(state): State<Arc<AppState>>, Json(req): Json<OpenRequ
             capacity_human: human_size(dev.capacity_bytes()),
             block_size: dev.block_size(),
             labels: labels.to_string(),
+            partition: crate::drive::member::info(&id.path),
             emulated: emulated_state(dev.as_ref()),
             dhchap: given,
             tls: given_tls,
