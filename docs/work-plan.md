@@ -12,7 +12,7 @@ The owner: Lite's installer makes one partition and calls our tool. No formatter
 - [x] `image build`: the docs said 512 is the default, it is the output's block (4096 for a file); said for a bootable image too (stormkernel#456)
 - [x] tests: units; `ci-partition-verify.sh` (EFI, /boot, root and the partition in a guest with no udev)
 - [x] `sh check.sh` ALL PASS at `4471bbff` (1,986 tests, runtime tests); `ci-partition-verify.sh` ALL PASS at `4a577834`; only that script changed between
-- [ ] both again for the lookup by type and the `image build` note
+- [x] both again ALL PASS at `3eb45479`, the lookup by type and the `image build` note in it
 - [ ] lite-install lays it, Lite boots, stormpod runs a container from it (stormcos-lite#65, #110)
 
 ## #886 the apiserver's lists read whole — 2026-12-31
