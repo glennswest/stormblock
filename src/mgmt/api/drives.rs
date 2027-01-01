@@ -49,6 +49,10 @@ pub struct DriveResponse {
     /// Failure-domain labels the drive was registered with (#70), as a
     /// chain: `shelf=S/bay=3`. Empty when nobody said where it is.
     pub labels: String,
+    /// Set when this is one partition of a disk (#894): which, and what it
+    /// has from the disk and what it has not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition: Option<crate::drive::member::PartitionMember>,
     /// Set for an emulated drive (#208): never media.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emulated: Option<EmulatedState>,
@@ -87,6 +91,7 @@ fn response_of(d: &DriveInfo, system: bool) -> DriveResponse {
         capacity_human: human_size(d.device.capacity_bytes()),
         block_size: d.device.block_size(),
         labels: d.labels.to_string(),
+        partition: crate::drive::member::info(&id.path),
         emulated: emulated_state(d.device.as_ref()),
         dhchap: d.dhchap,
         tls: d.tls,
@@ -1045,6 +1050,8 @@ async fn format_drive(
         domain: None,
         role: Some(req.role.unwrap_or_else(|| "data".into())),
         metadata_bytes: None,
+        // Confirmed above, with what it holds named.
+        force: true,
     };
     let resp = super::slabs::format_slab(State(state.clone()), Json(fmt)).await;
     if resp.status().is_success() {

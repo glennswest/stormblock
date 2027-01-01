@@ -4,7 +4,10 @@ listen_addr = "127.0.0.1:9090"
 data_dir = "/var/lib/stormblock"
 discovery_disabled = true
 
-# The volumes' drive: a partition of its own, made a slab once with
-#   stormblock slab format /dev/disk/by-partlabel/stormblock
-# [[drives]]
-# path = "/dev/disk/by-partlabel/stormblock"
+# The volumes' drive: the partition named `stormblock` beside root (#894),
+# made a slab once, by the installer, with
+#   stormblock slab format PARTLABEL=stormblock --role data
+# Found in the disks' own tables, so no udev is needed. Without one the engine
+# starts all the same, with no room for volumes, and says so.
+[[drives]]
+path = "PARTLABEL=stormblock"

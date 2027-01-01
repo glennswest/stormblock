@@ -25,6 +25,7 @@ pub mod designation;
 pub mod handover;
 pub mod httpdev;
 pub mod isodev;
+pub mod member;
 pub mod partition;
 pub mod ridethrough;
 pub mod discover;
@@ -587,6 +588,11 @@ pub async fn open_one_drive_with_secret(
         )));
     }
 
+    // A partition by its name (#894); a device that is not there is an error,
+    // never a file made under /dev.
+    let path = member::resolve(path).await?;
+    let path = path.as_str();
+
     // A block device is a block device (#140): O_DIRECT, never a file.
     if is_block_device(path) {
         #[cfg(target_os = "linux")]
@@ -629,6 +635,11 @@ pub async fn open_path(path: &str, read_only: bool) -> DriveResult<std::sync::Ar
         }
         return open_one_drive(path).await.map(std::sync::Arc::from);
     }
+    open_device(&member::resolve(path).await?, read_only).await
+}
+
+/// [`open_path`] for a device or a file, by its own path.
+pub(crate) async fn open_device(path: &str, read_only: bool) -> DriveResult<std::sync::Arc<dyn BlockDevice>> {
     if is_block_device(path) {
         #[cfg(target_os = "linux")]
         {

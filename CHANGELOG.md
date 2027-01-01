@@ -4,6 +4,12 @@
 
 <!-- New unreleased changes go here -->
 
+### 2026-12-31 (#894)
+- **feat:** #894 one GPT partition as the engine's drive, for StormCOS Lite's disk. `PARTLABEL=`, `PARTUUID=` and `PARTTYPE=` name a partition wherever a device path is taken (`[[drives]]`, `slab format`, the API), read from the disks' own tables with no udev. `stormblock slab format PARTLABEL=stormblock --role data` makes it a slab with room to grow; the partition table and the other partitions are never written. The drives API and `slab info` say which partition it is, what comes from its disk and what does not apply.
+- **feat:** #894 a slab on a partition takes what the partition gained: at the engine's start, by `POST /api/v1/slabs/{id}/grow` while it serves, or by `slab grow` with no engine running. A device smaller than its slab is refused and not written.
+- **change:** #894 `slab format` and `POST /api/v1/slabs` refuse a device that is mounted or that an engine has open. They want `--force` / `"force": true` for a whole disk with partitions, whose table a format overwrote unasked, and for a partition that holds a filesystem or a slab.
+- **fix:** #894 a path under `/dev` that is not there is an error; the engine made a file of it. A partition's SMART state is its disk's; it always read healthy. A partition with a slab is not exported raw over iSCSI or NVMe/TCP.
+
 ### 2026-12-31 (#886)
 - **fix:** #886 the engine reads every page of a list from the apiserver. It read the first alone (500 objects), so on a node with more volumes each pass tried to create the rest again (forge1: 17 failed creates a second), a spec change asked on one of them was never applied, and the object of a deleted volume stayed. A list that breaks off is an error, and nothing is created, changed or deleted by it.
 - **fix:** #886 past the first page a Replication was taken for deleted on the apiserver and stopped here, and a running RaidBench for gone and its scratch volume deleted; a Golden was never made, and a cluster Node was no peer.

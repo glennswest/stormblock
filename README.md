@@ -3102,6 +3102,48 @@ The state is derived on every read from whether the volume resolves, never
 stored — a stored flag would be a second copy of a fact the volume manager
 already holds, wrong exactly when it mattered.
 
+### One partition of a disk as the engine's drive (#894)
+
+StormCOS Lite is installed beside EFI, `/boot` and root on one disk. The
+engine takes one partition of it. The installer makes the partition (on
+1 MiB) and calls the engine's own tool; no other code writes our format:
+
+```
+stormblock slab format PARTLABEL=stormblock --role data
+```
+
+```toml
+[[drives]]
+path = "PARTLABEL=stormblock"
+```
+
+- **Names.** `PARTLABEL=`, `PARTUUID=` and `PARTTYPE=` are taken wherever a
+  device path is. They are read from the disks' own tables (`drive::member`),
+  so no udev is needed; a `/dev/disk/by-partlabel/…` or `by-partuuid/…` link
+  that is not there is read the same way. Two partitions of one name are an
+  error that lists both. The engine waits up to 10 s for one at its start.
+- **Written:** the partition alone. Not the table, its copies, or any other
+  partition.
+- **A format is refused** on a device that is mounted or that an engine has
+  open, whatever is said; and without `--force` (`"force": true`) on a whole
+  disk with partitions and on a partition that holds a filesystem or a slab.
+  So an installer that runs twice does not erase the volumes of the first.
+  A partition that does not start on 4096 bytes is refused.
+- **Blocks.** Volumes are 4096 as everywhere, over sectors of 512 or 4096.
+- **Made longer:** the slab takes the room at the engine's start, by `POST
+  /api/v1/slabs/{id}/grow` while it serves (after `partx -u`), or by `slab
+  grow` with no engine running. It grows to four times its size when
+  formatted, at most the disk's. **Made shorter than its slab:** it is not
+  opened and not written, and is served again once it is long enough.
+- **From its disk:** serial, model, WWN, rotational, SMART, the sector size.
+  **Not applicable:** the partition table, boot files, discard of the whole
+  disk, a low-level format, firmware. `slab info` and the drives API
+  (`partition`) say so.
+- It is never exported raw over iSCSI or NVMe/TCP, as a drive without a slab is.
+
+`ci-partition-verify.sh` checks it in a guest with no udev, and that the other
+partitions are unchanged byte for byte.
+
 ### A golden into a slab, offline (#87)
 
 What the boot path does — a sealed golden in a slab, a copy-on-write clone

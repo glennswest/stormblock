@@ -381,7 +381,10 @@ fn read_device_identity(path: &str) -> (String, String) {
 
 /// Read SMART health data from sysfs for a SAS/SATA block device.
 fn read_smart_sysfs(path: &str) -> DriveResult<SmartData> {
-    let devname = path.rsplit('/').next().unwrap_or("");
+    // A partition has no `device` of its own: its disk's (#894; a failing
+    // disk's partition read as healthy).
+    let disk = super::identity::disk_of(path).unwrap_or_else(|| path.rsplit('/').next().unwrap_or("").to_string());
+    let devname = disk.as_str();
     let sysfs_base = format!("/sys/block/{devname}/device");
 
     // Read SCSI device state — sysfs exposes "running" for healthy devices.

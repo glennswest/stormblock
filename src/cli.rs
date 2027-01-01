@@ -887,8 +887,13 @@ enum SubCommand {
 enum SlabAction {
     /// Format a device as a Slab
     Format {
-        /// Device path to format
+        /// Device to format: a drive, or one partition of a disk, by its
+        /// device or as PARTLABEL=, PARTUUID= or PARTTYPE= (#894)
         device: String,
+        /// Destroy what is there: a disk's partition table, or what a
+        /// partition holds (a filesystem, a slab). Never one in use.
+        #[arg(long)]
+        force: bool,
         /// Storage tier (hot, warm, cool, cold)
         #[arg(long, default_value = "hot")]
         tier: String,
@@ -904,13 +909,18 @@ enum SlabAction {
         #[arg(long)]
         metadata_bytes: Option<u64>,
     },
-    /// Grow a node disk's data half into the space after it.
+    /// Grow a node disk's data half into the space after it, or a slab on a
+    /// partition into what the partition has gained (#894).
+    ///
+    /// A running engine does the second at its start, and on
+    /// `POST /api/v1/slabs/{id}/grow`; this is for one that is not running.
+    /// A partition smaller than its slab is refused.
     ///
     /// The data slab is the last partition; when the drive has grown, this
     /// extends the partition to the end and the slab into it, in place. The
     /// boot does the same on its own disk before opening it.
     Grow {
-        /// The whole disk, e.g. /dev/sda
+        /// The whole disk, e.g. /dev/sda, or a slab's partition
         device: String,
     },
     /// List slabs on specified devices
@@ -1922,6 +1932,8 @@ pub async fn run() -> anyhow::Result<()> {
         let results: Vec<_> = futures_util::stream::iter(device_paths.iter().zip(&device_secrets))
             .map(|(path, secret)| async move {
                 let given = (secret.dhchap.is_some(), secret.tls.is_some());
+                // A partition named, whose disk is still coming (#894).
+                crate::drive::member::wait_for(path, std::time::Duration::from_secs(10)).await;
                 (path.clone(), given, drive::open_one_drive_with_secret(path, secret.clone()).await)
             })
             .buffered(OPEN_CONCURRENCY)
@@ -2029,7 +2041,25 @@ pub async fn run() -> anyhow::Result<()> {
                 .buffered(OPEN_CONCURRENCY)
                 .collect()
                 .await;
-            for (dev, on) in drives.iter().zip(scanned) {
+            for (dev, mut on) in drives.iter().zip(scanned) {
+                // A slab on a partition takes what the partition gained (#894).
+                if let Some(m) = crate::drive::member::info(&dev.id().path) {
+                    for f in on.iter_mut() {
+                        let was = f.slab.total_slots();
+                        match f.slab.grow().await {
+                            Ok(0) => {}
+                            Ok(n) => tracing::info!("{}: slab {} grown from {was} to {} slots: its partition is longer (#894)", dev.id().path, f.slab.slab_id(), was + n),
+                            Err(e) => tracing::warn!("{}: slab {} not grown: {e}", dev.id().path, f.slab.slab_id()),
+                        }
+                        tracing::info!("{}: slab {} on partition {} ({}) of {}", dev.id().path, f.slab.slab_id(), m.number, m.name, m.disk);
+                    }
+                    if on.is_empty() {
+                        match Slab::open(dev.clone()).await {
+                            Ok(_) => {}
+                            Err(e) => tracing::error!("{}: partition {} ({}) of {} is not served: {e}", dev.id().path, m.number, m.name, m.disk),
+                        }
+                    }
+                }
                 if !on.is_empty() {
                     holding_slabs.push(dev.clone());
                 }
@@ -2068,8 +2098,15 @@ pub async fn run() -> anyhow::Result<()> {
             // here used to mean a second drive was exported as nothing at
             // all — invisible to every initiator, with no way to write it
             // except copying a finished file onto the machine.
-            raw_drive_namespaces = drives.clone();
-            export_device = Some(drives.into_iter().next().unwrap());
+            // A partition with a slab is not served raw (#894): whoever wrote
+            // to it would write under the engine.
+            raw_drive_namespaces = drives
+                .into_iter()
+                .filter(|d| {
+                    !(holding_slabs.iter().any(|h| Arc::ptr_eq(h, d)) && crate::drive::member::info(&d.id().path).is_some())
+                })
+                .collect();
+            export_device = raw_drive_namespaces.first().cloned();
         }
     } else {
         tracing::info!("No devices specified (use -d /path/to/device)");
@@ -2492,7 +2529,9 @@ pub async fn run() -> anyhow::Result<()> {
 
     async fn handle_slab_command(action: &SlabAction) -> anyhow::Result<()> {
         match action {
-            SlabAction::Format { device, tier, role, metadata_bytes } => {
+            SlabAction::Format { device, tier, role, metadata_bytes, force } => {
+                // A partition by its name (#894).
+                let device = &resolve_storage(device).await?;
                 let tier = parse_tier(tier)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let role = SlabRole::parse(role)
@@ -2507,6 +2546,7 @@ pub async fn run() -> anyhow::Result<()> {
                         );
                     }
                 }
+                let member = crate::drive::member::format_check(device, *force).await.map_err(|e| anyhow::anyhow!("{e}"))?;
                 let dev = open_storage(device).await?;
                 // Every slab carries its own volume records, whatever its role,
                 // and how much room that takes scales with the slots it can hand
@@ -2526,16 +2566,25 @@ pub async fn run() -> anyhow::Result<()> {
                 //
                 // `--metadata-bytes 0` is the door out for a slab that
                 // deliberately keeps no record of itself.
-                let capacity = dev.capacity_bytes();
+                // A partition may be made longer later (#894): room for that.
+                let grow_to = member.as_ref().map_or(0, |m| m.growth());
+                let sector = dev.block_size();
+                let capacity = dev.capacity_bytes().max(grow_to);
                 let meta = metadata_bytes.unwrap_or_else(|| {
                     crate::drive::slab::auto_metadata_bytes(capacity, SLAB_SLOT_SIZE)
                 });
                 let opts = crate::drive::slab::SlabFormat::new(SLAB_SLOT_SIZE, tier)
                     .with_role(role)
+                    .with_growth(grow_to)
                     .with_metadata(meta);
                 let slab = Slab::format_with(dev, opts).await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 println!("Slab formatted: {}", slab.slab_id());
+                if let Some(m) = &member {
+                    print_member(device, m);
+                    println!("  blocks: volumes 4096, the disk's sectors {sector}");
+                    println!("  can grow to: {}", crate::mgmt::config::human_size(slab.table_capacity() * slab.slot_size()));
+                }
                 println!("  format: {}", slab.format_version());
                 println!("  role: {}", slab.role());
                 println!("  tier: {}", slab.tier());
@@ -2555,9 +2604,34 @@ pub async fn run() -> anyhow::Result<()> {
                     slab.total_slots() * slab.slot_size()));
             }
             SlabAction::Grow { device } => {
+                let device = &resolve_storage(device).await?;
                 // `open` creates a missing path; a typo must not become a file.
                 if !std::path::Path::new(device).exists() {
                     anyhow::bail!("{device} does not exist");
+                }
+                // A slab on all of the device, a partition most of all (#894).
+                // Its own error when it does not open: made smaller, say.
+                let look = inspect_storage(device).await?;
+                if crate::image::local::slab_magic_at(&look, 0).await? {
+                    let name = std::fs::canonicalize(device)
+                        .ok()
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_default();
+                    if let Some(who) = crate::drive::member::engine_on(&name) {
+                        anyhow::bail!("{device}: {who}: ask that engine, POST /api/v1/slabs/<id>/grow");
+                    }
+                    let mut slab = Slab::open(open_storage(device).await?).await.map_err(|e| anyhow::anyhow!("{device}: {e}"))?;
+                    let (was, added) = (slab.total_slots(), slab.grow().await?);
+                    let now = was + added;
+                    if added == 0 {
+                        println!("{device}: nothing to grow into");
+                    } else {
+                        println!(
+                            "{device}: slab grew from {was} to {now} slots (+{})",
+                            crate::mgmt::config::human_size(added * slab.slot_size())
+                        );
+                    }
+                    return Ok(());
                 }
                 let dev: Arc<dyn BlockDevice> =
                     open_storage(device).await?;
@@ -2619,9 +2693,15 @@ pub async fn run() -> anyhow::Result<()> {
             }
             SlabAction::Info { device } => {
                 let dev = inspect_storage(device).await?;
+                let on = dev.id().path.clone();
                 let slab = Slab::open(dev).await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 println!("Slab {}", slab.slab_id());
+                if let Some(m) = crate::drive::member::info(&on) {
+                    print_member(&on, &m);
+                    println!("  from the disk: {}", m.from_disk.join(", "));
+                    println!("  not applicable to a partition: {}", m.not_applicable.join("; "));
+                }
                 println!("  format: {}", slab.format_version());
                 println!("  role: {}", slab.role());
                 println!("  tier: {}", slab.tier());
@@ -3859,10 +3939,31 @@ pub async fn run() -> anyhow::Result<()> {
     /// `FileDevice`. A regular file stays one, and may be created: that is an
     /// image being made, or a test's scratch disk.
     async fn open_storage(path: &str) -> anyhow::Result<Arc<dyn BlockDevice>> {
+        let path = &resolve_storage(path).await?;
         if is_fabric_uri(path) || crate::drive::is_block_device(path) {
             return Ok(crate::drive::open_path(path, false).await?);
         }
         Ok(Arc::new(crate::drive::filedev::FileDevice::open(path).await?))
+    }
+
+    /// The device a path names (#894): a partition by its name; any other
+    /// path, and a fabric URI, is itself.
+    async fn resolve_storage(path: &str) -> anyhow::Result<String> {
+        if is_fabric_uri(path) {
+            return Ok(path.to_string());
+        }
+        Ok(crate::drive::member::resolve(path).await?)
+    }
+
+    fn print_member(device: &str, m: &crate::drive::member::PartitionMember) {
+        println!(
+            "  partition: {device}, number {}{} of {}, {} from byte {}",
+            m.number,
+            if m.name.is_empty() { String::new() } else { format!(" ({})", m.name) },
+            m.disk,
+            crate::mgmt::config::human_size(m.size_bytes),
+            m.start_bytes
+        );
     }
 
     /// `stormblock ext4-repair` (#532): what it says goes on the console, a line

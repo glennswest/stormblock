@@ -64,8 +64,18 @@ pub async fn survey(dev: &Arc<dyn BlockDevice>) -> Offer {
     Offer::Foreign { holds: describe(&head) }
 }
 
-/// The signatures the first MiB carries, named.
+/// [`signatures`] in one line, or that there is none this engine knows.
 fn describe(head: &[u8]) -> String {
+    let found = signatures(head);
+    if found.is_empty() {
+        "data that is not ours (no signature this engine knows)".into()
+    } else {
+        found.join(", ")
+    }
+}
+
+/// The signatures the first MiB carries, named.
+pub fn signatures(head: &[u8]) -> Vec<String> {
     let at = |off: usize, magic: &[u8]| head.len() >= off + magic.len() && &head[off..off + magic.len()] == magic;
     let mut found = Vec::new();
     if at(512, b"EFI PART") || at(4096, b"EFI PART") {
@@ -91,11 +101,7 @@ fn describe(head: &[u8]) -> String {
     if at(0x8001, b"CD001") {
         found.push("an ISO 9660 image".to_string());
     }
-    if found.is_empty() {
-        "data that is not ours (no signature this engine knows)".into()
-    } else {
-        found.join(", ")
-    }
+    found
 }
 
 /// What the person asked to confirm is told: the drive, what formatting it

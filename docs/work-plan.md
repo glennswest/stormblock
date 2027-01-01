@@ -1,5 +1,18 @@
 # stormblock — work plan
 
+## #894 a partition as the engine's drive — 2026-12-31
+
+The owner: Lite's installer makes one partition and calls our tool. No formatter elsewhere.
+
+- [x] `drive::member`: a partition by name, uuid or type from the disks' tables; what it has from its disk and what not
+- [x] `slab format` / `POST /api/v1/slabs`: in use, a partitioned disk, or a partition that holds something are refused; room to grow to 4 times, at most the disk
+- [x] the daemon waits up to 10 s for it, grows its slab, never exports it raw
+- [x] grow online (`POST /api/v1/slabs/{id}/grow`) and offline (`slab grow`); smaller is refused at open
+- [x] `deploy/lite/stormblock.toml` names `PARTLABEL=stormblock`
+- [x] tests: units; `ci-partition-verify.sh` (EFI, /boot, root and the partition in a guest with no udev)
+- [ ] `sh check.sh`, `ci-partition-verify.sh`
+- [ ] lite-install lays it, Lite boots, stormpod runs a container from it (stormcos-lite#65, #110)
+
 ## #886 the apiserver's lists read whole — 2026-12-31
 
 - [x] `KubeAuth::list`: pages of 500 followed to the end; 410 begins again (3 times), any other failure, a body that is no list or a repeated token is an error

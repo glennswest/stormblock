@@ -1526,6 +1526,17 @@ impl Slab {
         let mut header_buf = vec![0u8; HEADER_SIZE as usize];
         device.read(0, &mut header_buf).await?;
         let mut header = SlabHeader::from_bytes(&header_buf)?;
+        // A partition made smaller under its slab (#894): what was past the
+        // end is gone, and nothing is served, written or freed on a guess.
+        let needs = header.data_offset.saturating_add(header.span.saturating_mul(header.slot_size));
+        let has = device.capacity_bytes();
+        if needs > has {
+            return Err(DriveError::Other(anyhow::anyhow!(
+                "slab {} takes {needs} bytes and its device has {has}: the device was made smaller. \
+                 Nothing was written; make it at least {needs} bytes again",
+                header.slab_uuid
+            )));
+        }
 
         // The committed part of the table only (#363): entries past it were
         // never written.

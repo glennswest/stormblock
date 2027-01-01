@@ -116,6 +116,10 @@ pub struct FormatSlabRequest {
     /// Pass `0` for a slab that deliberately keeps no record of itself.
     #[serde(default)]
     pub metadata_bytes: Option<u64>,
+    /// Destroy what is there (#894): a disk's partition table, or what a
+    /// partition holds. Without it both are a 409.
+    #[serde(default)]
+    pub force: bool,
 }
 
 fn default_tier() -> String {
@@ -221,6 +225,16 @@ pub(crate) async fn format_slab(
 
     let slot_size = req.slot_size.unwrap_or(crate::drive::slab::DEFAULT_SLOT_SIZE);
 
+    // A partition by its name (#894). A path that is not there is a file to
+    // make, except under /dev.
+    let mut req = req;
+    if !req.device_path.contains("://") {
+        req.device_path = match crate::drive::member::resolve(&req.device_path).await {
+            Ok(p) => p,
+            Err(e) => return ApiError::bad_request(format!("cannot open device '{}': {e}", req.device_path)),
+        };
+    }
+
     let role = match req.role.as_deref() {
         Some(r) => match crate::drive::slab::SlabRole::parse(r) {
             Some(r) => r,
@@ -245,6 +259,20 @@ pub(crate) async fn format_slab(
             }
         }
     }
+
+    // In use, a partitioned disk, or a partition with something on it (#894).
+    if crate::drive::is_block_device(&req.device_path) {
+        let real = std::fs::canonicalize(&req.device_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| req.device_path.clone());
+        if let Some(why) = crate::mgmt::drive_busy::engine_reasons(&state, &real).await.into_iter().next() {
+            return ApiError::conflict(format!("refusing to format {}: {why}", req.device_path));
+        }
+    }
+    let member = match crate::drive::member::format_check(&req.device_path, req.force).await {
+        Ok(m) => m,
+        Err(e) => return ApiError::conflict(e),
+    };
 
     // Open the device
     // A block device is opened O_DIRECT as the drive it is (#140); only a
@@ -281,11 +309,14 @@ pub(crate) async fn format_slab(
     // presented was not "out of space": writes kept being acknowledged and
     // nothing was durable, so a restart came back with a fraction of its
     // volumes and a published release that had never been on disk.
+    // A partition may be made longer later (#894).
+    let grow_to = member.map_or(0, |m| m.growth());
     let meta_bytes = req
         .metadata_bytes
-        .unwrap_or_else(|| crate::drive::slab::auto_metadata_bytes(device.capacity_bytes(), slot_size));
+        .unwrap_or_else(|| crate::drive::slab::auto_metadata_bytes(device.capacity_bytes().max(grow_to), slot_size));
     let opts = crate::drive::slab::SlabFormat::new(slot_size, tier)
         .with_role(role)
+        .with_growth(grow_to)
         .with_metadata(meta_bytes);
     // On a task of its own (#363, #141's shape): a caller that stops
     // waiting does not cut a format short with the drive half laid and the
@@ -728,6 +759,32 @@ async fn upgrade_slab(State(state): State<Arc<AppState>>, Path(id): Path<String>
     }
 }
 
+/// `POST /api/v1/slabs/{id}/grow` (#894): take what the slab's device has
+/// gained, in place, while it serves. 409 when the device is smaller than
+/// the slab.
+async fn grow_slab(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let Ok(uuid) = id.parse::<uuid::Uuid>() else {
+        return ApiError::bad_request(format!("invalid UUID: {id}"));
+    };
+    let slab_id = SlabId(uuid);
+    let slot_size = match state.slab_registry.read().await.get(&slab_id) {
+        Some(s) => s.slot_size(),
+        None => return ApiError::not_found(format!("slab {id} not found")),
+    };
+    let vm = state.volume_manager.lock().await;
+    match vm.grow_slab(slab_id).await {
+        Ok((before, after, short)) => Json(serde_json::json!({
+            "id": id,
+            "slots_before": before,
+            "slots_after": after,
+            "added_bytes": (after - before) * slot_size,
+            "short": short,
+        }))
+        .into_response(),
+        Err(e) => ApiError::conflict(e.to_string()),
+    }
+}
+
 /// `POST /api/v1/slabs/rebalance` (#154): plan moving extents from fuller
 /// slabs onto emptier ones of the same pool; with `"dry_run": false`, run the
 /// plan in the background. A dry run is the default. 409 while one runs.
@@ -842,6 +899,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/{id}", get(get_slab).delete(delete_slab))
         .route("/{id}/slots", get(list_slots))
         .route("/{id}/upgrade", axum::routing::post(upgrade_slab))
+        .route("/{id}/grow", axum::routing::post(grow_slab))
         .with_state(state)
 }
 

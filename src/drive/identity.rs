@@ -35,6 +35,18 @@ pub fn of(path: &str) -> Option<Identity> {
     of_in(Path::new("/sys"), &name)
 }
 
+/// The kernel name of the disk `path` is, or is a partition of.
+pub fn disk_of(path: &str) -> Option<String> {
+    let dev = std::fs::canonicalize(path).ok()?;
+    disk_of_in(Path::new("/sys"), dev.file_name()?.to_str()?)
+}
+
+pub fn disk_of_in(sys: &Path, name: &str) -> Option<String> {
+    let node = std::fs::canonicalize(sys.join("class/block").join(name)).ok()?;
+    let disk = if node.join("partition").exists() { node.parent()? } else { node.as_path() };
+    Some(disk.file_name()?.to_str()?.to_string())
+}
+
 /// Identity of block device `name` under a sysfs root — split out so it can
 /// be tested against a tree built in a temp directory.
 pub fn of_in(sys: &Path, name: &str) -> Option<Identity> {
@@ -475,6 +487,8 @@ mod tests {
         assert_eq!(disk.model, "WDC WD20EFRX-68E");
         assert_eq!(disk.disk, "sda");
         assert_eq!(of_in(dir.path(), "sda2").unwrap(), disk, "a partition is its disk");
+        assert_eq!(disk_of_in(dir.path(), "sda2").as_deref(), Some("sda"));
+        assert_eq!(disk_of_in(dir.path(), "sda").as_deref(), Some("sda"));
     }
 
     #[test]
